@@ -1,7 +1,64 @@
+import threading
 import time
 
 import serial
-from pyvesc import VESC
+from pyvesc import VESC as _PyVESC
+
+
+class VESC(_PyVESC):
+    """pyvesc VESC with a reliable reply read.
+
+    pyvesc's write() reads as soon as a few bytes arrived, but a reply comes
+    over USB in several chunks, so it decodes half a packet and returns None
+    (get_firmware_version then fails with int('None')). Here we keep reading
+    until one complete packet decodes or REPLY_TIMEOUT passes.
+    """
+
+    REPLY_TIMEOUT = 0.5  # s
+
+    def __init__(self, *args, **kwargs):
+        self._io_lock = threading.Lock()  # heartbeat thread also writes
+        try:
+            super().__init__(*args, **kwargs)
+        except Exception:
+            self._abort()
+            raise
+
+    def _abort(self):
+        # The heartbeat thread is not a daemon: if __init__ fails and it keeps
+        # running, python never exits.
+        if hasattr(self, "_stop_heartbeat"):
+            self.stop_heartbeat()
+        port = getattr(self, "serial_port", None)
+        if port is not None and port.is_open:
+            port.close()
+
+    def get_firmware_version(self):
+        version = super().get_firmware_version()
+        if version == "None":
+            raise TimeoutError(
+                f"no reply from the VESC on {self.serial_port.port}, "
+                "check the port and that VESC Tool is not using it"
+            )
+        return version
+
+    def write(self, data, num_read_bytes=None):
+        from pyvesc.protocol.interface import decode
+
+        with self._io_lock:
+            if num_read_bytes is None:
+                self.serial_port.write(data)
+                return None
+            self.serial_port.reset_input_buffer()
+            self.serial_port.write(data)
+            buffer = b""
+            deadline = time.time() + self.REPLY_TIMEOUT
+            while time.time() < deadline:
+                buffer += self.serial_port.read(self.serial_port.in_waiting or 1)
+                response, _ = decode(buffer)
+                if response is not None:
+                    return response
+            return None
 
 
 class HIL_Interface:
@@ -25,9 +82,16 @@ class HIL_Interface:
             self.vesc_three_port,
             self.vesc_four_port,
         )
-        motors = [
-            VESC(serial_port=port) if use else None for port, use in zip(ports, enabled)
-        ]
+        motors = []
+        try:
+            for port, use in zip(ports, enabled):
+                motors.append(VESC(serial_port=port) if use else None)
+        except Exception:
+            # do not leave the ones already opened running their heartbeat
+            for motor in motors:
+                if motor is not None:
+                    motor.__exit__(None, None, None)
+            raise
         (
             self.RW_motor_one,
             self.RW_motor_two,
