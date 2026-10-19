@@ -1,10 +1,11 @@
+import math
+import os
 import threading
 import time
 
 import serial
 from pyvesc import VESC as _PyVESC
 from vectornav import Registers, Sensor
-
 
 class VESC(_PyVESC):
     """pyvesc VESC with a reliable reply read.
@@ -62,7 +63,22 @@ class VESC(_PyVESC):
             return None
 
 
+MS_MAX_RPM = 180  # the fastest speed the MKS motors are ever asked for
+
+
+def _modbus_crc16(data):
+    """Modbus RTU CRC, sent low byte first"""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+
 class HIL_Interface:
+    MS_MAX_RPM = MS_MAX_RPM
+
     def __init__(self):
         # === Reaction wheel parameter ===
         self.Km = 0.00925
@@ -70,6 +86,34 @@ class HIL_Interface:
         self.vesc_two_port = "/dev/vesc_motor2"
         self.vesc_three_port = "/dev/vesc_motor3"
         self.vesc_four_port = "/dev/vesc_motor4"
+        
+        # === vector nav parameter ===
+        self.vn_portname = "/dev/vn100"
+        self.vn_sensor = None
+        self.vn_rate = 200  # Hz, must divide the VN-100 internal 800 Hz
+        self.vn_timeout = 0.2  # s without a new sample before vn_read raises
+        self._vn_output = None
+        self._vn_angles = None
+        self._vn_stamp = 0.0
+        
+        # === RS485 parameter ===
+        self.rs_portname = "/dev/rs485"
+        self.rs_baudrate = 115200
+        self.rs_address = 0x60  # Modbus slave address of the HWT101CT
+        self.rs_timeout = 0.05  # s to wait for the answer
+        self.rs_serial = None
+
+        # === MKS SERVO42D (RS485, Modbus RTU) parameter, same bus as the HWT101CT ===
+        self.ms_addresses = (0x01, 0x02, 0x03, 0x04)  # Modbus slave address (UartAddr)
+        self.ms_microstep = 16  # must be the same as MStep on the motor screen
+        self.ms_steps_per_rev = 200  # 1.8 degree motor
+        self.ms_acc = 200  # 0-255, bigger is faster, 200 is about 0.5 s to 180 RPM
+        self.ms_direction = 1  # -1 flips the positive direction
+        self.ms_timeout = 0.05  # s to wait for the answer of one command
+        self.ms_stop_timeout = 1.0  # s a motor has to stand still after the stop
+        self._ms_use = (False, False, False, False)
+        self._ms_moving = set()
+        self._ms_deadline = 0.0
 
     # === Reaction wheel function ===
     def RW_motor_init(self, enabled=(True, True, True, True)):
@@ -156,8 +200,96 @@ class HIL_Interface:
         return feedback
 
     # ===============================================
-    def IMU_init(self):
-        Sensor.autoConnect('/dev/ttyUSB1', Sensor.BaudRate.Baud921600)
+
+    VN_BASE_RATE = 800  # Hz, VN-100 internal output rate
+
+    def vn_init(self):
+        """This function were using to connect to the VN-100 and make it send
+        roll, pitch, yaw by itself every 1 / vn_rate s (200 Hz by default).
+        The setting is not saved in the sensor, a power cycle undoes it.
+        """
+        if self.VN_BASE_RATE % self.vn_rate:
+            raise ValueError(
+                f"vn_rate {self.vn_rate} Hz must divide {self.VN_BASE_RATE} Hz"
+            )
+        sensor = Sensor()
+        # the SDK rejects the by-id link, it needs the real /dev/ttyUSBn
+        sensor.autoConnect(os.path.realpath(self.vn_portname))
+        try:
+            # turn the text output off, only the binary stream below is wanted
+            for port in (
+                Registers.System.AsyncOutputType.SerialPort.Serial1,
+                Registers.System.AsyncOutputType.SerialPort.Serial2,
+            ):
+                ador = Registers.System.AsyncOutputType()
+                ador.ador = Registers.System.AsyncOutputType.Ador.OFF
+                ador.serialPort = port
+                sensor.writeRegister(ador)
+
+            output = Registers.System.BinaryOutput1()
+            output.asyncMode.serial1 = 1
+            output.asyncMode.serial2 = 1
+            output.rateDivisor = self.VN_BASE_RATE // self.vn_rate
+            output.attitude.ypr = 1
+            sensor.writeRegister(output)
+        except Exception:
+            sensor.disconnect()
+            raise
+        self._vn_output = output
+        self._vn_angles = None
+        self.vn_sensor = sensor
+
+        # wait here for the first sample, so vn_read never has to wait
+        deadline = time.time() + self.vn_timeout
+        while not self._vn_poll():
+            if time.time() > deadline:
+                self.vn_close()
+                raise TimeoutError(
+                    f"no VN-100 data for {self.vn_timeout} s, check the cable and power"
+                )
+            time.sleep(0.0005)
+
+    def _vn_poll(self):
+        """Take the newest sample if the sensor sent a new one, True if it did"""
+        data = self.vn_sensor.getMostRecentMeasurement(False)  # False: do not block
+        if data is None or not data.matchesMessage(self._vn_output):
+            return False
+        ypr = data.attitude.ypr
+        self._vn_angles = [ypr.roll, ypr.pitch, ypr.yaw]
+        self._vn_stamp = time.time()
+        return True
+
+    def vn_read(self):
+        """This function were using to read the VN-100 attitude
+        Return [roll, pitch, yaw] in degrees, the newest sample of the stream.
+        It looks once and returns at once, it never waits, so the caller's loop
+        sets the pace. A loop faster than vn_rate gets the same value again.
+        Raises TimeoutError if the sensor sent nothing for vn_timeout seconds.
+        """
+        if self.vn_sensor is None:
+            raise RuntimeError("VN-100 is not connected, call vn_init first")
+        self._vn_poll()
+        if time.time() - self._vn_stamp > self.vn_timeout:
+            raise TimeoutError(
+                f"no VN-100 data for {self.vn_timeout} s, check the cable and power"
+            )
+        return list(self._vn_angles)
+
+    def vn_close(self):
+        """This function were using to disconnect the VN-100 and free the port"""
+        if self.vn_sensor is not None:
+            self.vn_sensor.disconnect()
+            self.vn_sensor = None
+            self._vn_angles = None
+
+    # ===============================================
+
+   
+    # ===============================================
 
 
-# EOF
+
+    # ===============================================
+
+
+    # EOF
