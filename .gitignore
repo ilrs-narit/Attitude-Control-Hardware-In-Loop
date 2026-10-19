@@ -29,6 +29,7 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 .pyre/
+pyrightconfig.json
 
 # Jupyter
 .ipynb_checkpoints/

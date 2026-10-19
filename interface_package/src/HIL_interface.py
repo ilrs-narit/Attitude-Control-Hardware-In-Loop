@@ -3,6 +3,7 @@ import time
 
 import serial
 from pyvesc import VESC as _PyVESC
+from vectornav import Registers, Sensor
 
 
 class VESC(_PyVESC):
@@ -132,7 +133,8 @@ class HIL_Interface:
 
     def RW_feedback(self):
         """This function were using to read the motor feedback
-        Return a list (one per motor) of dict with rpm, watt_hours and v_in,
+        Return a list (one per motor) of dict with rpm, watt (input power in W,
+        v_in * input current) and v_in,
         or None for a motor that did not respond or is disabled
         """
         feedback = []
@@ -141,12 +143,21 @@ class HIL_Interface:
             if measurements is None:
                 feedback.append(None)
                 continue
+            v_in = measurements.v_in
+            current_in = measurements.avg_input_current
             feedback.append(
                 {
                     "rpm": measurements.rpm,
-                    "watt_hours": measurements.watt_hours,
-                    "v_in": measurements.v_in,
+                    "watt": v_in * current_in,
+                    "v_in": v_in,
                 }
             )
 
         return feedback
+
+    # ===============================================
+    def IMU_init(self):
+        Sensor.autoConnect('/dev/ttyUSB1', Sensor.BaudRate.Baud921600)
+
+
+# EOF

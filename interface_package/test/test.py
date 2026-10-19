@@ -33,7 +33,6 @@ class SimulatedVESC:
         self.serial_port = serial_port
         self._current = 0.0
         self._rpm = 0.0
-        self._watt_hours = 0.0
         self._last = time.time()
 
     def set_current(self, current):
@@ -44,9 +43,10 @@ class SimulatedVESC:
         dt, self._last = now - self._last, now
         self._rpm += (self._current * 500 - self._rpm) * min(1.0, dt * 2)
         v_in = 24.0 + random.uniform(-0.05, 0.05)
-        self._watt_hours += abs(self._current) * v_in * dt / 3600
         return types.SimpleNamespace(
-            rpm=self._rpm, watt_hours=self._watt_hours, v_in=v_in
+            rpm=self._rpm,
+            v_in=v_in,
+            avg_input_current=abs(self._current),
         )
 
     def __exit__(self, *args):
@@ -76,8 +76,8 @@ from HIL_interface import HIL_Interface  # noqa: E402
 RealVESC = HIL_interface.VESC  # HIL_interface.VESC gets patched by the tests
 
 
-def make_measurements(rpm, watt_hours, v_in):
-    return types.SimpleNamespace(rpm=rpm, watt_hours=watt_hours, v_in=v_in)
+def make_measurements(rpm, v_in, current_in=0.0):
+    return types.SimpleNamespace(rpm=rpm, v_in=v_in, avg_input_current=current_in)
 
 
 class HILInterfaceTestBase(unittest.TestCase):
@@ -271,25 +271,29 @@ class TestDisabledMotors(HILInterfaceTestBase):
         two.set_current.assert_called_once_with(2)
         self.assertEqual(
             self.hil.RW_feedback(),
-            [None, {"rpm": 5, "watt_hours": 6, "v_in": 7}, None, None],
+            [None, {"rpm": 5, "watt": 42, "v_in": 6}, None, None],
         )
         self.hil.RW_motor_close()
         two.__exit__.assert_called_once_with(None, None, None)
 
 
 class TestFeedback(HILInterfaceTestBase):
-    def test_returns_rpm_watt_hours_v_in_per_motor(self):
+    def test_returns_rpm_watt_v_in_per_motor(self):
         motors = self.init_motors()
         for i, motor in enumerate(motors):
             motor.get_measurements.return_value = make_measurements(
-                1000 * (i + 1), 0.5 * (i + 1), 24.0 + i
+                1000 * (i + 1), 24.0 + i, 0.5 * (i + 1)
             )
         feedback = self.hil.RW_feedback()
         self.assertEqual(len(feedback), 4)
         for i, entry in enumerate(feedback):
             self.assertEqual(
                 entry,
-                {"rpm": 1000 * (i + 1), "watt_hours": 0.5 * (i + 1), "v_in": 24.0 + i},
+                {
+                    "rpm": 1000 * (i + 1),
+                    "watt": (24.0 + i) * 0.5 * (i + 1),
+                    "v_in": 24.0 + i,
+                },
             )
 
     def test_unresponsive_motor_gives_none(self):
@@ -384,7 +388,7 @@ class TestHardware(unittest.TestCase):
         self.assertEqual(len(feedback), 4)
         for i, entry in enumerate(feedback):
             self.assertIsNotNone(entry, f"motor {i + 1} did not respond")
-            self.assertEqual(set(entry), {"rpm", "watt_hours", "v_in"})
+            self.assertEqual(set(entry), {"rpm", "watt", "v_in"})
 
     def test_2_idle_readings_are_plausible(self):
         for i, entry in enumerate(self.hil.RW_feedback()):
@@ -392,7 +396,6 @@ class TestHardware(unittest.TestCase):
             self.assertGreater(entry["v_in"], 5, f"motor {i + 1} v_in too low")
             self.assertLess(entry["v_in"], 100, f"motor {i + 1} v_in too high")
             self.assertLess(abs(entry["rpm"]), 50, f"motor {i + 1} not at rest")
-            self.assertGreaterEqual(entry["watt_hours"], 0)
 
     def test_3_current_command_spins_each_motor(self):
         for i in range(4):
@@ -401,7 +404,6 @@ class TestHardware(unittest.TestCase):
                     command = [0, 0, 0, 0]
                     command[i] = sign * self.TEST_CURRENT
                     before = self._rpm(i)
-                    wh_before = self.hil.RW_feedback()[i]["watt_hours"]
                     after = self._run(command, self.SPIN_TIME)[i]
                     self._send_raw([0, 0, 0, 0])
 
@@ -411,8 +413,6 @@ class TestHardware(unittest.TestCase):
                         self.MIN_RPM_CHANGE,
                         f"motor {i + 1} rpm {before:.0f} -> {after['rpm']:.0f}",
                     )
-                    # cumulative energy counter must not go down
-                    self.assertGreaterEqual(after["watt_hours"], wh_before)
                     # let the wheel coast down before the next step
                     self._run([0, 0, 0, 0], 1.0)
 
@@ -488,7 +488,7 @@ class HILTestUI:
 
         grid = ttk.Frame(self.root, padding=8)
         grid.grid(row=2, column=0, sticky="ew")
-        heads = ["Use", "Motor", "Current (A)", "Time (s)", "", "", "State", "rpm", "Wh", "V in"]
+        heads = ["Use", "Motor", "Current (A)", "Time (s)", "", "", "State", "rpm", "Power (W)", "V in"]
         for col, head in enumerate(heads):
             ttk.Label(grid, text=head, font=("TkDefaultFont", 9, "bold")).grid(row=0, column=col, padx=6)
 
@@ -640,7 +640,7 @@ class HILTestUI:
                 if fb is None:
                     texts = ["-"] * 3
                 else:
-                    texts = [f"{fb['rpm']:.0f}", f"{fb['watt_hours']:.4f}", f"{fb['v_in']:.1f}"]
+                    texts = [f"{fb['rpm']:.0f}", f"{fb['watt']:.2f}", f"{fb['v_in']:.1f}"]
                 for label, text in zip(labels, texts):
                     label.config(text=text)
         except Exception as exc:
