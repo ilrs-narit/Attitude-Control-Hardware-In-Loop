@@ -1,0 +1,200 @@
+import minimalmodbus
+import serial
+
+COUNTS_PER_REV = 0x4000
+PITCH_M = 0.004
+MAX_DIST_M = 0.5
+MAX_SPEED = 3000
+MAX_ACC = 255
+
+MODBUS_ERRORS = (minimalmodbus.NoResponseError, minimalmodbus.InvalidResponseError)
+
+class RSInterface:
+    def __init__(self, portname="/dev/rs485", baudrate=115200):
+        """RS485 bus interface for the WITMOTION IMU and the 4 stepper motors.
+        Opens the serial port right away.
+
+        Args:
+            portname (str): serial port of the RS485 adapter
+            baudrate (int): bus baudrate, every device on the bus must match
+        """
+        self.rs_portname = portname
+        self.rs_baudrate = baudrate
+        self._imu_addr = 0x60
+        self._servo_addr = [0x01, 0x02, 0x03, 0x04]
+        self._imu = self._make(self._imu_addr)
+        self._servos = [self._make(addr) for addr in self._servo_addr]
+
+    def _make(self, addr):
+        """Modbus RTU instrument maker function
+
+        Args:
+            addr (int): Modbus slave address of the device
+
+        Returns:
+            minimalmodbus.Instrument: instrument set up for the bus
+        """
+        inst = minimalmodbus.Instrument(self.rs_portname, addr, mode=minimalmodbus.MODE_RTU)
+        inst.serial.baudrate = self.rs_baudrate
+        inst.serial.parity = serial.PARITY_NONE
+        inst.serial.stopbits = 1
+        inst.serial.timeout = 0.05
+        inst.clear_buffers_before_each_transaction = True
+        return inst
+
+    def _servo(self, servo_num):
+        """Motor instrument lookup function
+
+        Args:
+            servo_num (int): motor number, 1-4
+
+        Returns:
+            minimalmodbus.Instrument: instrument of that motor
+
+        Raises:
+            ValueError: servo_num is not 1-4
+        """
+        if servo_num not in (1, 2, 3, 4):
+            raise ValueError(f"invalid servo_num {servo_num}, expected 1-4")
+        return self._servos[servo_num - 1]
+
+    @staticmethod
+    def _clamp(value, low, high):
+        """Clamp function, keeps value inside [low, high]
+
+        Args:
+            value (float): value to clamp
+            low (float): lower limit
+            high (float): upper limit
+
+        Returns:
+            float: clamped value
+        """
+        return max(low, min(high, value))
+
+    def _move_words(self, dist, speed, acc):
+        """Move command register words function, clamps dist, speed and acc first
+
+        Args:
+            dist (float): distance (m), clamped to +-MAX_DIST_M
+            speed (int): motor speed (RPM), clamped to 0-MAX_SPEED
+            acc (int): acceleration, clamped to 0-MAX_ACC
+
+        Returns:
+            list: [acc, speed, high word, low word]
+        """
+        dist = self._clamp(dist, -MAX_DIST_M, MAX_DIST_M)
+        speed = int(self._clamp(speed, 0, MAX_SPEED))
+        acc = int(self._clamp(acc, 0, MAX_ACC))
+        counts = round(dist / PITCH_M * COUNTS_PER_REV)
+        return [acc, speed] + self._int32_words(counts)
+
+    @staticmethod
+    def _int32_words(value):
+        """int32 to Modbus register words function, two's complement for negative values
+
+        Args:
+            value (int): signed 32 bit value
+
+        Returns:
+            list: [high word, low word]
+        """
+        value &= 0xFFFFFFFF
+        return [value >> 16, value & 0xFFFF]
+
+    def yaw_imu_read(self):
+        """IMU reader function (WITMOTION z axis)
+
+        Returns:
+            list: [deg/s, deg]
+        """
+        # 0x39 = GZ ... 0x3F = Yaw, read in one transaction so both samples match
+        regs = self._imu.read_registers(0x39, 7, functioncode=3)
+        s16 = lambda v: v - 65536 if v > 32767 else v
+        return [s16(regs[0]) / 32768 * 2000, s16(regs[6]) / 32768 * 180]   # deg/s, deg
+
+    def servo_encoder_read(self):
+        """Stepper motor encoder reader function. Interface via RS485
+
+        Returns:
+            list: angles of each motor [deg, deg, deg, deg], multi-turn since
+                power on, None for a motor that did not answer
+        """
+        angles = []
+        for servo in self._servos:
+            try:
+                words = servo.read_registers(0x31, 3, functioncode=4)
+            except MODBUS_ERRORS:
+                angles.append(None)  # this motor did not answer
+                continue
+            raw = int.from_bytes(b"".join(w.to_bytes(2, "big") for w in words), "big", signed=True)
+            angles.append(raw * 360.0 / COUNTS_PER_REV)
+
+        return angles
+
+    def servo_position_read(self):
+        """Linear axis position of each motor
+
+        Returns:
+            list: positions of each axis [m, m, m, m], None for a motor that
+                did not answer
+        """
+        return [
+            None if angle is None else angle / 360.0 * PITCH_M
+            for angle in self.servo_encoder_read()
+        ]
+
+    def servo_go_home(self, servo_num):
+        """Stepper motor go home function
+
+        Args:
+            servo_num (int): motor number, 1-4
+        """
+        servo = self._servo(servo_num)
+        servo.write_register(0x91, 1, functioncode=6)
+
+    def servo_move_relative_axis(self, servo_num, dist, speed=200, acc=255):
+        """Stepper motor relative move function, moves from where the axis is now
+
+        Args:
+            servo_num (int): motor number, 1-4
+            dist (float): distance to move (m), negative moves backward, clamped to +-0.5
+            speed (int): motor speed (RPM), clamped to 0-3000
+            acc (int): acceleration, clamped to 0-255
+        """
+        servo = self._servo(servo_num)
+        dist = -1 * dist
+        servo.write_registers(0xF4, self._move_words(dist, speed, acc))
+
+    def servo_stop_relative_axis(self, servo_num, acc=255):
+        """Stepper motor relative move stop function
+
+        Args:
+            servo_num (int): motor number, 1-4
+            acc (int): deceleration, 0 stops at once, clamped to 0-255
+        """
+        servo = self._servo(servo_num)
+        servo.write_registers(0xF4, self._move_words(0, 0, acc))
+
+    def servo_move_abs_axis(self, servo_num, dist, speed=200, acc=255):
+        """Stepper motor absolute move function, moves to a position from the zero point
+
+        Args:
+            servo_num (int): motor number, 1-4
+            dist (float): target position (m), clamped to +-0.5
+            speed (int): motor speed (RPM), clamped to 0-3000
+            acc (int): acceleration, clamped to 0-255
+        """
+        dist = -1 * dist
+        servo = self._servo(servo_num)
+        servo.write_registers(0xF5, self._move_words(dist, speed, acc))
+
+    def servo_stop_abs_axis(self, servo_num, acc=255):
+        """Stepper motor absolute move stop function
+
+        Args:
+            servo_num (int): motor number, 1-4
+            acc (int): deceleration, 0 stops at once, clamped to 0-255
+        """
+        servo = self._servo(servo_num)
+        servo.write_registers(0xF5, self._move_words(0, 0, acc))

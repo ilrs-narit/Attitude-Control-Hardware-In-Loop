@@ -1,20 +1,21 @@
-"""Unit tests and a manual test UI for HIL_Interface.
+"""Unit tests and a manual test UI for VESCInterface in src/vesc_interface.py.
 
 Unit tests (VESC is mocked, no hardware or PyVESC git version needed):
-    python -m unittest interface_package/test/test.py -v
+    python -m unittest interface_package/test/test_vesc.py -v
 
 Automated hardware test on the real VESCs (spins each wheel, max 0.3 A):
-    python interface_package/test/test.py --hardware
+    python interface_package/test/test_vesc.py --hardware
 
 Test UI on the real VESCs (needs the PyVESC git version and the 4 ports):
-    python interface_package/test/test.py --ui
+    python interface_package/test/test_vesc.py --ui
 
 Test UI with simulated motors (no hardware):
-    python interface_package/test/test.py --ui --mock
+    python interface_package/test/test_vesc.py --ui --mock
 """
 
 import os
 import random
+import subprocess
 import sys
 import time
 import types
@@ -61,7 +62,9 @@ def _real_pyvesc_available():
         return False
 
 
-if MOCK_MODE or (not UI_MODE and not HARDWARE_MODE and not _real_pyvesc_available()):
+USING_FAKES = MOCK_MODE or (not UI_MODE and not HARDWARE_MODE and not _real_pyvesc_available())
+
+if USING_FAKES:
     # Replace pyvesc/serial before importing the module under test. The PyPI
     # pyvesc 1.0.5 has no VESC class and the real import fails.
     _fake_pyvesc = types.ModuleType("pyvesc")
@@ -69,26 +72,27 @@ if MOCK_MODE or (not UI_MODE and not HARDWARE_MODE and not _real_pyvesc_availabl
     sys.modules["pyvesc"] = _fake_pyvesc
     sys.modules.setdefault("serial", types.ModuleType("serial"))
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-import HIL_interface  # noqa: E402
-from HIL_interface import HIL_Interface  # noqa: E402
+SRC_DIR = os.path.join(os.path.dirname(__file__), "..", "src")
+sys.path.insert(0, SRC_DIR)
+import vesc_interface  # noqa: E402
+from vesc_interface import VESCInterface  # noqa: E402
 
-RealVESC = HIL_interface.VESC  # HIL_interface.VESC gets patched by the tests
+RealVESC = vesc_interface.VESC  # vesc_interface.VESC gets patched by the tests
 
 
 def make_measurements(rpm, v_in, current_in=0.0):
     return types.SimpleNamespace(rpm=rpm, v_in=v_in, avg_input_current=current_in)
 
 
-class HILInterfaceTestBase(unittest.TestCase):
+class VESCInterfaceTestBase(unittest.TestCase):
     def setUp(self):
-        original_vesc = HIL_interface.VESC
-        self.addCleanup(setattr, HIL_interface, "VESC", original_vesc)
+        original_vesc = vesc_interface.VESC
+        self.addCleanup(setattr, vesc_interface, "VESC", original_vesc)
         # every VESC(...) call returns a fresh mock motor
-        HIL_interface.VESC = mock.MagicMock(
+        vesc_interface.VESC = mock.MagicMock(
             side_effect=lambda **kwargs: mock.MagicMock(name=kwargs["serial_port"])
         )
-        self.hil = HIL_Interface()
+        self.hil = VESCInterface()
 
     def init_motors(self):
         self.hil.RW_motor_init()
@@ -100,7 +104,7 @@ class HILInterfaceTestBase(unittest.TestCase):
         ]
 
 
-class TestInit(HILInterfaceTestBase):
+class TestInit(VESCInterfaceTestBase):
     def test_ports(self):
         self.assertEqual(self.hil.vesc_one_port, "/dev/vesc_motor1")
         self.assertEqual(self.hil.vesc_two_port, "/dev/vesc_motor2")
@@ -109,7 +113,7 @@ class TestInit(HILInterfaceTestBase):
 
     def test_motor_init_opens_each_port_once(self):
         motors = self.init_motors()
-        ports = [c.kwargs["serial_port"] for c in HIL_interface.VESC.call_args_list]
+        ports = [c.kwargs["serial_port"] for c in vesc_interface.VESC.call_args_list]
         self.assertEqual(
             ports,
             [
@@ -159,9 +163,7 @@ class FakeSerial:
         self.is_open = False
 
 
-@unittest.skipUnless(
-    hasattr(RealVESC, "REPLY_TIMEOUT"), "needs the real pyvesc (GitHub version)"
-)
+@unittest.skipIf(USING_FAKES, "needs the real pyvesc (GitHub version)")
 class TestReliableRead(unittest.TestCase):
     def make_vesc(self, reply):
         vesc = object.__new__(RealVESC)  # skip __init__, no serial port needed
@@ -199,7 +201,7 @@ class TestReliableRead(unittest.TestCase):
         self.assertEqual(vesc.serial_port.sent, [b"abc"])
 
 
-class TestInitFailure(HILInterfaceTestBase):
+class TestInitFailure(VESCInterfaceTestBase):
     def test_already_opened_motors_are_closed_if_a_later_one_fails(self):
         opened = []
 
@@ -210,7 +212,7 @@ class TestInitFailure(HILInterfaceTestBase):
             opened.append(motor)
             return motor
 
-        HIL_interface.VESC = mock.MagicMock(side_effect=fake_vesc)
+        vesc_interface.VESC = mock.MagicMock(side_effect=fake_vesc)
         with self.assertRaises(TimeoutError):
             self.hil.RW_motor_init()
         self.assertEqual(len(opened), 2)
@@ -218,47 +220,46 @@ class TestInitFailure(HILInterfaceTestBase):
             motor.__exit__.assert_called_once_with(None, None, None)
 
 
-class TestCurrentControl(HILInterfaceTestBase):
+class TestCurrentControl(VESCInterfaceTestBase):
     def test_each_motor_gets_its_own_current(self):
         motors = self.init_motors()
-        self.hil.RW_current_control([1.0, 2.0, 3.0, 4.0])
+        self.hil.current_control(1.0, 2.0, 3.0, 4.0)
         for motor, expected in zip(motors, [1.0, 2.0, 3.0, 4.0]):
             motor.set_current.assert_called_once_with(expected)
 
     def test_before_init_raises(self):
         with self.assertRaises(AttributeError):
-            self.hil.RW_current_control([0, 0, 0, 0])
+            self.hil.current_control(0, 0, 0, 0)
 
 
-class TestTorqueControl(HILInterfaceTestBase):
+class TestTorqueControl(VESCInterfaceTestBase):
     def test_runs_and_reaches_every_motor(self):
-        # Fails with NameError if RW_current_control is called without self.
+        # Fails with NameError if current_control is called without self.
         motors = self.init_motors()
-        self.hil.RW_torque_control([0.1, 0.2, 0.3, 0.4])
+        self.hil.torque_control(0.1, 0.2, 0.3, 0.4)
         for motor in motors:
             motor.set_current.assert_called_once()
 
     def test_zero_torque_gives_zero_current(self):
         motors = self.init_motors()
-        self.hil.RW_torque_control([0, 0, 0, 0])
+        self.hil.torque_control(0, 0, 0, 0)
         for motor in motors:
             motor.set_current.assert_called_once_with(0)
 
     def test_torque_to_current_uses_torque_constant(self):
-        # Km = 0.00925 looks like a torque constant (Nm/A), so
-        # current = torque / Km. The code currently does torque * Km.
+        # Km = 0.00925 is the torque constant (Nm/A), so current = torque / Km
         motors = self.init_motors()
         torque = 0.0925
-        self.hil.RW_torque_control([torque] * 4)
+        self.hil.torque_control(torque, torque, torque, torque)
         expected = torque / self.hil.Km
         for motor in motors:
             self.assertAlmostEqual(motor.set_current.call_args.args[0], expected)
 
 
-class TestDisabledMotors(HILInterfaceTestBase):
+class TestDisabledMotors(VESCInterfaceTestBase):
     def test_only_enabled_motors_are_opened(self):
         self.hil.RW_motor_init([False, True, False, True])
-        ports = [c.kwargs["serial_port"] for c in HIL_interface.VESC.call_args_list]
+        ports = [c.kwargs["serial_port"] for c in vesc_interface.VESC.call_args_list]
         self.assertEqual(ports, ["/dev/vesc_motor2", "/dev/vesc_motor4"])
         self.assertIsNone(self.hil.RW_motor_one)
         self.assertIsNone(self.hil.RW_motor_three)
@@ -267,24 +268,24 @@ class TestDisabledMotors(HILInterfaceTestBase):
         self.hil.RW_motor_init([False, True, False, False])
         two = self.hil.RW_motor_two
         two.get_measurements.return_value = make_measurements(5, 6, 7)
-        self.hil.RW_current_control([1, 2, 3, 4])
+        self.hil.current_control(1, 2, 3, 4)
         two.set_current.assert_called_once_with(2)
         self.assertEqual(
-            self.hil.RW_feedback(),
+            self.hil.feedback(),
             [None, {"rpm": 5, "watt": 42, "v_in": 6}, None, None],
         )
-        self.hil.RW_motor_close()
+        self.hil.motor_close()
         two.__exit__.assert_called_once_with(None, None, None)
 
 
-class TestFeedback(HILInterfaceTestBase):
+class TestFeedback(VESCInterfaceTestBase):
     def test_returns_rpm_watt_v_in_per_motor(self):
         motors = self.init_motors()
         for i, motor in enumerate(motors):
             motor.get_measurements.return_value = make_measurements(
                 1000 * (i + 1), 24.0 + i, 0.5 * (i + 1)
             )
-        feedback = self.hil.RW_feedback()
+        feedback = self.hil.feedback()
         self.assertEqual(len(feedback), 4)
         for i, entry in enumerate(feedback):
             self.assertEqual(
@@ -301,18 +302,93 @@ class TestFeedback(HILInterfaceTestBase):
         for motor in motors:
             motor.get_measurements.return_value = make_measurements(1, 2, 3)
         motors[2].get_measurements.return_value = None
-        feedback = self.hil.RW_feedback()
+        feedback = self.hil.feedback()
         self.assertIsNone(feedback[2])
         self.assertIsNotNone(feedback[0])
         self.assertIsNotNone(feedback[3])
 
 
-class TestClose(HILInterfaceTestBase):
+class TestClose(VESCInterfaceTestBase):
     def test_zero_current_then_close_for_all(self):
         motors = self.init_motors()
-        self.hil.RW_motor_close()
+        self.hil.motor_close()
         for motor in motors:
             motor.set_current.assert_called_once_with(0)
+            motor.__exit__.assert_called_once_with(None, None, None)
+
+    def test_a_failing_motor_does_not_stop_the_others_from_closing(self):
+        motors = self.init_motors()
+        motors[1].set_current.side_effect = OSError("port gone")
+        with self.assertRaises(OSError):
+            self.hil.motor_close()
+        for motor in motors:
+            motor.set_current.assert_called_once_with(0)
+            motor.__exit__.assert_called_once_with(None, None, None)
+
+    def test_close_twice_and_commands_after_close_do_not_touch_the_motors(self):
+        motors = self.init_motors()
+        self.hil.motor_close()
+        self.hil.motor_close()
+        self.hil.current_control(1, 1, 1, 1)
+        self.assertEqual(self.hil.feedback(), [None] * 4)
+        for motor in motors:
+            motor.set_current.assert_called_once_with(0)
+            motor.__exit__.assert_called_once_with(None, None, None)
+
+
+class TestLibraryUsage(VESCInterfaceTestBase):
+    """The library can be imported and used the way a user's script uses it."""
+
+    PUBLIC_FUNCTIONS = (
+        "RW_motor_init",
+        "motor_close",
+        "current_control",
+        "torque_control",
+        "feedback",
+    )
+
+    @unittest.skipIf(USING_FAKES, "needs the real serial and pyvesc packages")
+    def test_imports_in_a_fresh_interpreter(self):
+        # no fakes from this file, just what a user's script would get
+        code = (
+            f"import sys; sys.path.insert(0, {os.path.abspath(SRC_DIR)!r}); "
+            "from vesc_interface import VESCInterface; VESCInterface()"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_public_functions_exist(self):
+        for name in self.PUBLIC_FUNCTIONS:
+            with self.subTest(function=name):
+                self.assertTrue(callable(getattr(VESCInterface, name, None)))
+
+    def test_creating_the_object_does_not_touch_the_hardware(self):
+        vesc_interface.VESC.assert_not_called()
+
+    def test_usage_like_the_example_script(self):
+        # init, then a few loops of feedback + command, then close
+        self.hil.RW_motor_init()
+        motors = [
+            self.hil.RW_motor_one,
+            self.hil.RW_motor_two,
+            self.hil.RW_motor_three,
+            self.hil.RW_motor_four,
+        ]
+        for i, motor in enumerate(motors):
+            motor.get_measurements.return_value = make_measurements(100 * i, 24.0, 0.5)
+        for _ in range(3):
+            feedback = self.hil.feedback()
+            self.assertEqual([f["rpm"] for f in feedback], [0, 100, 200, 300])
+            self.assertEqual([f["watt"] for f in feedback], [12.0] * 4)
+            self.hil.current_control(0.1, 0, 0, 0)
+            self.hil.torque_control(0, 0, 0, self.hil.Km)
+        motors[0].set_current.assert_any_call(0.1)
+        motors[3].set_current.assert_any_call(1.0)  # torque Km -> 1 A
+        self.hil.motor_close()
+        for motor in motors:
+            motor.set_current.assert_called_with(0)  # the last command is always 0 A
             motor.__exit__.assert_called_once_with(None, None, None)
 
 
@@ -321,7 +397,7 @@ class TestHardware(unittest.TestCase):
     """Runs against the four real VESCs. Wheels WILL spin, at most MAX_CURRENT.
 
     Every command goes through a guard that refuses anything above
-    MAX_CURRENT, including the current computed by RW_torque_control.
+    MAX_CURRENT, including the current computed by torque_control.
     The sign check assumes positive current gives positive rpm; if a motor's
     direction is inverted in VESC Tool that motor's check will fail.
     """
@@ -343,19 +419,19 @@ class TestHardware(unittest.TestCase):
         if answer.strip().lower() != "yes":
             raise unittest.SkipTest("not confirmed by the user")
 
-        cls.hil = HIL_Interface()
-        cls._send_raw = cls.hil.RW_current_control
+        cls.hil = VESCInterface()
+        cls._send_raw = cls.hil.current_control
 
-        def guarded_current_control(list_current):
+        def guarded_current_control(*list_current):
             for current in list_current:
                 if abs(current) > cls.MAX_CURRENT + 1e-9:
                     raise AssertionError(
                         f"refusing {current} A, limit is {cls.MAX_CURRENT} A"
                     )
-            cls._send_raw(list_current)
+            cls._send_raw(*list_current)
 
-        # RW_torque_control calls self.RW_current_control, so it is guarded too
-        cls.hil.RW_current_control = guarded_current_control
+        # torque_control calls self.current_control, so it is guarded too
+        cls.hil.current_control = guarded_current_control
         cls.hil.RW_motor_init()
 
     @classmethod
@@ -363,35 +439,35 @@ class TestHardware(unittest.TestCase):
         hil = getattr(cls, "hil", None)
         if hil is not None and hasattr(hil, "RW_motor_four"):
             try:
-                cls._send_raw([0, 0, 0, 0])
+                cls._send_raw(0, 0, 0, 0)
             finally:
-                hil.RW_motor_close()
+                hil.motor_close()
 
     def tearDown(self):
-        self._send_raw([0, 0, 0, 0])
+        self._send_raw(0, 0, 0, 0)
 
     def _rpm(self, i):
-        return self.hil.RW_feedback()[i]["rpm"]
+        return self.hil.feedback()[i]["rpm"]
 
     def _run(self, command, seconds):
         """Resend `command` every STEP for `seconds`, return the last feedback."""
         feedback = None
         end = time.time() + seconds
         while time.time() < end:
-            self.hil.RW_current_control(command)
-            feedback = self.hil.RW_feedback()
+            self.hil.current_control(*command)
+            feedback = self.hil.feedback()
             time.sleep(self.STEP)
         return feedback
 
     def test_1_all_motors_respond(self):
-        feedback = self.hil.RW_feedback()
+        feedback = self.hil.feedback()
         self.assertEqual(len(feedback), 4)
         for i, entry in enumerate(feedback):
             self.assertIsNotNone(entry, f"motor {i + 1} did not respond")
             self.assertEqual(set(entry), {"rpm", "watt", "v_in"})
 
     def test_2_idle_readings_are_plausible(self):
-        for i, entry in enumerate(self.hil.RW_feedback()):
+        for i, entry in enumerate(self.hil.feedback()):
             self.assertIsNotNone(entry, f"motor {i + 1} did not respond")
             self.assertGreater(entry["v_in"], 5, f"motor {i + 1} v_in too low")
             self.assertLess(entry["v_in"], 100, f"motor {i + 1} v_in too high")
@@ -405,7 +481,7 @@ class TestHardware(unittest.TestCase):
                     command[i] = sign * self.TEST_CURRENT
                     before = self._rpm(i)
                     after = self._run(command, self.SPIN_TIME)[i]
-                    self._send_raw([0, 0, 0, 0])
+                    self._send_raw(0, 0, 0, 0)
 
                     change = sign * (after["rpm"] - before)
                     self.assertGreater(
@@ -419,27 +495,27 @@ class TestHardware(unittest.TestCase):
     def test_4_zero_current_stops_accelerating(self):
         command = [self.TEST_CURRENT, 0, 0, 0]
         peak = self._run(command, self.SPIN_TIME)[0]["rpm"]
-        self._send_raw([0, 0, 0, 0])
+        self._send_raw(0, 0, 0, 0)
         later = self._run([0, 0, 0, 0], 1.0)[0]["rpm"]
         self.assertLessEqual(abs(later), abs(peak) + self.MIN_RPM_CHANGE)
 
     def test_5_torque_command_spins_motor(self):
-        # torque for TEST_CURRENT amps, via RW_torque_control (divides by Km)
+        # torque for TEST_CURRENT amps, via torque_control (divides by Km)
         torque = self.TEST_CURRENT * self.hil.Km
         before = self._rpm(0)
         end = time.time() + self.SPIN_TIME
         while time.time() < end:
-            self.hil.RW_torque_control([torque, 0, 0, 0])
+            self.hil.torque_control(torque, 0, 0, 0)
             time.sleep(self.STEP)
         after = self._rpm(0)
-        self._send_raw([0, 0, 0, 0])
+        self._send_raw(0, 0, 0, 0)
         self.assertGreater(after - before, self.MIN_RPM_CHANGE)
 
     def test_6_guard_blocks_over_limit(self):
         with self.assertRaises(AssertionError):
-            self.hil.RW_current_control([self.MAX_CURRENT + 0.1, 0, 0, 0])
+            self.hil.current_control(self.MAX_CURRENT + 0.1, 0, 0, 0)
         with self.assertRaises(AssertionError):
-            self.hil.RW_torque_control([1.0, 0, 0, 0])
+            self.hil.torque_control(1.0, 0, 0, 0)
 
 
 class HILTestUI:
@@ -459,7 +535,7 @@ class HILTestUI:
         from tkinter import ttk
 
         self.tk = tk
-        self.hil = HIL_Interface()
+        self.hil = VESCInterface()
         self.connected = False
         self.runs = [None] * 4  # (current, end_time) while a wheel is running
         self._last_active = False
@@ -573,7 +649,7 @@ class HILTestUI:
         self.runs = [None] * 4
         self._last_active = False
         try:
-            self.hil.RW_motor_close()
+            self.hil.motor_close()
         except Exception as exc:
             self.status.set(f"Close error: {exc}")
         else:
@@ -612,7 +688,7 @@ class HILTestUI:
                 self.state_labels[k].config(text="stopped")
             self.runs[k] = None
         if self.connected:
-            self.hil.RW_current_control([0, 0, 0, 0])
+            self.hil.current_control(0, 0, 0, 0)
             self._last_active = False
             self.status.set("Stopped all, 0 A sent")
 
@@ -634,9 +710,9 @@ class HILTestUI:
                     self.state_labels[k].config(text=f"{current:g} A, {end - now:.1f} s left")
             active = any(run is not None for run in self.runs)
             if active or self._last_active:  # one more 0 A after the last run ends
-                self.hil.RW_current_control(command)
+                self.hil.current_control(*command)
             self._last_active = active
-            for labels, fb in zip(self.fb_labels, self.hil.RW_feedback()):
+            for labels, fb in zip(self.fb_labels, self.hil.feedback()):
                 if fb is None:
                     texts = ["-"] * 3
                 else:
@@ -646,7 +722,7 @@ class HILTestUI:
         except Exception as exc:
             self.runs = [None] * 4
             try:
-                self.hil.RW_current_control([0, 0, 0, 0])
+                self.hil.current_control(0, 0, 0, 0)
             except Exception:
                 pass
             self.status.set(f"Error, all stopped: {exc}")

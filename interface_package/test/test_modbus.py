@@ -1,45 +1,404 @@
-import minimalmodbus, serial, time
+"""Unit tests and a manual test UI for RSInterface in src/rs_interface.py
+(MKS servos + WITMOTION IMU over RS485 Modbus RTU).
 
-PORT, BAUD = "/dev/ttyUSB0", 115200
+Unit tests (the Modbus instruments are simulated, no hardware needed):
+    python -m unittest interface_package/test/test_modbus.py -v
 
-def make(addr):
-    inst = minimalmodbus.Instrument(PORT, addr, mode=minimalmodbus.MODE_RTU)
-    inst.serial.baudrate = BAUD
-    inst.serial.parity = serial.PARITY_NONE
-    inst.serial.stopbits = 1
-    inst.serial.timeout = 0.05
-    inst.clear_buffers_before_each_transaction = True
-    return inst
+Print encoders and IMU yaw in a loop:
+    python interface_package/test/test_modbus.py
 
-servos = [make(addr) for addr in (0x01, 0x02, 0x03, 0x04)]
-imu = make(0x60)
+Test UI on the real motors:
+    python interface_package/test/test_modbus.py --ui
 
-COUNTS_PER_REV = 0x4000  # MKS encoder counts for one turn
+Test UI with simulated motors (no hardware):
+    python interface_package/test/test_modbus.py --ui --mock
+"""
 
-def read_imu():
-    gz, = imu.read_registers(0x39, 1, functioncode=3)
-    yaw, = imu.read_registers(0x3F, 1, functioncode=3)
-    s16 = lambda v: v - 65536 if v > 32767 else v
-    return s16(gz) / 32768 * 2000, s16(yaw) / 32768 * 180   # deg/s, deg
+import os
+import sys
+import time
+import types
+import unittest
+from unittest import mock
 
-def read_encoder(servo):
-    # MKS manual 3.1.2: function 04H, register 0x31, 3 registers = int48 cumulative encoder
-    words = servo.read_registers(0x31, 3, functioncode=4)
-    raw = int.from_bytes(b"".join(w.to_bytes(2, "big") for w in words), "big", signed=True)
-    return raw * 360.0 / COUNTS_PER_REV   # deg, multi-turn since power on
+UI_MODE = "--ui" in sys.argv
+MOCK_MODE = "--mock" in sys.argv
 
-def read_all_encoders():
-    angles = []
-    for servo in servos:
+try:
+    import minimalmodbus  # noqa: F401
+    import serial
+except ImportError:
+    # the unit tests simulate the instruments, the real libraries are only
+    # needed to import the module under test
+    _fake_minimalmodbus = types.ModuleType("minimalmodbus")
+    _fake_minimalmodbus.MODE_RTU = "rtu"
+    _fake_minimalmodbus.NoResponseError = type("NoResponseError", (IOError,), {})
+    _fake_minimalmodbus.InvalidResponseError = type("InvalidResponseError", (IOError,), {})
+    _fake_minimalmodbus.Instrument = mock.MagicMock()
+    sys.modules["minimalmodbus"] = _fake_minimalmodbus
+    serial = types.ModuleType("serial")
+    serial.PARITY_NONE = "N"
+    serial.SerialException = type("SerialException", (IOError,), {})
+    sys.modules["serial"] = serial
+
+SRC_DIR = os.path.join(os.path.dirname(__file__), "..", "src")
+sys.path.insert(0, SRC_DIR)
+import rs_interface  # noqa: E402
+from rs_interface import (  # noqa: E402
+    COUNTS_PER_REV,
+    MAX_ACC,
+    MAX_DIST_M,
+    MAX_SPEED,
+    MODBUS_ERRORS,
+    PITCH_M,
+    RSInterface,
+)
+
+
+class FakeInstrument:
+    """Simulated MKS servo / IMU: position moves toward the target at the commanded speed."""
+
+    def __init__(self, port, addr, mode=None):
+        self.address = addr
+        self.serial = types.SimpleNamespace()  # RSInterface sets baudrate etc. on it
+        self.imu_words = [0] * 7  # 0x39 GZ ... 0x3F yaw
+        self.answers = True  # False: behaves like an unplugged motor
+        self.writes = []
+        self._pos = 0.0     # counts
+        self._target = 0.0
+        self._rpm = 0
+        self._last = time.time()
+
+    def _update(self):
+        if not self.answers:
+            raise rs_interface.minimalmodbus.NoResponseError("no answer")
+        now = time.time()
+        step = self._rpm / 60 * COUNTS_PER_REV * (now - self._last)
+        self._last = now
+        error = self._target - self._pos
+        self._pos = self._target if abs(error) <= step else self._pos + step * (1 if error > 0 else -1)
+
+    def read_registers(self, register, count, functioncode=3):
+        self._update()
+        if register == 0x31 and functioncode == 4:
+            raw = int(self._pos) & 0xFFFFFFFFFFFF
+            return [(raw >> 32) & 0xFFFF, (raw >> 16) & 0xFFFF, raw & 0xFFFF]
+        if register == 0x39 and functioncode == 3:
+            return list(self.imu_words[:count])
+        return [0] * count
+
+    def write_register(self, register, value, functioncode=6):
+        self._update()
+        self.writes.append((register, value))
+        if register == 0x91 and value == 1:
+            self._rpm, self._target = 300, 0.0
+
+    def write_registers(self, register, values):
+        self._update()
+        self.writes.append((register, list(values)))
+        acc, speed, hi, lo = values
+        axis = int.from_bytes(((hi << 16) | lo).to_bytes(4, "big"), "big", signed=True)
+        if speed == 0:
+            self._target = self._pos
+        elif register == 0xF4:
+            self._rpm, self._target = speed, self._pos + axis
+        elif register == 0xF5:
+            self._rpm, self._target = speed, float(axis)
+
+
+def connect():
+    """RSInterface on the real bus, or on simulated instruments with --mock"""
+    if MOCK_MODE:
+        rs_interface.minimalmodbus.Instrument = FakeInstrument
+    return RSInterface()
+
+
+# rs_interface flips every move command (dist = -1 * dist), the encoder is not flipped
+MOVE_SIGN = -1
+
+
+def words_to_int32(hi, lo):
+    return int.from_bytes(((hi << 16) | lo).to_bytes(4, "big"), "big", signed=True)
+
+
+class RSInterfaceTestBase(unittest.TestCase):
+    def setUp(self):
+        self.made = {}
+
+        def make(port, addr, mode=None):
+            instrument = FakeInstrument(port, addr, mode)
+            self.made[addr] = instrument
+            return instrument
+
+        patcher = mock.patch.object(rs_interface.minimalmodbus, "Instrument", side_effect=make)
+        self.instrument_class = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.rs = RSInterface()
+        self.imu = self.made[0x60]
+        self.servos = [self.made[addr] for addr in (0x01, 0x02, 0x03, 0x04)]
+
+    def last_move(self, servo):
+        """(register, acc, speed, counts) of the last move command sent"""
+        register, (acc, speed, hi, lo) = servo.writes[-1]
+        return register, acc, speed, words_to_int32(hi, lo)
+
+
+class TestInit(RSInterfaceTestBase):
+    def test_opens_the_imu_and_four_servos_once(self):
+        self.assertEqual(sorted(self.made), [0x01, 0x02, 0x03, 0x04, 0x60])
+        self.assertEqual(self.instrument_class.call_count, 5)
+
+    def test_serial_settings(self):
+        for instrument in self.made.values():
+            self.assertEqual(instrument.serial.baudrate, 115200)
+            self.assertEqual(instrument.serial.parity, serial.PARITY_NONE)
+            self.assertEqual(instrument.serial.stopbits, 1)
+            self.assertTrue(instrument.clear_buffers_before_each_transaction)
+        port = self.instrument_class.call_args.args[0]
+        self.assertEqual(port, "/dev/rs485")
+
+
+class TestImu(RSInterfaceTestBase):
+    def test_rate_and_yaw_are_scaled(self):
+        self.imu.imu_words = [16384, 0, 0, 0, 0, 0, 8192]
+        self.assertEqual(self.rs.yaw_imu_read(), [1000.0, 45.0])
+
+    def test_negative_values(self):
+        self.imu.imu_words = [65536 - 16384, 0, 0, 0, 0, 0, 65536 - 8192]
+        self.assertEqual(self.rs.yaw_imu_read(), [-1000.0, -45.0])
+
+
+class TestEncoder(RSInterfaceTestBase):
+    def test_one_turn_each_way(self):
+        self.servos[0]._pos = COUNTS_PER_REV
+        self.servos[1]._pos = -COUNTS_PER_REV
+        self.assertEqual(self.rs.servo_encoder_read(), [360.0, -360.0, 0.0, 0.0])
+        self.assertEqual(self.rs.servo_position_read(), [PITCH_M, -PITCH_M, 0.0, 0.0])
+
+    def test_motor_that_does_not_answer_gives_none(self):
+        self.servos[2].answers = False
+        self.assertEqual(self.rs.servo_encoder_read(), [0.0, 0.0, None, 0.0])
+        self.assertEqual(self.rs.servo_position_read(), [0.0, 0.0, None, 0.0])
+
+
+class TestMove(RSInterfaceTestBase):
+    def test_relative_move_in_metres(self):
+        self.rs.servo_move_relative_axis(2, -PITCH_M, speed=600, acc=10)
+        self.assertEqual(self.last_move(self.servos[1]), (0xF4, 10, 600, MOVE_SIGN * -COUNTS_PER_REV))
+
+    def test_absolute_move_in_metres(self):
+        self.rs.servo_move_abs_axis(3, 2 * PITCH_M, speed=300, acc=2)
+        self.assertEqual(self.last_move(self.servos[2]), (0xF5, 2, 300, MOVE_SIGN * 2 * COUNTS_PER_REV))
+
+    def test_only_the_chosen_servo_moves(self):
+        self.rs.servo_move_relative_axis(4, 0.01)
+        self.assertEqual([len(servo.writes) for servo in self.servos], [0, 0, 0, 1])
+
+    def test_dist_speed_and_acc_are_clamped(self):
+        max_counts = MOVE_SIGN * round(MAX_DIST_M / PITCH_M * COUNTS_PER_REV)
+        cases = [
+            ((2.0, 9999, 999), (MAX_ACC, MAX_SPEED, max_counts)),
+            ((-2.0, -5, -1), (0, 0, -max_counts)),
+        ]
+        for move in (self.rs.servo_move_relative_axis, self.rs.servo_move_abs_axis):
+            for (dist, speed, acc), expected in cases:
+                with self.subTest(move=move.__name__, dist=dist):
+                    move(1, dist, speed=speed, acc=acc)
+                    self.assertEqual(self.last_move(self.servos[0])[1:], expected)
+
+    def test_invalid_servo_num_is_refused_and_nothing_moves(self):
+        for servo_num in (0, 5, -1):
+            with self.subTest(servo_num=servo_num):
+                with self.assertRaises(ValueError):
+                    self.rs.servo_move_relative_axis(servo_num, 0.01)
+        self.assertEqual([servo.writes for servo in self.servos], [[]] * 4)
+
+    def test_simulated_servo_reaches_the_target(self):
+        self.rs.servo_move_relative_axis(1, PITCH_M / 4, speed=MAX_SPEED, acc=255)
+        time.sleep(0.02)  # a quarter turn at 3000 RPM takes 5 ms
+        self.assertEqual(self.rs.servo_encoder_read()[0], MOVE_SIGN * 90.0)
+
+
+class TestStopAndHome(RSInterfaceTestBase):
+    def test_stop_sends_speed_zero_with_the_given_acc(self):
+        self.rs.servo_stop_relative_axis(1, acc=0)
+        self.rs.servo_stop_abs_axis(2)
+        self.assertEqual(self.last_move(self.servos[0]), (0xF4, 0, 0, 0))
+        self.assertEqual(self.last_move(self.servos[1]), (0xF5, 255, 0, 0))
+
+    def test_go_home(self):
+        self.rs.servo_go_home(3)
+        self.assertEqual(self.servos[2].writes, [(0x91, 1)])
+
+
+class ServoTestUI:
+    """Tkinter panel to move each MKS servo on its own.
+
+    Each row: set speed (RPM) and acc, then move by a relative angle (deg) or to
+    an absolute position (m on the lead screw). Stop sends speed 0 for the last
+    mode used. Encoders and IMU are read every PERIOD_MS.
+    """
+
+    PERIOD_MS = 200
+    MAX_RPM = MAX_SPEED
+
+    def __init__(self, rs):
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.rs = rs
+        self.servo_addrs = rs._servo_addr
+        self.last_mode = ["rel"] * len(self.servo_addrs)
+
+        self.root = tk.Tk()
+        self.root.title("MKS servo test" + (" (mock)" if MOCK_MODE else ""))
+
+        top = ttk.Frame(self.root, padding=8)
+        top.grid(row=0, column=0, sticky="ew")
+        ttk.Button(top, text="Home all", command=self.on_home_all).grid(row=0, column=0, padx=2)
+        tk.Button(top, text="STOP ALL", bg="#c62828", fg="white",
+                  command=self.on_stop_all).grid(row=0, column=1, padx=8)
+        self.imu_label = ttk.Label(top, text="IMU -")
+        self.imu_label.grid(row=0, column=2, padx=8)
+
+        grid = ttk.Frame(self.root, padding=8)
+        grid.grid(row=1, column=0, sticky="ew")
+        heads = ["Motor", "Speed (RPM)", "Acc", "Relative (deg)", "", "Absolute (m)", "",
+                 "", "", "Angle (deg)", "Position (m)"]
+        for col, head in enumerate(heads):
+            ttk.Label(grid, text=head, font=("TkDefaultFont", 9, "bold")).grid(row=0, column=col, padx=6)
+
+        self.speed_vars, self.acc_vars, self.rel_vars, self.abs_vars = [], [], [], []
+        self.angle_labels, self.pos_labels = [], []
+        for k, addr in enumerate(self.servo_addrs):
+            row = k + 1
+            ttk.Label(grid, text=f"M{k + 1} (0x{addr:02X})").grid(row=row, column=0, padx=6, pady=4)
+            speed, acc = tk.StringVar(value="300"), tk.StringVar(value="2")
+            rel, absolute = tk.StringVar(value="90"), tk.StringVar(value="0.0")
+            for col, var in ((1, speed), (2, acc), (3, rel), (5, absolute)):
+                ttk.Entry(grid, textvariable=var, width=8).grid(row=row, column=col, padx=4)
+            ttk.Button(grid, text="Move rel", command=lambda i=k: self.on_move_rel(i)).grid(row=row, column=4, padx=2)
+            ttk.Button(grid, text="Move abs", command=lambda i=k: self.on_move_abs(i)).grid(row=row, column=6, padx=2)
+            ttk.Button(grid, text="Home", width=6, command=lambda i=k: self.on_home(i)).grid(row=row, column=7, padx=2)
+            ttk.Button(grid, text="Stop", width=6, command=lambda i=k: self.on_stop(i)).grid(row=row, column=8, padx=2)
+            labels = [ttk.Label(grid, text="-", width=11) for _ in range(2)]
+            labels[0].grid(row=row, column=9, padx=6)
+            labels[1].grid(row=row, column=10, padx=6)
+            self.speed_vars.append(speed)
+            self.acc_vars.append(acc)
+            self.rel_vars.append(rel)
+            self.abs_vars.append(absolute)
+            self.angle_labels.append(labels[0])
+            self.pos_labels.append(labels[1])
+
+        port = "mock motors" if MOCK_MODE else rs.rs_portname
+        self.status = tk.StringVar(value=f"Connected to {port}")
+        ttk.Label(self.root, textvariable=self.status, padding=8).grid(row=2, column=0, sticky="w")
+
+        self.root.after(self.PERIOD_MS, self.tick)
+
+    @staticmethod
+    def _number(text):
         try:
-            angles.append(read_encoder(servo))
-        except (minimalmodbus.NoResponseError, minimalmodbus.InvalidResponseError):
-            angles.append(None)   # this motor did not answer
-    return angles
+            return float(text)
+        except ValueError:
+            return None
 
-while True:
-    rate, yaw = read_imu()
-    angles = read_all_encoders()
-    print(f"yaw {yaw:8.2f} deg | " + "  ".join(
-        f"M{i + 1} {a:10.2f}" if a is not None else f"M{i + 1} {'---':>10}"
-        for i, a in enumerate(angles)))
+    def _speed_acc(self, k):
+        speed, acc = self._number(self.speed_vars[k].get()), self._number(self.acc_vars[k].get())
+        if speed is None or acc is None:
+            self.status.set(f"M{k + 1}: speed and acc must be numbers")
+        elif not 0 < speed <= self.MAX_RPM:
+            self.status.set(f"M{k + 1}: speed must be above 0 and at most {self.MAX_RPM} RPM")
+        elif not 0 <= acc <= MAX_ACC:
+            self.status.set(f"M{k + 1}: acc must be 0 to {MAX_ACC}")
+        else:
+            return int(speed), int(acc)
+        return None
+
+    def _send(self, k, text, command, *args):
+        try:
+            command(k + 1, *args)
+        except (*MODBUS_ERRORS, serial.SerialException) as exc:
+            self.status.set(f"M{k + 1}: {text} failed: {exc}")
+        else:
+            self.status.set(f"M{k + 1}: {text}")
+
+    def on_move_rel(self, k):
+        degrees, limits = self._number(self.rel_vars[k].get()), self._speed_acc(k)
+        if degrees is None:
+            self.status.set(f"M{k + 1}: relative angle must be a number")
+        elif abs(degrees / 360 * PITCH_M) > MAX_DIST_M:
+            max_degrees = MAX_DIST_M / PITCH_M * 360
+            self.status.set(f"M{k + 1}: relative angle must be at most {max_degrees:g} deg")
+        elif limits:
+            speed, acc = limits
+            self.last_mode[k] = "rel"
+            dist = degrees / 360 * PITCH_M
+            self._send(k, f"move {degrees:+g} deg at {speed} RPM",
+                       self.rs.servo_move_relative_axis, dist, speed, acc)
+
+    def on_move_abs(self, k):
+        dist, limits = self._number(self.abs_vars[k].get()), self._speed_acc(k)
+        if dist is None:
+            self.status.set(f"M{k + 1}: absolute position must be a number")
+        elif abs(dist) > MAX_DIST_M:
+            self.status.set(f"M{k + 1}: absolute position must be at most {MAX_DIST_M} m")
+        elif limits:
+            speed, acc = limits
+            self.last_mode[k] = "abs"
+            self._send(k, f"go to {dist:g} m at {speed} RPM",
+                       self.rs.servo_move_abs_axis, dist, speed, acc)
+
+    def on_home(self, k):
+        self._send(k, "go home", self.rs.servo_go_home)
+
+    def on_home_all(self):
+        for k in range(len(self.servo_addrs)):
+            self.on_home(k)
+
+    def on_stop(self, k):
+        acc = self._number(self.acc_vars[k].get())
+        acc = int(acc) if acc is not None and 0 <= acc <= MAX_ACC else 2
+        if self.last_mode[k] == "rel":
+            stop = self.rs.servo_stop_relative_axis
+        else:
+            stop = self.rs.servo_stop_abs_axis
+        self._send(k, "stop", stop, acc)
+
+    def on_stop_all(self):
+        for k in range(len(self.servo_addrs)):
+            self.on_stop(k)
+        self.status.set("Stop sent to all motors")
+
+    def tick(self):
+        try:
+            angles = self.rs.servo_encoder_read()
+        except serial.SerialException as exc:
+            self.status.set(f"Serial error: {exc}")
+            angles = [None] * len(self.servo_addrs)
+        for k, angle in enumerate(angles):
+            self.angle_labels[k].config(text="---" if angle is None else f"{angle:10.2f}")
+            self.pos_labels[k].config(text="---" if angle is None else f"{angle / 360 * PITCH_M:10.5f}")
+        try:
+            rate, yaw = self.rs.yaw_imu_read()
+            self.imu_label.config(text=f"IMU yaw {yaw:8.2f} deg  rate {rate:8.2f} deg/s")
+        except (*MODBUS_ERRORS, serial.SerialException):
+            self.imu_label.config(text="IMU ---")
+        self.root.after(self.PERIOD_MS, self.tick)
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    rs = connect()
+    if UI_MODE:
+        ServoTestUI(rs).run()
+    else:
+        while True:
+            rate, yaw = rs.yaw_imu_read()
+            angles = rs.servo_encoder_read()
+            print(f"yaw {yaw:8.2f} deg | " + "  ".join(
+                f"M{i + 1} {a:10.2f}" if a is not None else f"M{i + 1} {'---':>10}"
+                for i, a in enumerate(angles)))
