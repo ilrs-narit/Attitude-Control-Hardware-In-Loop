@@ -1,5 +1,7 @@
+import math
+
 import control
-import numpy
+import numpy as np
 
 # === Constant ===
 
@@ -17,9 +19,26 @@ class ReactionWheelControl:
         self._Iyy = Iyy
         self._Izz = Izz
         self.umax = umax
+        self._map_matrix = self._torque_mapping_cal()
+        self._pinv_map_matrix = np.linalg.pinv(self._map_matrix)
 
     def _deg_to_rad(self, deg):
-        return deg * (3.14159265358979323846 / 180.0)
+        return math.radians(deg)
 
-    def _torque_mapping(self):
-        pass
+    def _torque_mapping_cal(self):
+        cos_beta = math.cos(self._beta)
+        sin_beta = math.sin(self._beta)
+
+        # 3x4 pyramid mapping: body torque = map_matrix @ wheel torques
+        return np.array(
+            [
+                [cos_beta, 0, -cos_beta, 0],
+                [0, cos_beta, 0, -cos_beta],
+                [sin_beta, sin_beta, sin_beta, sin_beta],
+            ]
+        )
+
+    def _inverse_torque_map(self, T_x, T_y, T_z):
+        torque_axis = np.array([T_x, T_y, T_z])
+
+        return self._pinv_map_matrix @ torque_axis
