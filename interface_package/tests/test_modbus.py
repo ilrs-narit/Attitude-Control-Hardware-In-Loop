@@ -1,20 +1,19 @@
-"""Unit tests and a manual test UI for RSInterface in src/rs_interface.py
+"""Unit tests and a manual test UI for RSInterface in hil_interface/drivers/rs_interface.py
 (MKS servos + WITMOTION IMU over RS485 Modbus RTU).
 
 Unit tests (the Modbus instruments are simulated, no hardware needed):
-    python -m unittest interface_package/test/test_modbus.py -v
+    python -m unittest tests/test_modbus.py -v
 
 Print encoders and IMU yaw in a loop:
-    python interface_package/test/test_modbus.py
+    python tests/test_modbus.py
 
 Test UI on the real motors:
-    python interface_package/test/test_modbus.py --ui
+    python tests/test_modbus.py --ui
 
 Test UI with simulated motors (no hardware):
-    python interface_package/test/test_modbus.py --ui --mock
+    python tests/test_modbus.py --ui --mock
 """
 
-import os
 import sys
 import time
 import types
@@ -41,10 +40,8 @@ except ImportError:
     serial.SerialException = type("SerialException", (IOError,), {})
     sys.modules["serial"] = serial
 
-SRC_DIR = os.path.join(os.path.dirname(__file__), "..", "src")
-sys.path.insert(0, SRC_DIR)
-import rs_interface  # noqa: E402
-from rs_interface import (  # noqa: E402
+from hil_interface.drivers import rs_interface  # noqa: E402
+from hil_interface.drivers.rs_interface import (  # noqa: E402
     COUNTS_PER_REV,
     MAX_ACC,
     MAX_DIST_M,

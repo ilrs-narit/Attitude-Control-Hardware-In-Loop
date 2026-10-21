@@ -1,19 +1,18 @@
-"""Unit tests and a manual test UI for VESCInterface in src/vesc_interface.py.
+"""Unit tests and a manual test UI for VESCInterface in hil_interface/drivers/vesc_interface.py.
 
 Unit tests (VESC is mocked, no hardware or PyVESC git version needed):
-    python -m unittest interface_package/test/test_vesc.py -v
+    python -m unittest tests/test_vesc.py -v
 
 Automated hardware test on the real VESCs (spins each wheel, max 0.3 A):
-    python interface_package/test/test_vesc.py --hardware
+    python tests/test_vesc.py --hardware
 
 Test UI on the real VESCs (needs the PyVESC git version and the 4 ports):
-    python interface_package/test/test_vesc.py --ui
+    python tests/test_vesc.py --ui
 
 Test UI with simulated motors (no hardware):
-    python interface_package/test/test_vesc.py --ui --mock
+    python tests/test_vesc.py --ui --mock
 """
 
-import os
 import random
 import subprocess
 import sys
@@ -72,10 +71,8 @@ if USING_FAKES:
     sys.modules["pyvesc"] = _fake_pyvesc
     sys.modules.setdefault("serial", types.ModuleType("serial"))
 
-SRC_DIR = os.path.join(os.path.dirname(__file__), "..", "src")
-sys.path.insert(0, SRC_DIR)
-import vesc_interface  # noqa: E402
-from vesc_interface import VESCInterface  # noqa: E402
+from hil_interface.drivers import vesc_interface  # noqa: E402
+from hil_interface.drivers.vesc_interface import VESCInterface  # noqa: E402
 
 RealVESC = vesc_interface.VESC  # vesc_interface.VESC gets patched by the tests
 
@@ -351,8 +348,7 @@ class TestLibraryUsage(VESCInterfaceTestBase):
     def test_imports_in_a_fresh_interpreter(self):
         # no fakes from this file, just what a user's script would get
         code = (
-            f"import sys; sys.path.insert(0, {os.path.abspath(SRC_DIR)!r}); "
-            "from vesc_interface import VESCInterface; VESCInterface()"
+            "from hil_interface.drivers.vesc_interface import VESCInterface; VESCInterface()"
         )
         result = subprocess.run(
             [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60

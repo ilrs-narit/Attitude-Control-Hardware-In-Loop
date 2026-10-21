@@ -1,12 +1,28 @@
-# HardwareInLoop
+# interface_package
 
-Python interface for the hardware-in-the-loop rig:
+Python interface for the hardware-in-the-loop rig, installed as `hil_interface`:
 
-| Module | Class | Hardware | Port |
+| Module (in `src/`) | Class | Hardware | Port |
 |---|---|---|---|
-| `interface_package/src/vesc_interface.py` | `VESCInterface` | 4 reaction wheels on VESC motor controllers (USB) | `/dev/vesc_motor1` … `/dev/vesc_motor4` |
-| `interface_package/src/vn_interface.py` | `VNInterface` | VectorNav VN-100 IMU (USB) | `/dev/vn100` |
-| `interface_package/src/rs_interface.py` | `RSInterface` | 4 MKS servo lead-screw axes + WITMOTION IMU on one RS485 Modbus RTU bus | `/dev/rs485` |
+| `hil_interface/drivers/vesc_interface.py` | `VESCInterface` | 4 reaction wheels on VESC motor controllers (USB) | `/dev/vesc_motor1` … `/dev/vesc_motor4` |
+| `hil_interface/drivers/vn_interface.py` | `VNInterface` | VectorNav VN-100 IMU (USB) | `/dev/vn100` |
+| `hil_interface/drivers/rs_interface.py` | `RSInterface` | 4 MKS servo lead-screw axes + WITMOTION IMU on one RS485 Modbus RTU bus | `/dev/rs485` |
+
+## Layout
+
+```
+interface_package/
+├── pyproject.toml              # pip install -e makes hil_interface importable
+├── requirements.txt
+├── proto/                      # gRPC service definitions (.proto)
+├── src/hil_interface/
+│   ├── drivers/                # one module per device, no app logic
+│   ├── grpc_gen/               # generated *_pb2.py / *_pb2_grpc.py
+│   └── hardware_interface_node.py   # main code, uses the drivers
+└── tests/
+```
+
+The drivers never import the node, only the node imports the drivers.
 
 Tested on Ubuntu 24.04 with Python 3.12.
 
@@ -32,13 +48,16 @@ sudo apt install python3-venv python3-tk git
 
 ## Install
 
-1. Make the virtual environment and install the packages from `requirements.txt`:
+1. Make the virtual environment in the repo root (all packages share it), install
+   the packages from `requirements.txt` and install `hil_interface` itself in editable mode (code changes apply without
+   reinstalling):
 
    ```bash
    cd HardwareInLoop
    python3 -m venv HIL_venv
    source HIL_venv/bin/activate
-   pip install -r requirements.txt
+   pip install -r interface_package/requirements.txt
+   pip install -e interface_package
    ```
 
 2. Install the VectorNav SDK. Download VectorNav SDK 1.2.0 from VectorNav's
@@ -90,12 +109,9 @@ ls -l /dev/rs485 /dev/vn100 /dev/vesc_motor*
 ## Usage
 
 ```python
-import sys
-sys.path.insert(0, "interface_package/src")
-
-from rs_interface import RSInterface
-from vesc_interface import VESCInterface
-from vn_interface import VNInterface
+from hil_interface.drivers.rs_interface import RSInterface
+from hil_interface.drivers.vesc_interface import VESCInterface
+from hil_interface.drivers.vn_interface import VNInterface
 
 vn = VNInterface()
 vn.vn_init()                                 # VN-100 streams at 200 Hz
@@ -118,19 +134,20 @@ vn.vn_close()
 
 ## Tests
 
-Unit tests use simulated hardware, nothing moves:
+Run these from the `interface_package/` folder. Unit tests use simulated
+hardware, nothing moves:
 
 ```bash
-python -m unittest interface_package/test/test_vesc.py interface_package/test/test_vn100.py interface_package/test/test_modbus.py
+python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_modbus.py
 ```
 
 Tests and UIs on the real hardware:
 
 | Command | What it does |
 |---|---|
-| `python interface_package/test/test_vesc.py --hardware` | spins each reaction wheel, max 0.3 A |
-| `python interface_package/test/test_vesc.py --ui` | UI to run each wheel (`--mock` for no hardware) |
-| `python interface_package/test/test_vn100.py --hardware` | checks the VN-100 stream, keep it still |
-| `python interface_package/test/test_vn100.py --stream` | prints the VN-100 angles live |
-| `python interface_package/test/test_modbus.py` | prints the encoders and IMU yaw live |
-| `python interface_package/test/test_modbus.py --ui` | UI to move each servo axis (`--mock` for no hardware) |
+| `python tests/test_vesc.py --hardware` | spins each reaction wheel, max 0.3 A |
+| `python tests/test_vesc.py --ui` | UI to run each wheel (`--mock` for no hardware) |
+| `python tests/test_vn100.py --hardware` | checks the VN-100 stream, keep it still |
+| `python tests/test_vn100.py --stream` | prints the VN-100 angles live |
+| `python tests/test_modbus.py` | prints the encoders and IMU yaw live |
+| `python tests/test_modbus.py --ui` | UI to move each servo axis (`--mock` for no hardware) |

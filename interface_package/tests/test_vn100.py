@@ -1,19 +1,19 @@
-"""Tests for VNInterface in src/vn_interface.py (vn_init, vn_read, vn_close).
+"""Tests for VNInterface in hil_interface/drivers/vn_interface.py (vn_init, vn_read, vn_close).
 
 The VN-100 streams roll, pitch, yaw at 200 Hz (binary output 1, divisor 800 / 200)
 and vn_read returns the newest sample without waiting.
 
 Unit tests (the VectorNav Sensor is mocked, no hardware needed):
-    python -m unittest interface_package/test/test_vn100.py -v
+    python -m unittest tests/test_vn100.py -v
 
 Automated hardware test on the real VN-100 (keep it still on the table). It sets
 the sensor's output to the 200 Hz stream, but nothing is saved in the sensor:
-    python interface_package/test/test_vn100.py --hardware
+    python tests/test_vn100.py --hardware
 
 Watch the real VN-100 stream live (tilt it and see the angles move), Ctrl+C stops,
 or give the seconds to run:
-    python interface_package/test/test_vn100.py --stream
-    python interface_package/test/test_vn100.py --stream 10
+    python tests/test_vn100.py --stream
+    python tests/test_vn100.py --stream 10
 """
 
 import itertools
@@ -46,10 +46,8 @@ if not (HARDWARE_MODE or STREAM_MODE) and not REAL_LIBS:
     _fake_vectornav.Registers = mock.MagicMock()
     sys.modules["vectornav"] = _fake_vectornav
 
-SRC_DIR = os.path.join(os.path.dirname(__file__), "..", "src")
-sys.path.insert(0, SRC_DIR)
-import vn_interface  # noqa: E402
-from vn_interface import VNInterface  # noqa: E402
+from hil_interface.drivers import vn_interface  # noqa: E402
+from hil_interface.drivers.vn_interface import VNInterface  # noqa: E402
 
 
 def sample(roll, pitch, yaw, ours=True):
@@ -335,8 +333,7 @@ class TestLibraryUsage(VN100TestBase):
     def test_imports_in_a_fresh_interpreter(self):
         # no fakes from this file, just what a user's script would get
         code = (
-            f"import sys; sys.path.insert(0, {os.path.abspath(SRC_DIR)!r}); "
-            "from vn_interface import VNInterface; VNInterface()"
+            "from hil_interface.drivers.vn_interface import VNInterface; VNInterface()"
         )
         result = subprocess.run(
             [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60

@@ -3,8 +3,6 @@ import time
 
 from vectornav import Registers, Sensor
 
-# === vector nav parameter ===
-
 class VNInterface:
     def __init__(self, portname = "/dev/vn100", rate=200):
         """VN-100 IMU interface. Does not touch the sensor, call vn_init to connect.
