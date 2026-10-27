@@ -17,6 +17,7 @@ or give the seconds to run:
 """
 
 import itertools
+import math
 import os
 import subprocess
 import sys
@@ -50,11 +51,18 @@ from hil_interface.drivers import vn_interface  # noqa: E402
 from hil_interface.drivers.vn_interface import VNInterface  # noqa: E402
 
 
-def sample(roll, pitch, yaw, ours=True):
-    """One measurement from the sensor. ours=False is some other message."""
+def rad(*deg):
+    """The angles vn_read gives for a sample of these angles in deg"""
+    return [math.radians(d) for d in deg]
+
+
+def sample(roll, pitch, yaw, ours=True, rate=(0.0, 0.0, 0.0)):
+    """One measurement from the sensor. ours=False is some other message.
+    roll, pitch, yaw in deg and rate about body x, y, z in rad/s, as the sensor sends them."""
     data = mock.MagicMock(name="measurement")
     data.matchesMessage.return_value = ours
     data.attitude.ypr = types.SimpleNamespace(roll=roll, pitch=pitch, yaw=yaw)
+    data.imu.angularRate = list(rate)
     return data
 
 
@@ -127,6 +135,7 @@ class TestInit(VN100TestBase):
         self.vn.vn_init()
         self.assertEqual(self.output.rateDivisor, 4)  # 800 Hz / 4
         self.assertEqual(self.output.attitude.ypr, 1)
+        self.assertEqual(self.output.imu.angularRate, 1)
         self.assertEqual(self.output.asyncMode.serial1, 1)
         self.assertEqual(self.output.asyncMode.serial2, 1)
         self.sensor.writeRegister.assert_any_call(self.output)
@@ -157,7 +166,7 @@ class TestInit(VN100TestBase):
         self.stream(sample(4, 5, 6))
         self.vn.vn_init()
         old_sensor.disconnect.assert_called_once_with()
-        self.assertEqual(self.vn.vn_read(), [4, 5, 6])
+        self.assertEqual(self.vn.vn_read(), rad(4, 5, 6))
 
     def test_ascii_output_is_turned_off_on_both_serial_ports(self):
         self.vn.vn_init()
@@ -175,12 +184,12 @@ class TestInit(VN100TestBase):
         self.stream(None, None, sample(1, 2, 3))
         self.vn.vn_init()
         # the sample is already there, so the first vn_read has nothing to wait for
-        self.assertEqual(self.vn.vn_read(), [1, 2, 3])
+        self.assertEqual(self.vn.vn_read(), rad(1, 2, 3))
 
     def test_init_ignores_other_messages_while_waiting(self):
         self.stream(sample(9, 9, 9, ours=False), sample(1, 2, 3))
         self.vn.vn_init()
-        self.assertEqual(self.vn.vn_read(), [1, 2, 3])
+        self.assertEqual(self.vn.vn_read(), rad(1, 2, 3))
 
     def test_init_times_out_disconnects_and_leaves_vn_not_connected(self):
         self.stream()
@@ -211,9 +220,16 @@ class TestRead(VN100TestBase):
             self.vn.vn_read()
         self.assertIn("vn_init", str(ctx.exception))
 
+    def test_angles_are_converted_to_rad(self):
+        self.start(sample(roll=180, pitch=-90, yaw=45))
+        roll, pitch, yaw = self.vn.vn_read()
+        self.assertAlmostEqual(roll, math.pi)
+        self.assertAlmostEqual(pitch, -math.pi / 2)
+        self.assertAlmostEqual(yaw, math.pi / 4)
+
     def test_returns_roll_pitch_yaw_in_that_order(self):
         self.start(sample(roll=1.5, pitch=-2.5, yaw=37.7))
-        self.assertEqual(self.vn.vn_read(), [1.5, -2.5, 37.7])
+        self.assertEqual(self.vn.vn_read(), rad(1.5, -2.5, 37.7))
 
     def test_looks_at_the_sensor_once_and_does_not_block(self):
         self.start(sample(1, 2, 3))
@@ -238,30 +254,30 @@ class TestRead(VN100TestBase):
 
     def test_without_a_new_sample_the_last_value_is_returned(self):
         self.start(sample(1, 2, 3))
-        self.assertEqual(self.vn.vn_read(), [1, 2, 3])
-        self.assertEqual(self.vn.vn_read(), [1, 2, 3])
-        self.assertEqual(self.vn.vn_read(), [1, 2, 3])
+        self.assertEqual(self.vn.vn_read(), rad(1, 2, 3))
+        self.assertEqual(self.vn.vn_read(), rad(1, 2, 3))
+        self.assertEqual(self.vn.vn_read(), rad(1, 2, 3))
 
     def test_a_new_sample_replaces_the_old_one(self):
         self.start(sample(1, 2, 3), None, sample(4, 5, 6))
-        self.assertEqual(self.vn.vn_read(), [1, 2, 3])
-        self.assertEqual(self.vn.vn_read(), [4, 5, 6])
-        self.assertEqual(self.vn.vn_read(), [4, 5, 6])
+        self.assertEqual(self.vn.vn_read(), rad(1, 2, 3))
+        self.assertEqual(self.vn.vn_read(), rad(4, 5, 6))
+        self.assertEqual(self.vn.vn_read(), rad(4, 5, 6))
 
     def test_other_messages_are_ignored(self):
         self.start(sample(1, 2, 3), sample(9, 9, 9, ours=False))
-        self.assertEqual(self.vn.vn_read(), [1, 2, 3])
-        self.assertEqual(self.vn.vn_read(), [1, 2, 3])
+        self.assertEqual(self.vn.vn_read(), rad(1, 2, 3))
+        self.assertEqual(self.vn.vn_read(), rad(1, 2, 3))
 
     def test_result_is_a_copy(self):
         self.start(sample(1, 2, 3))
         angles = self.vn.vn_read()
         angles[0] = 99
-        self.assertEqual(self.vn.vn_read(), [1, 2, 3])
+        self.assertEqual(self.vn.vn_read(), rad(1, 2, 3))
 
     def test_old_value_is_not_returned_after_the_stream_stops(self):
         self.start(sample(1, 2, 3))
-        self.assertEqual(self.vn.vn_read(), [1, 2, 3])
+        self.assertEqual(self.vn.vn_read(), rad(1, 2, 3))
         time.sleep(self.vn.vn_timeout + 0.02)
         with self.assertRaises(TimeoutError):
             self.vn.vn_read()
@@ -278,13 +294,50 @@ class TestRead(VN100TestBase):
         self.start(sample(1, 2, 3), sample(4, 5, 6))
         time.sleep(self.vn.vn_timeout + 0.02)  # the caller did not read for a while
         # the sensor kept streaming, so a newer sample is waiting
-        self.assertEqual(self.vn.vn_read(), [4, 5, 6])
+        self.assertEqual(self.vn.vn_read(), rad(4, 5, 6))
 
     def test_sensor_error_is_not_swallowed(self):
         self.start(sample(1, 2, 3))
         self.sensor.getMostRecentMeasurement.side_effect = RuntimeError("serial error")
         with self.assertRaises(RuntimeError):
             self.vn.vn_read()
+
+
+class TestReadRate(VN100TestBase):
+    def test_before_init_raises(self):
+        with self.assertRaises(RuntimeError):
+            self.vn.vn_read_rate()
+
+    def test_x_y_z_rate_in_rad_per_s(self):
+        self.start(sample(0, 0, 0, rate=(0.1, -0.2, 0.3)))
+        self.assertEqual(self.vn.vn_read_rate(), [0.1, -0.2, 0.3])
+
+    def test_gives_the_newest_sample_like_vn_read(self):
+        self.start(sample(1, 2, 3, rate=(0.1, 0.2, 0.3)), None, sample(4, 5, 6, rate=(0.4, 0.5, 0.6)))
+        self.assertEqual(self.vn.vn_read_rate(), [0.1, 0.2, 0.3])
+        self.assertEqual(self.vn.vn_read_rate(), [0.4, 0.5, 0.6])
+
+    def test_matches_the_angles_when_no_newer_sample_came_in_between(self):
+        self.start(sample(1, 2, 3), sample(4, 5, 6, rate=(0.4, 0.5, 0.6)))
+        self.assertEqual(self.vn.vn_read(), rad(4, 5, 6))
+        self.assertEqual(self.vn.vn_read_rate(), [0.4, 0.5, 0.6])
+
+    def test_other_messages_are_ignored(self):
+        self.start(sample(0, 0, 0, rate=(0.1, 0.1, 0.1)), sample(0, 0, 0, ours=False, rate=(9, 9, 9)))
+        self.vn.vn_read_rate()
+        self.assertEqual(self.vn.vn_read_rate(), [0.1, 0.1, 0.1])
+
+    def test_result_is_a_copy(self):
+        self.start(sample(0, 0, 0, rate=(0.1, 0.2, 0.3)))
+        rates = self.vn.vn_read_rate()
+        rates[0] = 99
+        self.assertEqual(self.vn.vn_read_rate(), [0.1, 0.2, 0.3])
+
+    def test_stale_read_raises(self):
+        self.start(sample(0, 0, 0))
+        time.sleep(self.vn.vn_timeout + 0.02)
+        with self.assertRaises(TimeoutError):
+            self.vn.vn_read_rate()
 
 
 class TestClose(VN100TestBase):
@@ -321,13 +374,13 @@ class TestClose(VN100TestBase):
         self.start(sample(1, 2, 3))
         self.vn.vn_close()
         self.start(sample(4, 5, 6))
-        self.assertEqual(self.vn.vn_read(), [4, 5, 6])
+        self.assertEqual(self.vn.vn_read(), rad(4, 5, 6))
 
 
 class TestLibraryUsage(VN100TestBase):
     """The library can be imported and used the way a user's script uses it."""
 
-    PUBLIC_FUNCTIONS = ("vn_init", "vn_read", "vn_close")
+    PUBLIC_FUNCTIONS = ("vn_init", "vn_read", "vn_read_rate", "vn_close")
 
     @unittest.skipUnless(REAL_LIBS, "needs the real vectornav package")
     def test_imports_in_a_fresh_interpreter(self):
@@ -355,8 +408,8 @@ class TestLibraryUsage(VN100TestBase):
         self.stream(sample(1, 2, 3), None, sample(4, 5, 6), None, sample(7, 8, 9))
         self.vn.vn_init()
         seen = [self.vn.vn_read() for _ in range(5)]
-        self.assertEqual(seen[0], [1, 2, 3])
-        self.assertEqual(seen[-1], [7, 8, 9])
+        self.assertEqual(seen[0], rad(1, 2, 3))
+        self.assertEqual(seen[-1], rad(7, 8, 9))
         for roll, pitch, yaw in seen:
             self.assertIsInstance(roll + pitch + yaw, (int, float))
         self.vn.vn_close()
@@ -368,7 +421,7 @@ class TestHardwareVN100(unittest.TestCase):
     """Runs against the real VN-100. Keep it still on the table while this runs."""
 
     STILL_TIME = 1.0  # s, how long the VN-100 is watched for the stability test
-    MAX_DRIFT = 2.0  # deg, allowed change of any angle while still
+    MAX_DRIFT = math.radians(2.0)  # rad, allowed change of any angle while still
     RATE_TIME = 3.0  # s, how long the stream rate is measured
     RATE_TOLERANCE = 5  # Hz around 200
     READS = 1000  # reads timed in the speed test
@@ -393,12 +446,12 @@ class TestHardwareVN100(unittest.TestCase):
 
     def test_2_angles_are_in_range(self):
         roll, pitch, yaw = self.vn.vn_read()
-        self.assertGreaterEqual(roll, -180)
-        self.assertLessEqual(roll, 180)
-        self.assertGreaterEqual(pitch, -90)
-        self.assertLessEqual(pitch, 90)
-        self.assertGreaterEqual(yaw, -180)
-        self.assertLessEqual(yaw, 180)
+        self.assertGreaterEqual(roll, -math.pi)
+        self.assertLessEqual(roll, math.pi)
+        self.assertGreaterEqual(pitch, -math.pi / 2)
+        self.assertLessEqual(pitch, math.pi / 2)
+        self.assertGreaterEqual(yaw, -math.pi)
+        self.assertLessEqual(yaw, math.pi)
 
     def test_3_readings_are_stable_while_still(self):
         first = self.vn.vn_read()
@@ -406,9 +459,9 @@ class TestHardwareVN100(unittest.TestCase):
         while time.time() < end:
             now = self.vn.vn_read()
             for name, a, b in zip(("roll", "pitch", "yaw"), first, now):
-                # yaw wraps at +-180, compare on the circle
-                diff = abs((b - a + 180) % 360 - 180)
-                self.assertLess(diff, self.MAX_DRIFT, f"{name} moved {diff:.2f} deg, keep the VN-100 still")
+                # yaw wraps at +-pi, compare on the circle
+                diff = abs((b - a + math.pi) % (2 * math.pi) - math.pi)
+                self.assertLess(diff, self.MAX_DRIFT, f"{name} moved {diff:.4f} rad, keep the VN-100 still")
             time.sleep(0.02)
 
     def test_4_sensor_streams_at_200_hz(self):
@@ -460,7 +513,7 @@ def stream(seconds=None, show_hz=20):
     period = 1.0 / vn.vn_rate
     live = sys.stdout.isatty()
     print(f"VN-100 streaming at {vn.vn_rate} Hz, " + ("Ctrl+C to stop" if seconds is None else f"{seconds:g} s"))
-    print(f"{'roll':>9} {'pitch':>9} {'yaw':>9}   (deg)")
+    print(f"{'roll':>9} {'pitch':>9} {'yaw':>9}   (rad)")
     start = next_read = last_show = window_start = time.time()
     last_read = start
     reads = 0
@@ -479,7 +532,7 @@ def stream(seconds=None, show_hz=20):
                 reads, worst_gap, window_start = 0, 0.0, now
             if now - last_show >= (1.0 / show_hz if live else 0.25):
                 last_show = now
-                line = f"{roll:9.2f} {pitch:9.2f} {yaw:9.2f}   {rate:6.1f} reads/s  worst gap {worst_ms:5.1f} ms"
+                line = f"{roll:9.4f} {pitch:9.4f} {yaw:9.4f}   {rate:6.1f} reads/s  worst gap {worst_ms:5.1f} ms"
                 print("\r" + line if live else line, end="" if live else "\n", flush=True)
             next_read += period
             time.sleep(max(0.0, next_read - time.time()))

@@ -25,7 +25,7 @@ if _version_not_supported:
     )
 
 
-class PlantServiceStub:
+class HardwareServiceStub:
     """Missing associated documentation comment in .proto file."""
 
     def __init__(self, channel):
@@ -34,43 +34,59 @@ class PlantServiceStub:
         Args:
             channel: A grpc.Channel.
         """
-        self.StreamPlant = channel.unary_stream(
-                '/hil.hardware.v1.PlantService/StreamPlant',
-                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.StreamRequest.SerializeToString,
-                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.PlantQuaternion.FromString,
+        self.SubscribeAttitude = channel.unary_stream(
+                '/hil.hardware.v1.HardwareService/SubscribeAttitude',
+                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.AttitudeSubscribeRequest.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.Attitude.FromString,
+                _registered_method=True)
+        self.SubscribeMassDist = channel.unary_stream(
+                '/hil.hardware.v1.HardwareService/SubscribeMassDist',
+                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistSubscribeRequest.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistance.FromString,
                 _registered_method=True)
 
 
-class PlantServiceServicer:
+class HardwareServiceServicer:
     """Missing associated documentation comment in .proto file."""
 
-    def StreamPlant(self, request, context):
+    def SubscribeAttitude(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SubscribeMassDist(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
 
-def add_PlantServiceServicer_to_server(servicer, server):
+def add_HardwareServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
-            'StreamPlant': grpc.unary_stream_rpc_method_handler(
-                    servicer.StreamPlant,
-                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.StreamRequest.FromString,
-                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.PlantQuaternion.SerializeToString,
+            'SubscribeAttitude': grpc.unary_stream_rpc_method_handler(
+                    servicer.SubscribeAttitude,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.AttitudeSubscribeRequest.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.Attitude.SerializeToString,
+            ),
+            'SubscribeMassDist': grpc.unary_stream_rpc_method_handler(
+                    servicer.SubscribeMassDist,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistSubscribeRequest.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistance.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
-            'hil.hardware.v1.PlantService', rpc_method_handlers)
+            'hil.hardware.v1.HardwareService', rpc_method_handlers)
     server.add_generic_rpc_handlers((generic_handler,))
-    server.add_registered_method_handlers('hil.hardware.v1.PlantService', rpc_method_handlers)
+    server.add_registered_method_handlers('hil.hardware.v1.HardwareService', rpc_method_handlers)
 
 
  # This class is part of an EXPERIMENTAL API.
-class PlantService:
+class HardwareService:
     """Missing associated documentation comment in .proto file."""
 
     @staticmethod
-    def StreamPlant(request,
+    def SubscribeAttitude(request,
             target,
             options=(),
             channel_credentials=None,
@@ -83,9 +99,36 @@ class PlantService:
         return grpc.experimental.unary_stream(
             request,
             target,
-            '/hil.hardware.v1.PlantService/StreamPlant',
-            hil__interface_dot_grpc__gen_dot_hardware__pb2.StreamRequest.SerializeToString,
-            hil__interface_dot_grpc__gen_dot_hardware__pb2.PlantQuaternion.FromString,
+            '/hil.hardware.v1.HardwareService/SubscribeAttitude',
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.AttitudeSubscribeRequest.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.Attitude.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubscribeMassDist(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/hil.hardware.v1.HardwareService/SubscribeMassDist',
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistSubscribeRequest.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistance.FromString,
             options,
             channel_credentials,
             insecure,

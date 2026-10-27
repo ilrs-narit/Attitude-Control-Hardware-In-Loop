@@ -185,6 +185,23 @@ class RSInterface:
         s16 = lambda v: v - 65536 if v > 32767 else v
         return [s16(regs[0]) / 32768 * 2000, s16(regs[6]) / 32768 * 180]   # deg/s, deg
 
+    @staticmethod
+    def _encoder_angle(servo):
+        """One motor encoder reader function
+
+        Args:
+            servo (minimalmodbus.Instrument): instrument of that motor
+
+        Returns:
+            float: angle (deg), multi-turn since power on, None if the motor did not answer
+        """
+        try:
+            words = servo.read_registers(0x31, 3, functioncode=4)
+        except MODBUS_ERRORS:
+            return None  # this motor did not answer
+        raw = int.from_bytes(b"".join(w.to_bytes(2, "big") for w in words), "big", signed=True)
+        return raw * 360.0 / COUNTS_PER_REV
+
     def servo_encoder_read(self):
         """Stepper motor encoder reader function. Interface via RS485
 
@@ -192,17 +209,20 @@ class RSInterface:
             list: angles of each motor [deg, deg, deg, deg], multi-turn since
                 power on, None for a motor that did not answer
         """
-        angles = []
-        for servo in self._servos:
-            try:
-                words = servo.read_registers(0x31, 3, functioncode=4)
-            except MODBUS_ERRORS:
-                angles.append(None)  # this motor did not answer
-                continue
-            raw = int.from_bytes(b"".join(w.to_bytes(2, "big") for w in words), "big", signed=True)
-            angles.append(raw * 360.0 / COUNTS_PER_REV)
+        return [self._encoder_angle(servo) for servo in self._servos]
 
-        return angles
+    def servo_position_read_axis(self, servo_num):
+        """Linear axis position of one motor, one bus transaction instead of
+        four, for a loop that takes turns between the devices on the bus
+
+        Args:
+            servo_num (int): motor number, 1-4
+
+        Returns:
+            float: position (m), None if the motor did not answer
+        """
+        angle = self._encoder_angle(self._servo(servo_num))
+        return None if angle is None else angle / 360.0 * PITCH_M
 
     def servo_position_read(self):
         """Linear axis position of each motor

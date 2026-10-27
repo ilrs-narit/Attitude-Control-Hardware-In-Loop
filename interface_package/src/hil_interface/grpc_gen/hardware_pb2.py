@@ -25,19 +25,23 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n%hil_interface/grpc_gen/hardware.proto\x12\x0fhil.hardware.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x0f\n\rStreamRequest\"8\n\nQuaternion\x12\t\n\x01w\x18\x01 \x01(\x01\x12\t\n\x01x\x18\x02 \x01(\x01\x12\t\n\x01y\x18\x03 \x01(\x01\x12\t\n\x01z\x18\x04 \x01(\x01\"d\n\x0fPlantQuaternion\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12&\n\x01q\x18\x02 \x01(\x0b\x32\x1b.hil.hardware.v1.Quaternion2a\n\x0cPlantService\x12Q\n\x0bStreamPlant\x12\x1e.hil.hardware.v1.StreamRequest\x1a .hil.hardware.v1.PlantQuaternion0\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n%hil_interface/grpc_gen/hardware.proto\x12\x0fhil.hardware.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"\x8d\x01\n\x08\x41ttitude\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12\x0c\n\x04roll\x18\x02 \x01(\x01\x12\r\n\x05pitch\x18\x03 \x01(\x01\x12\x0b\n\x03yaw\x18\x04 \x01(\x01\x12\x0e\n\x06x_rate\x18\x05 \x01(\x01\x12\x0e\n\x06y_rate\x18\x06 \x01(\x01\x12\x0e\n\x06z_rate\x18\x07 \x01(\x01\"\x82\x01\n\x0cMassDistance\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12\x10\n\x08\x64ist_one\x18\x02 \x01(\x01\x12\x10\n\x08\x64ist_two\x18\x03 \x01(\x01\x12\x12\n\ndist_three\x18\x04 \x01(\x01\x12\x11\n\tdist_four\x18\x05 \x01(\x01\"\x1a\n\x18\x41ttitudeSubscribeRequest\"\x1a\n\x18MassDistSubscribeRequest2\xcf\x01\n\x0fHardwareService\x12[\n\x11SubscribeAttitude\x12).hil.hardware.v1.AttitudeSubscribeRequest\x1a\x19.hil.hardware.v1.Attitude0\x01\x12_\n\x11SubscribeMassDist\x12).hil.hardware.v1.MassDistSubscribeRequest\x1a\x1d.hil.hardware.v1.MassDistance0\x01\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'hil_interface.grpc_gen.hardware_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_STREAMREQUEST']._serialized_start=91
-  _globals['_STREAMREQUEST']._serialized_end=106
-  _globals['_QUATERNION']._serialized_start=108
-  _globals['_QUATERNION']._serialized_end=164
-  _globals['_PLANTQUATERNION']._serialized_start=166
-  _globals['_PLANTQUATERNION']._serialized_end=266
-  _globals['_PLANTSERVICE']._serialized_start=268
-  _globals['_PLANTSERVICE']._serialized_end=365
+  _globals['_HEADER']._serialized_start=91
+  _globals['_HEADER']._serialized_end=155
+  _globals['_ATTITUDE']._serialized_start=158
+  _globals['_ATTITUDE']._serialized_end=299
+  _globals['_MASSDISTANCE']._serialized_start=302
+  _globals['_MASSDISTANCE']._serialized_end=432
+  _globals['_ATTITUDESUBSCRIBEREQUEST']._serialized_start=434
+  _globals['_ATTITUDESUBSCRIBEREQUEST']._serialized_end=460
+  _globals['_MASSDISTSUBSCRIBEREQUEST']._serialized_start=462
+  _globals['_MASSDISTSUBSCRIBEREQUEST']._serialized_end=488
+  _globals['_HARDWARESERVICE']._serialized_start=491
+  _globals['_HARDWARESERVICE']._serialized_end=698
 # @@protoc_insertion_point(module_scope)

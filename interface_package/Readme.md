@@ -6,7 +6,10 @@ Python interface for the hardware-in-the-loop rig, installed as `hil_interface`:
 |---|---|---|---|
 | `hil_interface/drivers/vesc_interface.py` | `VESCInterface` | 4 reaction wheels on VESC motor controllers (USB) | `/dev/vesc_motor1` … `/dev/vesc_motor4` |
 | `hil_interface/drivers/vn_interface.py` | `VNInterface` | VectorNav VN-100 IMU (USB) | `/dev/vn100` |
-| `hil_interface/drivers/rs_interface.py` | `RSInterface` | 4 MKS servo lead-screw axes + WITMOTION IMU on one RS485 Modbus RTU bus | `/dev/rs485` |
+| `hil_interface/drivers/rs_interface.py` | `RSInterface` | 4 MKS servo lead-screw axes + WITMOTION HWT101CT IMU on one RS485 Modbus RTU bus | `/dev/rs485` |
+
+On top of the drivers, `hil_interface/Hardware_node.py` reads the hardware and
+publishes it over gRPC at 200 Hz, like a ROS 2 node, see [Hardware node](#hardware-node).
 
 ## Layout
 
@@ -14,12 +17,13 @@ Python interface for the hardware-in-the-loop rig, installed as `hil_interface`:
 interface_package/
 ├── pyproject.toml              # pip install -e makes hil_interface importable
 ├── requirements.txt
-├── proto/                      # gRPC service definitions (.proto)
+├── proto/hardware.proto        # gRPC messages and service of the node
 ├── src/hil_interface/
 │   ├── drivers/                # one module per device, no app logic
-│   ├── grpc_gen/               # generated *_pb2.py / *_pb2_grpc.py
-│   └── hardware_interface_node.py   # main code, uses the drivers
-└── tests/
+│   ├── grpc_gen/               # generated from proto/, do not edit
+│   └── Hardware_node.py        # the gRPC hardware node, uses the drivers
+├── tools/                      # bench_timing.py, driver timing benchmark
+└── tests/                      # one test file per driver + test_hardware_node.py
 ```
 
 The drivers never import the node, only the node imports the drivers.
@@ -45,6 +49,8 @@ sudo apt install python3-venv python3-tk git
 | `crccheck` | 1.3.1 | `pyvesc` | PyPI |
 | `pyvesc` | 1.0.5, GitHub commit `d2f2076` | `vesc_interface` | GitHub, **not PyPI**: the PyPI 1.0.5 has no `VESC` class |
 | `vectornav` | 1.2.0 | `vn_interface` | VectorNav SDK download, **not on PyPI** |
+| `grpcio` | 1.84.0 | `Hardware_node`, its clients | PyPI |
+| `grpcio-tools` | 1.84.0 | regenerating `grpc_gen/` from the proto | PyPI |
 
 ## Install
 
@@ -115,7 +121,8 @@ from hil_interface.drivers.vn_interface import VNInterface
 
 vn = VNInterface()
 vn.vn_init()                                 # VN-100 streams at 200 Hz
-roll, pitch, yaw = vn.vn_read()              # deg
+roll, pitch, yaw = vn.vn_read()              # rad
+x_rate, y_rate, z_rate = vn.vn_read_rate()  # rad/s, about body x, y, z
 
 wheels = VESCInterface()
 wheels.RW_motor_init()                       # open the 4 VESCs
@@ -123,25 +130,132 @@ wheels.current_control(0.1, 0, 0, 0)         # A, one per wheel
 wheels.torque_control(0, 0, 0, 0)            # N*m, one per wheel
 feedback = wheels.feedback()                 # rpm, watt, v_in per wheel
 
-rs = RSInterface()                           # opens /dev/rs485
+rs = RSInterface()                           # opens /dev/rs485, locks it for this program
 rs.servo_move_abs_axis(1, 0.1, speed=300)    # axis 1 to 0.1 m
-positions = rs.servo_position_read()         # m per axis
-rate, yaw = rs.yaw_imu_read()                # deg/s, deg
+positions = rs.servo_position_read()         # m per axis, 4 reads, about 21 ms
+position = rs.servo_position_read_axis(1)    # m, one axis, about 5 ms
+rate, yaw = rs.yaw_imu_read()                # HWT101 deg/s, deg, about 4 ms
 
 wheels.motor_close()                         # 0 A and close the ports
 vn.vn_close()
 ```
 
+A servo that does not answer gives `None` instead of a position.
+
+`RSInterface` takes an exclusive lock on `/dev/rs485`: a second program that
+opens it (the node, a test, the benchmark) fails at start with
+`Could not exclusively lock port`. Two programs on one bus would mix their
+frames and both time out. Close the other one first.
+
+`yaw_imu_read` talks to the port directly instead of through minimalmodbus,
+which waits 1.75 ms before every request and caps the HWT101 at about 165 Hz.
+With 0.5 ms (`IMU_SILENT_S`) it reaches about 245 reads/s.
+
+## Hardware node
+
+`Hardware_node.py` reads the VN-100, the HWT101 and the 4 servos and publishes
+them over gRPC at 200 Hz. Run it from `interface_package/`:
+
+```bash
+python -m hil_interface.Hardware_node        # -m is needed, the file uses relative imports
+```
+
+Ctrl+C stops it and closes the hardware. Port `50051` (`GRPC_PORT`).
+
+### Topics
+
+| RPC | Message | Fields | Units | From |
+|---|---|---|---|---|
+| `SubscribeAttitude` | `Attitude` | `roll`, `pitch` | rad | VN-100 |
+| | | `yaw` | rad | HWT101 |
+| | | `x_rate`, `y_rate` | rad/s about body x, y | VN-100 |
+| | | `z_rate` | rad/s about body z | HWT101 |
+| `SubscribeMassDist` | `MassDistance` | `dist_one` … `dist_four` | m per servo, NaN if the servo did not answer | servos |
+
+Every message has a `header`: `stamp` (when the hardware was read) and `seq`
+(+1 per tick, the same for both topics, a gap means a lost message).
+
+### How it works
+
+The HWT101 and the 4 servos share one RS485 bus that does one transaction at a
+time. One HWT101 read and four servo reads take about 25 ms, so they cannot
+all fit in a 200 Hz tick (5 ms). The node splits reading and publishing:
+
+```
+bus thread, as fast as the bus allows          200 Hz timer, never waits for the bus
+  HWT101 -> newest yaw  ─┐                       read the VN-100 (not on the bus)
+  servo 1 -> newest      │                       take the newest yaw and positions
+  HWT101 -> newest yaw   ├── newest values ──▶   publish Attitude and MassDistance
+  servo 2 -> newest      │
+  ...                   ─┘
+```
+
+- The bus thread (`bus_callback`) is the only code that uses the bus. It takes
+  turns: HWT101, one servo, HWT101, next servo. On the rig that is about 106
+  turns per second: the HWT101 is read about 106 times a second, each servo
+  about 26 times.
+- The 200 Hz timer (`timer_callback`) publishes the newest values. Between two
+  bus readings the same value is published again. `MassDistance.header.stamp`
+  is the time of the newest servo reading, so a repeated value keeps its age.
+- If the HWT101 has no new reading for `IMU_TIMEOUT` (0.1 s), the node stops
+  instead of publishing old yaw. One bad reply is only skipped.
+- If the bus does not answer at start, the node fails at once.
+
+### Subscribing
+
+A client only needs the address and the generated code, not the node:
+
+```python
+import grpc
+from hil_interface.grpc_gen import hardware_pb2, hardware_pb2_grpc
+
+stub = hardware_pb2_grpc.HardwareServiceStub(grpc.insecure_channel("localhost:50051"))
+for msg in stub.SubscribeAttitude(hardware_pb2.AttitudeSubscribeRequest()):
+    print(msg.header.seq, msg.roll, msg.pitch, msg.yaw)   # one message per tick
+```
+
+`SubscribeMassDist(hardware_pb2.MassDistSubscribeRequest())` works the same.
+Each open stream holds one of the 8 server worker threads (`max_workers`).
+
+### Changing the proto
+
+After editing `proto/hardware.proto`, regenerate `grpc_gen/` from `interface_package/`:
+
+```bash
+python -m grpc_tools.protoc -Ihil_interface/grpc_gen=proto \
+    --python_out=src --pyi_out=src --grpc_python_out=src proto/hardware.proto
+```
+
+The `-I...=proto` mapping keeps the `from hil_interface.grpc_gen import ...`
+imports in the generated files.
+
+### Checking the node
+
+With the node running, in another terminal:
+
+```bash
+python tests/test_hardware_node.py --node         # pass / fail, both topics
+python tests/test_hardware_node.py --hz           # publish rate of both topics, once a second
+python tests/test_hardware_node.py --echo         # attitude live
+python tests/test_hardware_node.py --echo-mass    # mass distance live
+```
+
+`--hz` also shows how often the data really changed. A still HWT101 sits in
+its zero-rate deadband and gives the same yaw, so "new HWT101 values" can be 0
+while the node runs fine.
+
 ## Tests
 
 Run these from the `interface_package/` folder. Unit tests use simulated
-hardware, nothing moves:
+hardware, nothing moves. `test_hardware_node.py` runs the real node and gRPC
+server on fake drivers:
 
 ```bash
-python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_modbus.py
+python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_modbus.py tests/test_hardware_node.py
 ```
 
-Tests and UIs on the real hardware:
+Tests and UIs on the real hardware (the `test_hardware_node.py` ones need the
+node running, see [Hardware node](#hardware-node)):
 
 | Command | What it does |
 |---|---|
@@ -151,3 +265,52 @@ Tests and UIs on the real hardware:
 | `python tests/test_vn100.py --stream` | prints the VN-100 angles live |
 | `python tests/test_modbus.py` | prints the encoders and IMU yaw live |
 | `python tests/test_modbus.py --ui` | UI to move each servo axis (`--mock` for no hardware) |
+| `python tests/test_hardware_node.py --node` | checks the running node, both topics: 200 Hz, no lost samples, angles, rates, positions, latency |
+| `python tests/test_hardware_node.py --echo` | prints the node's attitude stream live with its rate and latency |
+| `python tests/test_hardware_node.py --echo-mass` | prints the node's mass distance stream live |
+| `python tests/test_hardware_node.py --hz` | prints the publish rate of both topics once a second, like `ros2 topic hz` |
+
+## Timing benchmark
+
+`tools/bench_timing.py` times every driver call (min / median / p95 / p99 / max)
+and gives the max safe loop rate (1 / p99) for each device. Run it before picking
+loop rates. Read only by default, the wheels stay at 0 A and no servo moves:
+
+```bash
+python tools/bench_timing.py                   # vn, vesc, rs and OS sleep, one after another
+python tools/bench_timing.py --device rs       # one device
+python tools/bench_timing.py --concurrent      # vn, vesc and rs at the same time
+python tools/bench_timing.py --writes          # also time servo stop commands
+python tools/bench_timing.py --mock -n 100     # simulated hardware, checks the script
+python tools/bench_timing.py --csv bench.csv   # also save every sample
+```
+
+The sleep test with `SCHED_FIFO` needs root or `CAP_SYS_NICE`, without it that
+part is skipped.
+
+### FTDI latency timer
+
+The VN-100 and the RS485 adapter are FTDI chips. By default the Linux driver
+holds received bytes up to 16 ms before passing them on, which slows every
+Modbus reply. The benchmark prints the value for each port. Set it to 1 ms:
+
+```bash
+echo 1 | sudo tee /sys/bus/usb-serial/devices/ttyUSB0/latency_timer   # until reboot
+```
+
+To keep it after a reboot, install the rule `~/99-ftdi-latency.rules`.
+It sets 1 ms on every FTDI adapter when it is plugged in (the timer belongs to
+the usb-serial device, not the tty, so it cannot go in the tty rules above).
+On a new machine, make `~/99-ftdi-latency.rules` with this line:
+
+```
+ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"
+```
+
+```bash
+sudo cp ~/99-ftdi-latency.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger --action=add --subsystem-match=usb-serial
+sudo udevadm settle                                       # wait until udev applied it
+cat /sys/bus/usb-serial/devices/ttyUSB*/latency_timer   # all 1
+```

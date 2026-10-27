@@ -34,6 +34,7 @@ except ImportError:
     _fake_minimalmodbus.NoResponseError = type("NoResponseError", (IOError,), {})
     _fake_minimalmodbus.InvalidResponseError = type("InvalidResponseError", (IOError,), {})
     _fake_minimalmodbus.Instrument = mock.MagicMock()
+    _fake_minimalmodbus._latest_read_times = {}
     sys.modules["minimalmodbus"] = _fake_minimalmodbus
     serial = types.ModuleType("serial")
     serial.PARITY_NONE = "N"
@@ -43,13 +44,47 @@ except ImportError:
 from hil_interface.drivers import rs_interface  # noqa: E402
 from hil_interface.drivers.rs_interface import (  # noqa: E402
     COUNTS_PER_REV,
+    IMU_SILENT_S,
     MAX_ACC,
     MAX_DIST_M,
     MAX_SPEED,
     MODBUS_ERRORS,
     PITCH_M,
     RSInterface,
+    _crc16,
 )
+
+
+class FakeSerial:
+    """Simulated serial port of an instrument, answers Modbus RTU read requests
+    (function code 3) from the instrument's registers, like the IMU read does."""
+
+    def __init__(self, instrument, port):
+        self.instrument = instrument
+        self.port = port
+        self.requests = []
+        self.corrupt = False  # True: flips a bit of the next replies
+        self._reply = b""
+
+    def reset_input_buffer(self):
+        self._reply = b""
+
+    def write(self, request):
+        self.requests.append(request)
+        addr, fc = request[0], request[1]
+        register = int.from_bytes(request[2:4], "big")
+        count = int.from_bytes(request[4:6], "big")
+        if not self.instrument.answers or _crc16(request[:-2]) != request[-2:]:
+            return  # a real device stays quiet
+        words = self.instrument.read_registers(register, count, fc)
+        data = bytes([addr, fc, 2 * count]) + b"".join(w.to_bytes(2, "big") for w in words)
+        self._reply = data + _crc16(data)
+        if self.corrupt:
+            self._reply = bytes([self._reply[0] ^ 1]) + self._reply[1:]
+
+    def read(self, n):
+        reply, self._reply = self._reply[:n], self._reply[n:]
+        return reply
 
 
 class FakeInstrument:
@@ -57,7 +92,7 @@ class FakeInstrument:
 
     def __init__(self, port, addr, mode=None):
         self.address = addr
-        self.serial = types.SimpleNamespace()  # RSInterface sets baudrate etc. on it
+        self.serial = FakeSerial(self, port)  # RSInterface sets baudrate etc. on it
         self.imu_words = [0] * 7  # 0x39 GZ ... 0x3F yaw
         self.answers = True  # False: behaves like an unplugged motor
         self.writes = []
@@ -150,6 +185,7 @@ class TestInit(RSInterfaceTestBase):
             self.assertEqual(instrument.serial.baudrate, 115200)
             self.assertEqual(instrument.serial.parity, serial.PARITY_NONE)
             self.assertEqual(instrument.serial.stopbits, 1)
+            self.assertTrue(instrument.serial.exclusive)
             self.assertTrue(instrument.clear_buffers_before_each_transaction)
         port = self.instrument_class.call_args.args[0]
         self.assertEqual(port, "/dev/rs485")
@@ -164,6 +200,50 @@ class TestImu(RSInterfaceTestBase):
         self.imu.imu_words = [65536 - 16384, 0, 0, 0, 0, 0, 65536 - 8192]
         self.assertEqual(self.rs.yaw_imu_read(), [-1000.0, -45.0])
 
+    def test_crc_matches_the_modbus_reference_frame(self):
+        # 01 03 00 00 00 0A C5 CD is the usual Modbus RTU example frame
+        self.assertEqual(_crc16(bytes.fromhex("01030000000A")), bytes.fromhex("C5CD"))
+
+    def test_one_request_for_gz_to_yaw(self):
+        self.rs.yaw_imu_read()
+        request = bytes.fromhex("600300390007")
+        self.assertEqual(self.imu.serial.requests, [request + _crc16(request)])
+
+    def test_no_answer_raises_a_modbus_error(self):
+        self.imu.answers = False
+        with self.assertRaises(MODBUS_ERRORS):
+            self.rs.yaw_imu_read()
+
+    def test_broken_reply_raises_a_modbus_error(self):
+        self.imu.serial.corrupt = True
+        with self.assertRaises(MODBUS_ERRORS):
+            self.rs.yaw_imu_read()
+
+    def test_waits_the_silence_after_the_last_reply(self):
+        port = self.imu.serial.port
+        rs_interface.minimalmodbus._latest_read_times[port] = 100.0
+        # the clock stands still 0.1 ms after the last reply, so the wait does
+        # not depend on how fast this machine runs the test
+        with mock.patch.object(rs_interface.time, "monotonic", return_value=100.0001), \
+                mock.patch.object(rs_interface.time, "sleep") as sleep:
+            self.rs.yaw_imu_read()
+        sleep.assert_called_once()
+        self.assertAlmostEqual(sleep.call_args.args[0], IMU_SILENT_S - 0.0001)
+
+    def test_no_wait_when_the_bus_was_quiet_long_enough(self):
+        port = self.imu.serial.port
+        rs_interface.minimalmodbus._latest_read_times[port] = time.monotonic() - 1
+        with mock.patch.object(rs_interface.time, "sleep") as sleep:
+            self.rs.yaw_imu_read()
+        sleep.assert_not_called()
+
+    def test_reply_time_is_shared_with_minimalmodbus(self):
+        # the servo calls go through minimalmodbus, which waits from this time
+        port = self.imu.serial.port
+        rs_interface.minimalmodbus._latest_read_times[port] = 0
+        self.rs.yaw_imu_read()
+        self.assertGreater(rs_interface.minimalmodbus._latest_read_times[port], 0)
+
 
 class TestEncoder(RSInterfaceTestBase):
     def test_one_turn_each_way(self):
@@ -176,6 +256,24 @@ class TestEncoder(RSInterfaceTestBase):
         self.servos[2].answers = False
         self.assertEqual(self.rs.servo_encoder_read(), [0.0, 0.0, None, 0.0])
         self.assertEqual(self.rs.servo_position_read(), [0.0, 0.0, None, 0.0])
+
+    def test_one_axis_position(self):
+        self.servos[1]._pos = COUNTS_PER_REV
+        self.assertEqual(self.rs.servo_position_read_axis(2), PITCH_M)
+        self.assertEqual(self.rs.servo_position_read_axis(1), 0.0)
+
+    def test_one_axis_reads_only_that_motor(self):
+        with mock.patch.object(self.servos[0], "read_registers") as other:
+            self.rs.servo_position_read_axis(2)
+        other.assert_not_called()
+
+    def test_one_axis_that_does_not_answer_gives_none(self):
+        self.servos[3].answers = False
+        self.assertIsNone(self.rs.servo_position_read_axis(4))
+
+    def test_one_axis_invalid_number_raises(self):
+        with self.assertRaises(ValueError):
+            self.rs.servo_position_read_axis(5)
 
 
 class TestMove(RSInterfaceTestBase):
