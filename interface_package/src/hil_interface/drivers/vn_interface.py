@@ -1,3 +1,4 @@
+import math
 import os
 import time
 
@@ -17,12 +18,13 @@ class VNInterface:
         self.vn_timeout = 0.2  # s without a new sample before vn_read raises
         self._vn_output = None
         self._vn_angles = None
+        self._vn_rates = None
         self._vn_stamp = 0.0
         self._vn_base_rate = 800
 
     def vn_init(self):
         """VN-100 connect function, makes the sensor stream roll, pitch, yaw
-        by itself every 1 / vn_rate s. The setting is not saved in the sensor,
+        and the angular rate by itself every 1 / vn_rate s. The setting is not saved in the sensor,
         a power cycle undoes it. Waits for the first sample before returning.
 
         Raises:
@@ -58,12 +60,15 @@ class VNInterface:
             output.asyncMode.serial2 = 1
             output.rateDivisor = self._vn_base_rate // self.vn_rate
             output.attitude.ypr = 1
+            # bias compensated body rate, in the same message so it matches the angles
+            output.imu.angularRate = 1
             sensor.writeRegister(output)
         except Exception:
             sensor.disconnect()
             raise
         self._vn_output = output
         self._vn_angles = None
+        self._vn_rates = None
         self.vn_sensor = sensor
 
         # wait here for the first sample, so vn_read never has to wait
@@ -85,18 +90,15 @@ class VNInterface:
         data = self.vn_sensor.getMostRecentMeasurement(False)  # False: do not block
         if data is None or not data.matchesMessage(self._vn_output):
             return False
-        ypr = data.attitude.ypr
-        self._vn_angles = [ypr.roll, ypr.pitch, ypr.yaw]
+        ypr = data.attitude.ypr  # deg
+        rate = data.imu.angularRate  # rad/s about body x, y, z
+        self._vn_angles = [math.radians(ypr.roll), math.radians(ypr.pitch), math.radians(ypr.yaw)]
+        self._vn_rates = [rate[0], rate[1], rate[2]]
         self._vn_stamp = time.time()
         return True
 
-    def vn_read(self):
-        """VN-100 attitude reader function, newest sample of the stream.
-        Never waits, so the caller's loop sets the pace. A loop faster than
-        vn_rate gets the same value again.
-
-        Returns:
-            list: [roll, pitch, yaw] in [deg, deg, deg]
+    def _vn_update(self):
+        """Newest sample take function for the readers
 
         Raises:
             RuntimeError: vn_init was not called
@@ -109,7 +111,37 @@ class VNInterface:
             raise TimeoutError(
                 f"no VN-100 data for {self.vn_timeout} s, check the cable and power"
             )
+
+    def vn_read(self):
+        """VN-100 attitude reader function, newest sample of the stream.
+        Never waits, so the caller's loop sets the pace. A loop faster than
+        vn_rate gets the same value again.
+
+        Returns:
+            list: [roll, pitch, yaw] in [rad, rad, rad]
+
+        Raises:
+            RuntimeError: vn_init was not called
+            TimeoutError: no new sample for vn_timeout s
+        """
+        self._vn_update()
         return list(self._vn_angles)
+
+    def vn_read_rate(self):
+        """VN-100 angular rate reader function, newest sample of the stream,
+        never waits like vn_read. These are body rates (gyro x, y, z), not
+        the rate of change of the roll, pitch, yaw angles: the two only match
+        for small angles.
+
+        Returns:
+            list: [x rate, y rate, z rate] in [rad/s, rad/s, rad/s], about body x, y, z
+
+        Raises:
+            RuntimeError: vn_init was not called
+            TimeoutError: no new sample for vn_timeout s
+        """
+        self._vn_update()
+        return list(self._vn_rates)
 
     def vn_close(self):
         """VN-100 disconnect function, frees the port. Safe to call twice"""
@@ -117,3 +149,4 @@ class VNInterface:
             self.vn_sensor.disconnect()
             self.vn_sensor = None
             self._vn_angles = None
+            self._vn_rates = None

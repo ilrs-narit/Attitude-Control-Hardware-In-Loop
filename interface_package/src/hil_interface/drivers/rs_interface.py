@@ -1,3 +1,5 @@
+import time
+
 import minimalmodbus
 import serial
 
@@ -6,8 +8,27 @@ PITCH_M = 0.004
 MAX_DIST_M = 0.5
 MAX_SPEED = 3000
 MAX_ACC = 255
+# bus silence before an IMU request. Modbus RTU needs 3.5 characters (0.33 ms
+# at 115200), minimalmodbus always waits 1.75 ms. 0.5 ms tested ok on the HWT101
+IMU_SILENT_S = 0.0005
 
 MODBUS_ERRORS = (minimalmodbus.NoResponseError, minimalmodbus.InvalidResponseError)
+
+def _crc16(data):
+    """Modbus RTU CRC16 function
+
+    Args:
+        data (bytes): frame without the CRC
+
+    Returns:
+        bytes: CRC, low byte first as sent on the bus
+    """
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc.to_bytes(2, "little")
 
 class RSInterface:
     def __init__(self, portname="/dev/rs485", baudrate=115200):
@@ -39,6 +60,9 @@ class RSInterface:
         inst.serial.parity = serial.PARITY_NONE
         inst.serial.stopbits = 1
         inst.serial.timeout = 0.05
+        # lock the port: a second program on the bus mixes its frames with
+        # ours and both time out, with the lock it fails at start instead
+        inst.serial.exclusive = True
         inst.clear_buffers_before_each_transaction = True
         return inst
 
@@ -102,14 +126,62 @@ class RSInterface:
         value &= 0xFFFFFFFF
         return [value >> 16, value & 0xFFFF]
 
+    def _imu_read_registers(self, register, count):
+        """IMU holding register read function (function code 3) straight on
+        the serial port, without the 1.75 ms wait minimalmodbus does before
+        every request, see IMU_SILENT_S. The port is the one minimalmodbus
+        shares between all instruments on the bus.
+
+        Args:
+            register (int): first register
+            count (int): number of registers
+
+        Returns:
+            list: register values
+
+        Raises:
+            minimalmodbus.NoResponseError: the IMU did not answer
+            minimalmodbus.InvalidResponseError: the reply is short or broken
+        """
+        port = self._imu.serial
+        # minimalmodbus keeps the time of the last reply per port, the servo
+        # calls set it too, so both keep the silence before their request
+        last_reply = minimalmodbus._latest_read_times
+        wait = last_reply.get(port.port, 0) + IMU_SILENT_S - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+
+        request = bytes([self._imu_addr, 3]) + register.to_bytes(2, "big") + count.to_bytes(2, "big")
+        request += _crc16(request)
+        reply_len = 5 + 2 * count  # addr, fc, byte count, data, crc(2)
+        port.reset_input_buffer()
+        port.write(request)
+        reply = port.read(reply_len)
+        last_reply[port.port] = time.monotonic()
+
+        if not reply:
+            raise minimalmodbus.NoResponseError("no answer from the IMU")
+        if (
+            len(reply) != reply_len
+            or reply[:3] != bytes([self._imu_addr, 3, 2 * count])
+            or _crc16(reply[:-2]) != reply[-2:]
+        ):
+            raise minimalmodbus.InvalidResponseError(f"bad IMU reply: {reply.hex(' ')}")
+        return [int.from_bytes(reply[i:i + 2], "big") for i in range(3, 3 + 2 * count, 2)]
+
     def yaw_imu_read(self):
-        """IMU reader function (WITMOTION z axis)
+        """IMU reader function (WITMOTION z axis), about 4 ms per read at
+        115200, so it keeps up with a 200 Hz loop
 
         Returns:
             list: [deg/s, deg]
+
+        Raises:
+            minimalmodbus.NoResponseError: the IMU did not answer
+            minimalmodbus.InvalidResponseError: the reply is short or broken
         """
         # 0x39 = GZ ... 0x3F = Yaw, read in one transaction so both samples match
-        regs = self._imu.read_registers(0x39, 7, functioncode=3)
+        regs = self._imu_read_registers(0x39, 7)
         s16 = lambda v: v - 65536 if v > 32767 else v
         return [s16(regs[0]) / 32768 * 2000, s16(regs[6]) / 32768 * 180]   # deg/s, deg
 
