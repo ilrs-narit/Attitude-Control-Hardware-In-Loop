@@ -128,7 +128,7 @@ wheels = VESCInterface()
 wheels.RW_motor_init()                       # open the 4 VESCs
 wheels.current_control(0.1, 0, 0, 0)         # A, one per wheel
 wheels.torque_control(0, 0, 0, 0)            # N*m, one per wheel
-feedback = wheels.feedback()                 # rpm, watt, v_in per wheel
+feedback = wheels.feedback()                 # rpm (motor, not electrical), watt, v_in per wheel
 
 rs = RSInterface()                           # opens /dev/rs485, locks it for this program
 rs.servo_move_abs_axis(1, 0.1, speed=300)    # axis 1 to 0.1 m
@@ -261,6 +261,7 @@ node running, see [Hardware node](#hardware-node)):
 |---|---|
 | `python tests/test_vesc.py --hardware` | spins each reaction wheel, max 0.3 A |
 | `python tests/test_vesc.py --ui` | UI to run each wheel (`--mock` for no hardware) |
+| `python tests/test_vesc.py --stream` | prints rpm, power and voltage of each wheel live, read only (`--wheels 1,3` for some, `--mock` for no hardware) |
 | `python tests/test_vn100.py --hardware` | checks the VN-100 stream, keep it still |
 | `python tests/test_vn100.py --stream` | prints the VN-100 angles live |
 | `python tests/test_modbus.py` | prints the encoders and IMU yaw live |
@@ -268,6 +269,8 @@ node running, see [Hardware node](#hardware-node)):
 | `python tests/test_hardware_node.py --node` | checks the running node, both topics: 200 Hz, no lost samples, angles, rates, positions, latency |
 | `python tests/test_hardware_node.py --echo` | prints the node's attitude stream live with its rate and latency |
 | `python tests/test_hardware_node.py --echo-mass` | prints the node's mass distance stream live |
+| `python tests/test_hardware_node.py --echo-rw` | prints the node's reaction wheel telemetry live |
+| `python tests/test_hardware_node.py --echo-all` | everything the node publishes, all topics in one live view |
 | `python tests/test_hardware_node.py --hz` | prints the publish rate of both topics once a second, like `ros2 topic hz` |
 
 ## Timing benchmark

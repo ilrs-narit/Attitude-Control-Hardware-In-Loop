@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n%hil_interface/grpc_gen/hardware.proto\x12\x0fhil.hardware.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"\x8d\x01\n\x08\x41ttitude\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12\x0c\n\x04roll\x18\x02 \x01(\x01\x12\r\n\x05pitch\x18\x03 \x01(\x01\x12\x0b\n\x03yaw\x18\x04 \x01(\x01\x12\x0e\n\x06x_rate\x18\x05 \x01(\x01\x12\x0e\n\x06y_rate\x18\x06 \x01(\x01\x12\x0e\n\x06z_rate\x18\x07 \x01(\x01\"\x82\x01\n\x0cMassDistance\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12\x10\n\x08\x64ist_one\x18\x02 \x01(\x01\x12\x10\n\x08\x64ist_two\x18\x03 \x01(\x01\x12\x12\n\ndist_three\x18\x04 \x01(\x01\x12\x11\n\tdist_four\x18\x05 \x01(\x01\"\x1a\n\x18\x41ttitudeSubscribeRequest\"\x1a\n\x18MassDistSubscribeRequest2\xcf\x01\n\x0fHardwareService\x12[\n\x11SubscribeAttitude\x12).hil.hardware.v1.AttitudeSubscribeRequest\x1a\x19.hil.hardware.v1.Attitude0\x01\x12_\n\x11SubscribeMassDist\x12).hil.hardware.v1.MassDistSubscribeRequest\x1a\x1d.hil.hardware.v1.MassDistance0\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n%hil_interface/grpc_gen/hardware.proto\x12\x0fhil.hardware.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"\x8d\x01\n\x08\x41ttitude\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12\x0c\n\x04roll\x18\x02 \x01(\x01\x12\r\n\x05pitch\x18\x03 \x01(\x01\x12\x0b\n\x03yaw\x18\x04 \x01(\x01\x12\x0e\n\x06x_rate\x18\x05 \x01(\x01\x12\x0e\n\x06y_rate\x18\x06 \x01(\x01\x12\x0e\n\x06z_rate\x18\x07 \x01(\x01\"\x82\x01\n\x0cMassDistance\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12\x10\n\x08\x64ist_one\x18\x02 \x01(\x01\x12\x10\n\x08\x64ist_two\x18\x03 \x01(\x01\x12\x12\n\ndist_three\x18\x04 \x01(\x01\x12\x11\n\tdist_four\x18\x05 \x01(\x01\"D\n\x07RWMotor\x12\x10\n\x08motor_id\x18\x01 \x01(\r\x12\x0b\n\x03rpm\x18\x02 \x01(\x01\x12\r\n\x05power\x18\x03 \x01(\x01\x12\x0b\n\x03vin\x18\x04 \x01(\x01\"[\n\x06RWTele\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12(\n\x06motors\x18\x02 \x03(\x0b\x32\x18.hil.hardware.v1.RWMotor\"\x1a\n\x18\x41ttitudeSubscribeRequest\"\x1a\n\x18MassDistSubscribeRequest\"\x18\n\x16RWTeleSubscribeRequest2\xa6\x02\n\x0fHardwareService\x12[\n\x11SubscribeAttitude\x12).hil.hardware.v1.AttitudeSubscribeRequest\x1a\x19.hil.hardware.v1.Attitude0\x01\x12_\n\x11SubscribeMassDist\x12).hil.hardware.v1.MassDistSubscribeRequest\x1a\x1d.hil.hardware.v1.MassDistance0\x01\x12U\n\x0fSubscribeRWTele\x12\'.hil.hardware.v1.RWTeleSubscribeRequest\x1a\x17.hil.hardware.v1.RWTele0\x01\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -38,10 +38,16 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_ATTITUDE']._serialized_end=299
   _globals['_MASSDISTANCE']._serialized_start=302
   _globals['_MASSDISTANCE']._serialized_end=432
-  _globals['_ATTITUDESUBSCRIBEREQUEST']._serialized_start=434
-  _globals['_ATTITUDESUBSCRIBEREQUEST']._serialized_end=460
-  _globals['_MASSDISTSUBSCRIBEREQUEST']._serialized_start=462
-  _globals['_MASSDISTSUBSCRIBEREQUEST']._serialized_end=488
-  _globals['_HARDWARESERVICE']._serialized_start=491
-  _globals['_HARDWARESERVICE']._serialized_end=698
+  _globals['_RWMOTOR']._serialized_start=434
+  _globals['_RWMOTOR']._serialized_end=502
+  _globals['_RWTELE']._serialized_start=504
+  _globals['_RWTELE']._serialized_end=595
+  _globals['_ATTITUDESUBSCRIBEREQUEST']._serialized_start=597
+  _globals['_ATTITUDESUBSCRIBEREQUEST']._serialized_end=623
+  _globals['_MASSDISTSUBSCRIBEREQUEST']._serialized_start=625
+  _globals['_MASSDISTSUBSCRIBEREQUEST']._serialized_end=651
+  _globals['_RWTELESUBSCRIBEREQUEST']._serialized_start=653
+  _globals['_RWTELESUBSCRIBEREQUEST']._serialized_end=677
+  _globals['_HARDWARESERVICE']._serialized_start=680
+  _globals['_HARDWARESERVICE']._serialized_end=974
 # @@protoc_insertion_point(module_scope)

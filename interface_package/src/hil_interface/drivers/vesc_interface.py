@@ -90,6 +90,7 @@ class VESCInterface:
         hardware, call RW_motor_init to open the ports.
         """
         self.Km = 0.00925
+        self.pole_pairs = 7  # motor pole pairs, the VESC reports electrical rpm = rpm * pole_pairs
         self.vesc_one_port = "/dev/vesc_motor1"
         self.vesc_two_port = "/dev/vesc_motor2"
         self.vesc_three_port = "/dev/vesc_motor3"
@@ -197,8 +198,9 @@ class VESCInterface:
         """Reaction wheel feedback reader function
 
         Returns:
-            list: one per motor, dict {"rpm": rpm, "watt": W (v_in * input current),
-                "v_in": V}, or None for a motor that did not respond or is disabled
+            list: one per motor, dict {"rpm": motor rpm (the VESC electrical rpm / pole_pairs),
+                "watt": W (v_in * input current), "v_in": V}, or None for a motor that
+                did not respond or is disabled
         """
         feedback = []
         for motor in self._motors():
@@ -210,7 +212,7 @@ class VESCInterface:
             current_in = measurements.avg_input_current
             feedback.append(
                 {
-                    "rpm": measurements.rpm,
+                    "rpm": measurements.rpm / self.pole_pairs,
                     "watt": v_in * current_in,
                     "v_in": v_in,
                 }

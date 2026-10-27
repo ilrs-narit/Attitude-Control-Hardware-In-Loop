@@ -1,8 +1,9 @@
 """Tests for hil_interface/Hardware_node.py (Timer, Topic, InterfaceNode, the gRPC streams).
 
 The node reads the RS485 bus (HWT101 + 4 servos) in its own loop as fast as the
-bus allows, and publishes the attitude and the mass distance at 200 Hz with the
-newest values, which repeat until the bus brings new ones.
+bus allows and the 4 VESCs in another loop, and publishes the attitude, the mass
+distance and the reaction wheel telemetry at 200 Hz with the newest values,
+which repeat until a reader brings new ones.
 
 Unit tests (no hardware, the real InterfaceNode runs on fake drivers, the gRPC
 server is real):
@@ -11,15 +12,20 @@ server is real):
 The modes below need the real node running in another terminal:
     python -m hil_interface.Hardware_node
 
-Automated test of the running node (both topics: rate, no lost samples, data, latency):
+Automated test of the running node (all topics: rate, no lost samples, data, latency):
     python tests/test_hardware_node.py --node
 
 Watch a stream live, like ros2 topic echo + ros2 topic hz. Ctrl+C stops, or
 give the seconds to run:
     python tests/test_hardware_node.py --echo           # attitude
     python tests/test_hardware_node.py --echo-mass 10   # mass distance, 10 s
+    python tests/test_hardware_node.py --echo-rw        # reaction wheel telemetry
 
-How many Hz the node publishes, both topics, like ros2 topic hz, once a second:
+Everything the node publishes, all topics in one live view:
+    python tests/test_hardware_node.py --echo-all
+    python tests/test_hardware_node.py --echo-all 10
+
+How many Hz the node publishes, all topics, like ros2 topic hz, once a second:
     python tests/test_hardware_node.py --hz
     python tests/test_hardware_node.py --hz 10
 
@@ -38,6 +44,8 @@ from unittest import mock
 NODE_MODE = "--node" in sys.argv
 ECHO_MODE = "--echo" in sys.argv
 ECHO_MASS_MODE = "--echo-mass" in sys.argv
+ECHO_RW_MODE = "--echo-rw" in sys.argv
+ECHO_ALL_MODE = "--echo-all" in sys.argv
 HZ_MODE = "--hz" in sys.argv
 HOST = sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "localhost:50051"
 
@@ -77,6 +85,7 @@ from hil_interface.grpc_gen import hardware_pb2, hardware_pb2_grpc  # noqa: E402
 TOPICS = {
     "attitude": ("SubscribeAttitude", hardware_pb2.AttitudeSubscribeRequest),
     "massdist": ("SubscribeMassDist", hardware_pb2.MassDistSubscribeRequest),
+    "rwtele": ("SubscribeRWTele", hardware_pb2.RWTeleSubscribeRequest),
 }
 
 
@@ -251,13 +260,49 @@ class FakeRS:
         return self.positions[servo_num - 1] if self.answers[servo_num - 1] else None
 
 
+class FakeRW:
+    """VESCInterface without the VESCs. feedback takes `delay` s like the 4 USB
+    reads, every call is logged with the thread that made it."""
+
+    def __init__(self):
+        self.delay = 0.002  # s for the 4 VESCs
+        self.feedback_values = [
+            {"rpm": 1000.0 * i, "watt": 1.5 * i, "v_in": 24.0} for i in (1, 2, 3, 4)
+        ]  # None in a slot: that VESC did not answer
+        self.feedback_error = None  # raised by feedback when set, like a pulled USB cable
+        self.opened = False
+        self.closed = False
+        self.currents = []  # every current sent, the node must never send one
+        self.threads = set()
+
+    def RW_motor_init(self):
+        self.opened = True
+
+    def feedback(self):
+        self.threads.add(threading.current_thread())
+        time.sleep(self.delay)
+        if self.feedback_error is not None:
+            raise self.feedback_error
+        return [None if f is None else dict(f) for f in self.feedback_values]
+
+    def current_control(self, *currents):
+        self.currents.append(currents)
+
+    def torque_control(self, *torques):
+        self.currents.append(torques)
+
+    def motor_close(self):
+        self.closed = True
+
+
 class NodeTestBase(unittest.TestCase):
     """The real InterfaceNode on FakeVN and FakeRS"""
 
     def setUp(self):
         self.vn = FakeVN()
         self.rs = FakeRS()
-        for name, fake in (("VNInterface", self.vn), ("RSInterface", self.rs)):
+        self.rw = FakeRW()
+        for name, fake in (("VNInterface", self.vn), ("RSInterface", self.rs), ("VESCInterface", self.rw)):
             patcher = mock.patch.object(Hardware_node, name, return_value=fake)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -370,13 +415,96 @@ class TestInterfaceNode(NodeTestBase):
         with self.assertRaises(MODBUS_ERRORS):
             InterfaceNode()
 
-    def test_close_stops_both_threads_and_the_vn100(self):
+    def test_dead_bus_at_start_closes_the_vescs(self):
+        # the VESC heartbeat threads are not daemon threads, left open python never exits
+        self.rs.imu_dead = True
+        with self.assertRaises(MODBUS_ERRORS):
+            InterfaceNode()
+        self.assertTrue(self.rw.closed)
+        self.assertTrue(self.vn.closed)
+
+    def test_close_stops_all_threads_and_the_hardware(self):
         node = InterfaceNode()
         node.close()
         self.assertFalse(node.timer.is_alive())
         self.assertFalse(node.bus_timer.is_alive())
+        self.assertFalse(node.rw_timer.is_alive())
         self.assertFalse(node.is_alive())
         self.assertTrue(self.vn.closed)
+        self.assertTrue(self.rw.closed)
+
+
+class TestRWTele(NodeTestBase):
+    def test_opens_the_vescs(self):
+        self.start_node()
+        self.assertTrue(self.rw.opened)
+
+    def test_four_motors_in_order_with_their_feedback(self):
+        node = self.start_node()
+        time.sleep(0.05)
+        msg = collect(node.rwtele_topic, 0.02)[-1]
+        self.assertEqual([m.motor_id for m in msg.motors], [1, 2, 3, 4])
+        self.assertEqual([m.rpm for m in msg.motors], [1000.0, 2000.0, 3000.0, 4000.0])
+        self.assertEqual([m.power for m in msg.motors], [1.5, 3.0, 4.5, 6.0])
+        self.assertEqual([m.vin for m in msg.motors], [24.0] * 4)
+
+    def test_vesc_that_does_not_answer_is_nan(self):
+        self.rw.feedback_values[1] = None
+        node = self.start_node()
+        time.sleep(0.05)
+        motor = collect(node.rwtele_topic, 0.02)[-1].motors[1]
+        self.assertEqual(motor.motor_id, 2)
+        self.assertTrue(math.isnan(motor.rpm))
+        self.assertTrue(math.isnan(motor.power))
+        self.assertTrue(math.isnan(motor.vin))
+
+    def test_nan_before_the_first_reading(self):
+        self.rw.delay = 0.05  # the first feedback arrives only after a while
+        node = self.start_node()
+        msg = node.rwtele_topic.wait_next(0)
+        self.assertTrue(all(math.isnan(m.rpm) for m in msg.motors))
+
+    def test_never_sends_a_current(self):
+        node = self.start_node()
+        time.sleep(0.1)
+        node.close()
+        self.assertEqual(self.rw.currents, [])
+
+    def test_only_the_vesc_thread_uses_the_vescs(self):
+        node = self.start_node()
+        time.sleep(0.05)
+        node.close()
+        self.assertEqual(self.rw.threads, {node.rw_timer.thread})
+
+    def test_stamp_is_the_time_of_the_vesc_reading(self):
+        self.rw.delay = 0.02  # new feedback at about 50 Hz
+        node = self.start_node()
+        msgs = collect(node.rwtele_topic, 0.5)
+        stamps = [msg.header.stamp.ToNanoseconds() for msg in msgs]
+        self.assertLess(len(set(stamps)), len(msgs) / 2)  # a repeated value keeps its old stamp
+        self.assertEqual(stamps, sorted(stamps))
+
+    def test_publishes_200_hz_even_with_slow_vescs(self):
+        self.rw.delay = 0.02
+        node = self.start_node()
+        self.assertAlmostEqual(len(collect(node.rwtele_topic, 1.0)), 200, delta=25)
+
+    def test_vesc_error_stops_the_node(self):
+        node = self.start_node()
+        self.rw.feedback_error = OSError("USB cable pulled")
+        deadline = time.time() + 1.0
+        while node.is_alive() and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(node.is_alive())
+        self.assertIsInstance(node.rw_timer.error, OSError)
+
+    def test_shares_the_seq_with_the_other_topics(self):
+        node = self.start_node()
+        time.sleep(0.05)
+        node.close()
+        self.assertEqual(
+            node.rwtele_topic.wait_next(0).header.seq, node.attitude_topic.wait_next(0).header.seq
+        )
 
 
 class TestStream(NodeTestBase):
@@ -403,7 +531,14 @@ class TestStream(NodeTestBase):
         _, msg = msgs[-1]
         self.assertEqual([msg.dist_one, msg.dist_two, msg.dist_three, msg.dist_four], [0.1, 0.2, 0.3, 0.4])
 
-    def test_both_topics_at_the_same_time(self):
+    def test_rw_telemetry_arrives_at_200_hz_without_gaps(self):
+        msgs = subscribe(self.host, 1.0, "rwtele")
+        self.assertAlmostEqual(len(msgs), 200, delta=20)
+        self.assertEqual(skipped(msgs), 0)
+        _, msg = msgs[-1]
+        self.assertEqual([m.rpm for m in msg.motors], [1000.0, 2000.0, 3000.0, 4000.0])
+
+    def test_all_topics_at_the_same_time(self):
         results = {}
 
         def run(topic):
@@ -435,6 +570,8 @@ class TestRunningNode(unittest.TestCase):
     MAX_LATENCY_MS = 10  # p99 from vn_read to this client
     MAX_RATE = 35.0  # rad/s, about 2000 deg/s, the HWT101 range: more is broken data
     MIN_SERVO_READS = 40  # new servo readings per second at least, all 4 servos together
+    MIN_RW_READS = 100  # new VESC readings per second at least
+    VIN_RANGE = (5.0, 60.0)  # V, a powered VESC
 
     @classmethod
     def setUpClass(cls):
@@ -497,6 +634,19 @@ class TestRunningNode(unittest.TestCase):
             stamps = [msg.header.stamp.ToNanoseconds() for _, msg in msgs]
             self.assertEqual(stamps, sorted(stamps), topic)
 
+    def test_9_rw_all_vescs_answer(self):
+        _, last = self.msgs["rwtele"][-1]
+        self.assertEqual([m.motor_id for m in last.motors], [1, 2, 3, 4])
+        for motor in last.motors:
+            self.assertFalse(math.isnan(motor.vin), f"VESC {motor.motor_id} did not answer")
+            low, high = self.VIN_RANGE
+            self.assertTrue(low <= motor.vin <= high, f"VESC {motor.motor_id} vin {motor.vin} V")
+
+    def test_9b_vescs_are_read_often_enough(self):
+        stamps = {msg.header.stamp.ToNanoseconds() for _, msg in self.msgs["rwtele"]}
+        reads = len(stamps) / self.RATE_TIME
+        self.assertGreater(reads, self.MIN_RW_READS, f"{reads:.1f} VESC readings/s")
+
     def test_8_latency(self):
         latency = sorted((t - msg.header.stamp.ToNanoseconds()) / 1e6 for t, msg in self.msgs["attitude"])
         p99 = latency[int(len(latency) * 0.99)]
@@ -517,8 +667,10 @@ def echo(host, topic="attitude", seconds=None, show_hz=20):
     if topic == "attitude":
         print(f"{'seq':>8} {'roll':>8} {'pitch':>8} {'yaw':>8}  (rad)  "
               f"{'x_rate':>7} {'y_rate':>7} {'z_rate':>7}  (rad/s)")
-    else:
+    elif topic == "massdist":
         print(f"{'seq':>8} {'dist_one':>9} {'dist_two':>9} {'dist_three':>10} {'dist_four':>9}  (m)")
+    else:
+        print(f"{'seq':>8}  rpm per motor 1-4 (electrical)           power per motor (W)        vin (V)")
     start = last_show = window_start = time.time()
     last_arrival, last_seq, last_values = None, None, None
     count = lost = changes = 0
@@ -532,8 +684,10 @@ def echo(host, topic="attitude", seconds=None, show_hz=20):
             worst_age = max(worst_age, age)
             if topic == "attitude":
                 values = (msg.roll, msg.pitch, msg.yaw, msg.x_rate, msg.y_rate, msg.z_rate)
-            else:
+            elif topic == "massdist":
                 values = (msg.dist_one, msg.dist_two, msg.dist_three, msg.dist_four)
+            else:
+                values = tuple((m.rpm, m.power, m.vin) for m in msg.motors)
             if values != last_values:
                 changes += 1
             last_values = values
@@ -553,9 +707,13 @@ def echo(host, topic="attitude", seconds=None, show_hz=20):
                 if topic == "attitude":
                     data = (f"{msg.roll:8.4f} {msg.pitch:8.4f} {msg.yaw:8.4f}        "
                             f"{msg.x_rate:7.3f} {msg.y_rate:7.3f} {msg.z_rate:7.3f}")
-                else:
+                elif topic == "massdist":
                     data = (f"{msg.dist_one:9.4f} {msg.dist_two:9.4f} "
                             f"{msg.dist_three:10.4f} {msg.dist_four:9.4f}")
+                else:
+                    data = (" ".join(f"{m.rpm:8.0f}" for m in msg.motors) + "   "
+                            + " ".join(f"{m.power:6.2f}" for m in msg.motors) + "   "
+                            + f"{msg.motors[0].vin:5.2f}")
                 line = (
                     f"{msg.header.seq:8d} {data}"
                     f"   {rate:6.1f} Hz  lost {lost_shown:3.0f}  new values {changes_shown:5.1f}/s"
@@ -576,7 +734,7 @@ def echo(host, topic="attitude", seconds=None, show_hz=20):
 
 
 def hz(host, seconds=None):
-    """Publish rate of both topics, like ros2 topic hz, printed once a second.
+    """Publish rate of all topics, like ros2 topic hz, printed once a second.
 
     Per topic: the rate (Hz), the shortest and longest gap between two
     messages, how much the gaps vary (std) and the lost messages. Also how
@@ -584,6 +742,7 @@ def hz(host, seconds=None):
       attitude: new HWT101 values (yaw, z_rate). A still HWT101 sits in its
           deadband and gives the same value, then this shows few new ones
       massdist: new servo readings (the stamp changes on every reading)
+      rwtele: new VESC readings (the stamp changes on every reading)
     At the end the average over the whole run.
     """
     lock = threading.Lock()
@@ -604,7 +763,7 @@ def hz(host, seconds=None):
                 if topic == "attitude":
                     data = (msg.yaw, msg.z_rate)  # the HWT101 part, the VN-100 part changes every tick
                 else:
-                    data = msg.header.stamp.ToNanoseconds()  # changes on every servo reading
+                    data = msg.header.stamp.ToNanoseconds()  # changes on every servo / VESC reading
                 with lock:
                     window[topic].append((time.perf_counter(), msg.header.seq, data))
                     total[topic] += 1
@@ -651,7 +810,8 @@ def hz(host, seconds=None):
                     new += data != prev_data
                     prev_data = data
                 last[topic] = (msgs[-1][1], prev_data)
-                what = "new HWT101 values" if topic == "attitude" else "new servo readings"
+                what = {"attitude": "new HWT101 values", "massdist": "new servo readings",
+                        "rwtele": "new VESC readings"}[topic]
                 print(f"{topic:<9}{len(msgs) / elapsed:>7.1f} Hz{min(gaps):>7.2f} ms{max(gaps):>7.2f} ms"
                       f"{std:>6.2f} ms{lost:>6}   {what} {new / elapsed:6.1f}/s")
             print()
@@ -666,16 +826,119 @@ def hz(host, seconds=None):
               + ", ".join(f"{topic} {total[topic] / run_time:.1f} Hz" for topic in TOPICS))
 
 
+def echo_all(host, seconds=None, show_hz=10):
+    """Live view of everything the node publishes: all topics at once, every
+    field of the newest message of each, and per topic the rate, the lost
+    messages and the age of the data (now - stamp). Refreshed show_hz times a
+    second in a terminal, once a second when the output goes to a file or pipe.
+    """
+    lock = threading.Lock()
+    stop = threading.Event()
+    newest = {topic: None for topic in TOPICS}
+    count = {topic: 0 for topic in TOPICS}  # messages since the last rate update
+    lost = {topic: 0 for topic in TOPICS}
+    last_seq = {topic: None for topic in TOPICS}
+    errors = {}
+    streams = []
+
+    def listen(topic):
+        method, request = TOPICS[topic]
+        channel = grpc.insecure_channel(host)
+        stream = getattr(hardware_pb2_grpc.HardwareServiceStub(channel), method)(request())
+        streams.append(stream)
+        try:
+            for msg in stream:
+                with lock:
+                    newest[topic] = msg
+                    count[topic] += 1
+                    if last_seq[topic] is not None:
+                        lost[topic] += msg.header.seq - last_seq[topic] - 1
+                    last_seq[topic] = msg.header.seq
+        except grpc.RpcError as error:
+            if not stop.is_set():
+                errors[topic] = error
+        finally:
+            channel.close()
+
+    for topic in TOPICS:
+        threading.Thread(target=listen, args=(topic,), daemon=True).start()
+
+    def block(rates):
+        """The lines of one refresh, from the newest messages"""
+        now_ns = time.time_ns()
+        lines = []
+        for topic in TOPICS:
+            msg = newest[topic]
+            if msg is None:
+                lines.append(f"{topic:<9} waiting for the first message")
+                continue
+            age = (now_ns - msg.header.stamp.ToNanoseconds()) / 1e6
+            lines.append(f"{topic:<9} seq {msg.header.seq:<8d} {rates[topic]:6.1f} Hz"
+                         f"  lost {lost[topic]:<4d} age {age:6.1f} ms")
+            if topic == "attitude":
+                lines.append(f"    roll {msg.roll:9.4f}   pitch {msg.pitch:9.4f}   yaw {msg.yaw:9.4f}   rad")
+                lines.append(f"    x_rate {msg.x_rate:7.4f}   y_rate {msg.y_rate:7.4f}   z_rate {msg.z_rate:7.4f}   rad/s")
+            elif topic == "massdist":
+                lines.append(f"    dist_one {msg.dist_one:8.4f}   dist_two {msg.dist_two:8.4f}   "
+                             f"dist_three {msg.dist_three:8.4f}   dist_four {msg.dist_four:8.4f}   m")
+            else:
+                for motor in msg.motors:
+                    lines.append(f"    motor {motor.motor_id}   rpm {motor.rpm:9.1f}   "
+                                 f"power {motor.power:7.2f} W   vin {motor.vin:6.2f} V")
+        return lines
+
+    live = sys.stdout.isatty()
+    print(f"everything from {host}, " + ("Ctrl+C to stop" if seconds is None else f"{seconds:g} s"))
+    start = window_start = last_show = time.perf_counter()
+    rates = {topic: 0.0 for topic in TOPICS}
+    shown_lines = 0
+    try:
+        while seconds is None or time.perf_counter() - start < seconds:
+            time.sleep(1.0 / show_hz)
+            if errors:
+                topic, error = next(iter(errors.items()))
+                print(f"no {topic} stream from {host}: {error.code().name}, is the node running?")
+                print("    python -m hil_interface.Hardware_node")
+                return
+            now = time.perf_counter()
+            with lock:
+                if now - window_start >= 1.0:
+                    for topic in TOPICS:
+                        rates[topic] = count[topic] / (now - window_start)
+                        count[topic] = 0
+                    window_start = now
+                lines = block(rates)
+            if live:
+                if shown_lines:
+                    print(f"\033[{shown_lines}A", end="")  # back up over the last block
+                print("\n".join(line + "\033[K" for line in lines), flush=True)  # \033[K: clear the rest
+                shown_lines = len(lines)
+            elif now - last_show >= 1.0:
+                last_show = now
+                print("\n".join(lines) + "\n", flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        for stream in streams:
+            stream.cancel()
+        print("stopped")
+
+
 def _seconds_after(flag):
     arg = sys.argv[sys.argv.index(flag) + 1 :][:1]
     return float(arg[0]) if arg and not arg[0].startswith("-") else None
 
 
 if __name__ == "__main__":
-    if HZ_MODE:
+    if ECHO_ALL_MODE:
+        echo_all(HOST, _seconds_after("--echo-all"))
+    elif HZ_MODE:
         hz(HOST, _seconds_after("--hz"))
     elif ECHO_MASS_MODE:
         echo(HOST, "massdist", _seconds_after("--echo-mass"))
+    elif ECHO_RW_MODE:
+        echo(HOST, "rwtele", _seconds_after("--echo-rw"))
     elif ECHO_MODE:
         echo(HOST, "attitude", _seconds_after("--echo"))
     elif NODE_MODE:

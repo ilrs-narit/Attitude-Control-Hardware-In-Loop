@@ -44,6 +44,11 @@ class HardwareServiceStub:
                 request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistSubscribeRequest.SerializeToString,
                 response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistance.FromString,
                 _registered_method=True)
+        self.SubscribeRWTele = channel.unary_stream(
+                '/hil.hardware.v1.HardwareService/SubscribeRWTele',
+                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTeleSubscribeRequest.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTele.FromString,
+                _registered_method=True)
 
 
 class HardwareServiceServicer:
@@ -61,6 +66,12 @@ class HardwareServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SubscribeRWTele(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_HardwareServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -73,6 +84,11 @@ def add_HardwareServiceServicer_to_server(servicer, server):
                     servicer.SubscribeMassDist,
                     request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistSubscribeRequest.FromString,
                     response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistance.SerializeToString,
+            ),
+            'SubscribeRWTele': grpc.unary_stream_rpc_method_handler(
+                    servicer.SubscribeRWTele,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTeleSubscribeRequest.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTele.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -129,6 +145,33 @@ class HardwareService:
             '/hil.hardware.v1.HardwareService/SubscribeMassDist',
             hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistSubscribeRequest.SerializeToString,
             hil__interface_dot_grpc__gen_dot_hardware__pb2.MassDistance.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubscribeRWTele(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/hil.hardware.v1.HardwareService/SubscribeRWTele',
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTeleSubscribeRequest.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTele.FromString,
             options,
             channel_credentials,
             insecure,

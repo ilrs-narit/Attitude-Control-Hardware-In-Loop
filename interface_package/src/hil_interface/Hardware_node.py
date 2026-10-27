@@ -86,21 +86,34 @@ class InterfaceNode:
 
         self.vn = VNInterface()
         self.rs = RSInterface()
+        self.rw = VESCInterface()
 
         self.vn.vn_init()
-
-
-        self.imu = self._read_imu()  # first reading now, so timer_callback always has one
+        self.rw.RW_motor_init()
+        try:
+            self.imu = self._read_imu()  # first reading now, so timer_callback always has one
+        except Exception:
+            # the VESC heartbeat threads are not daemon threads: left open,
+            # python never exits after this error
+            self.rw.motor_close()
+            self.vn.vn_close()
+            raise
         self.mass = ([math.nan] * 4, time.time_ns())  # (m per servo, stamp ns), NaN: no answer yet
         self.next_servo = 1
+        self.rw_tele = ([None] * 4, time.time_ns())  # (feedback per VESC, stamp ns), None: no answer yet
 
         self.seq = 0
         self.attitude_topic = Topic()
         self.massdist_topic = Topic()
+        self.rwtele_topic = Topic()
 
+        # one thread per bus: the RS485 bus (HWT101 + servos) and the 4 VESC
+        # USB ports each have their own reader, the 200 Hz timer only publishes
         self.bus_timer = Timer(0.0, self.bus_callback)
+        self.rw_timer = Timer(0.005, self.rw_callback)  # 4 VESCs in about 3 ms
         self.timer = Timer(0.005, self.timer_callback)  # run timer callback at 200 hz
         self.bus_timer.start()
+        self.rw_timer.start()
         self.timer.start()
 
     def _read_imu(self):
@@ -130,6 +143,32 @@ class InterfaceNode:
         self.mass = (positions, time.time_ns())
         self.next_servo = self.next_servo % 4 + 1
 
+    def rw_callback(self):
+        """One read of the 4 VESCs. The only place that uses self.rw.
+        Reads only, it never sends a current."""
+        self.rw_tele = (self.rw.feedback(), time.time_ns())
+
+    @staticmethod
+    def _rw_motor_msg(motor_id, feedback):
+        """One RWMotor message from one entry of VESCInterface.feedback
+
+        Args:
+            motor_id (int): 1-4
+            feedback (dict): {"rpm", "watt", "v_in"}, None if the VESC did not answer
+
+        Returns:
+            hardware_pb2.RWMotor: NaN values if the VESC did not answer
+        """
+        if feedback is None:
+            return hardware_pb2.RWMotor(motor_id=motor_id, rpm=math.nan, power=math.nan, vin=math.nan)
+        else:
+            return hardware_pb2.RWMotor(
+                motor_id=motor_id,
+                rpm=feedback["rpm"],
+                power=feedback["watt"],
+                vin=feedback["v_in"],
+            )
+
     def timer_callback(self):
         stamp_ns = time.time_ns()
         roll, pitch, _ = self.vn.vn_read()  # rad, yaw comes from the HWT101
@@ -139,6 +178,7 @@ class InterfaceNode:
             # the bus stopped bringing readings, old yaw must not be published as new
             raise TimeoutError(f"no HWT101 reading for {IMU_TIMEOUT} s, check the RS485 bus")
         positions, mass_stamp_ns = self.mass
+        rw_feedback, rw_stamp_ns = self.rw_tele
         self.seq += 1
 
         msg_attitude = hardware_pb2.Attitude(
@@ -163,14 +203,24 @@ class InterfaceNode:
         msg_massdist.header.seq = self.seq
         self.massdist_topic.publish(msg_massdist)
 
+        msg_rwtele = hardware_pb2.RWTele()
+        for motor_id in (1, 2, 3, 4):
+            msg_rwtele.motors.append(self._rw_motor_msg(motor_id, rw_feedback[motor_id - 1]))
+        msg_rwtele.header.stamp.FromNanoseconds(rw_stamp_ns)  # newest VESC reading
+        msg_rwtele.header.seq = self.seq
+        self.rwtele_topic.publish(msg_rwtele)
+
     def is_alive(self):
-        return self.timer.is_alive() and self.bus_timer.is_alive()
+        return self.timer.is_alive() and self.bus_timer.is_alive() and self.rw_timer.is_alive()
 
     def close(self):
         self.timer.cancel()
         self.bus_timer.cancel()
+        self.rw_timer.cancel()
         self.timer.thread.join(timeout=1.0)
         self.bus_timer.thread.join(timeout=1.0)
+        self.rw_timer.thread.join(timeout=1.0)
+        self.rw.motor_close()  # 0 A, closes the ports and stops the heartbeat threads
         self.vn.vn_close()
 
 class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
@@ -192,6 +242,9 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
 
     def SubscribeMassDist(self, request, context):
         yield from self._stream(self.node.massdist_topic, context)
+
+    def SubscribeRWTele(self, request, context):
+        yield from self._stream(self.node.rwtele_topic, context)
 
 if __name__ == "__main__":
 

@@ -20,18 +20,35 @@ message Attitude {
 
 message MassDistance{
     Header header = 1;
-    double dist_one = 2;
-    double dist_two = 3;
-    double dist_three = 4;
-    double dist_four = 5;
+    double dist_one = 2;        // m, stepper motor 1
+    double dist_two = 3;        // m, stepper motor 2
+    double dist_three = 4;      // m, stepper motor 3
+    double dist_four = 5;       // m, stepper motor 4
+}
+
+message RWMotor {
+    uint32 motor_id = 1;    // 1-4, proto has no uint8
+    double rpm = 2;         // motor rpm (VESC electrical rpm / 7 pole pairs), NaN: this VESC did not answer
+    double power = 3;       // W, v_in * input current
+    double vin = 4;         // V, input voltage
+}
+
+message RWTele{
+    Header header = 1;              // stamp: when the 4 VESCs were read
+    repeated RWMotor motors = 2;    // the 4 reaction wheels, motors[0] is motor 1
 }
 
 message AttitudeSubscribeRequest {}
 
 message MassDistSubscribeRequest {}
 
+message RWTeleSubscribeRequest {}
+
 service HardwareService {
     rpc SubscribeAttitude(AttitudeSubscribeRequest) returns (stream Attitude);
+
     rpc SubscribeMassDist(MassDistSubscribeRequest) returns (stream MassDistance);
+
+    rpc SubscribeRWTele(RWTeleSubscribeRequest) returns (stream RWTele);
 }
         

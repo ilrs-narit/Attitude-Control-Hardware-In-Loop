@@ -11,6 +11,14 @@ Test UI on the real VESCs (needs the PyVESC git version and the 4 ports):
 
 Test UI with simulated motors (no hardware):
     python tests/test_vesc.py --ui --mock
+
+Watch the real feedback live (rpm, power, input voltage per wheel). Read only,
+no current is sent. Ctrl+C stops, or give the seconds to run. --wheels picks
+the VESCs to open, for when not all 4 are plugged in, --mock simulates them:
+    python tests/test_vesc.py --stream
+    python tests/test_vesc.py --stream 10
+    python tests/test_vesc.py --stream --wheels 1,3
+    python tests/test_vesc.py --stream --mock
 """
 
 import random
@@ -24,6 +32,7 @@ from unittest import mock
 UI_MODE = "--ui" in sys.argv
 MOCK_MODE = "--mock" in sys.argv
 HARDWARE_MODE = "--hardware" in sys.argv
+STREAM_MODE = "--stream" in sys.argv
 
 
 class SimulatedVESC:
@@ -61,7 +70,9 @@ def _real_pyvesc_available():
         return False
 
 
-USING_FAKES = MOCK_MODE or (not UI_MODE and not HARDWARE_MODE and not _real_pyvesc_available())
+USING_FAKES = MOCK_MODE or (
+    not UI_MODE and not HARDWARE_MODE and not STREAM_MODE and not _real_pyvesc_available()
+)
 
 if USING_FAKES:
     # Replace pyvesc/serial before importing the module under test. The PyPI
@@ -77,8 +88,13 @@ from hil_interface.drivers.vesc_interface import VESCInterface  # noqa: E402
 RealVESC = vesc_interface.VESC  # vesc_interface.VESC gets patched by the tests
 
 
+POLE_PAIRS = 7  # VESCInterface.pole_pairs
+
+
 def make_measurements(rpm, v_in, current_in=0.0):
-    return types.SimpleNamespace(rpm=rpm, v_in=v_in, avg_input_current=current_in)
+    """VESC measurements of a motor turning at rpm: the VESC reports electrical
+    rpm, rpm * pole pairs, like the real one"""
+    return types.SimpleNamespace(rpm=rpm * POLE_PAIRS, v_in=v_in, avg_input_current=current_in)
 
 
 class VESCInterfaceTestBase(unittest.TestCase):
@@ -276,6 +292,17 @@ class TestDisabledMotors(VESCInterfaceTestBase):
 
 
 class TestFeedback(VESCInterfaceTestBase):
+    def test_pole_pairs(self):
+        self.assertEqual(self.hil.pole_pairs, POLE_PAIRS)
+
+    def test_rpm_is_the_electrical_rpm_divided_by_the_pole_pairs(self):
+        motors = self.init_motors()
+        for motor in motors:
+            motor.get_measurements.return_value = types.SimpleNamespace(
+                rpm=7000, v_in=24.0, avg_input_current=0.0
+            )  # electrical rpm straight from the VESC
+        self.assertEqual([f["rpm"] for f in self.hil.feedback()], [1000.0] * 4)
+
     def test_returns_rpm_watt_v_in_per_motor(self):
         motors = self.init_motors()
         for i, motor in enumerate(motors):
@@ -402,7 +429,8 @@ class TestHardware(unittest.TestCase):
     TEST_CURRENT = 0.3  # A, used for the spin tests
     SPIN_TIME = 1.5  # s
     STEP = 0.1  # s, command resend and sample period
-    MIN_RPM_CHANGE = 10  # rpm the wheel must gain in the commanded direction
+    MIN_RPM_CHANGE = 1.5  # rpm the wheel must gain in the commanded direction (about 10 electrical rpm)
+    MAX_IDLE_RPM = 7  # rpm a wheel at rest may show (about 50 electrical rpm)
 
     @classmethod
     def setUpClass(cls):
@@ -467,7 +495,7 @@ class TestHardware(unittest.TestCase):
             self.assertIsNotNone(entry, f"motor {i + 1} did not respond")
             self.assertGreater(entry["v_in"], 5, f"motor {i + 1} v_in too low")
             self.assertLess(entry["v_in"], 100, f"motor {i + 1} v_in too high")
-            self.assertLess(abs(entry["rpm"]), 50, f"motor {i + 1} not at rest")
+            self.assertLess(abs(entry["rpm"]), self.MAX_IDLE_RPM, f"motor {i + 1} not at rest")
 
     def test_3_current_command_spins_each_motor(self):
         for i in range(4):
@@ -732,8 +760,74 @@ class HILTestUI:
         self.root.mainloop()
 
 
+def stream(seconds=None, rate=50, enabled=(True, True, True, True), show_hz=20):
+    """Live view of VESCInterface.feedback, one read of all opened wheels per
+    loop at `rate` Hz. Read only: no current is sent (on exit motor_close sets
+    0 A as always).
+
+    Shows rpm (motor rpm, not electrical), power (W) and input voltage (V) per
+    wheel, --- for a wheel that is not opened or did not answer, and per second
+    how many reads the loop did and the slowest read. The display is refreshed
+    show_hz times a second, every read is still done at rate.
+    """
+    hil = VESCInterface()
+    hil.RW_motor_init(enabled)
+    period = 1.0 / rate
+    live = sys.stdout.isatty()
+    opened = [str(i + 1) for i, use in enumerate(enabled) if use]
+    print(f"VESC feedback of wheel {', '.join(opened)} at {rate} Hz, read only, "
+          + ("Ctrl+C to stop" if seconds is None else f"{seconds:g} s"))
+    print("".join(f"{'wheel ' + str(i):>21}" for i in (1, 2, 3, 4)))
+    print("".join(f"{'rpm':>8}{'W':>7}{'V':>6}" for _ in range(4)))
+    start = next_read = last_show = window_start = time.time()
+    reads = 0
+    slowest = 0.0
+    reads_shown = slowest_shown = 0.0
+    try:
+        while seconds is None or time.time() - start < seconds:
+            read_start = time.perf_counter()
+            feedback = hil.feedback()
+            slowest = max(slowest, time.perf_counter() - read_start)
+            reads += 1
+            now = time.time()
+            if now - window_start >= 1.0:
+                reads_shown, slowest_shown = reads / (now - window_start), slowest * 1000
+                reads, slowest, window_start = 0, 0.0, now
+            if now - last_show >= (1.0 / show_hz if live else 0.25):
+                last_show = now
+                cells = []
+                for entry in feedback:
+                    if entry is None:
+                        cells.append(f"{'---':>8}{'---':>7}{'---':>6}")
+                    else:
+                        cells.append(f"{entry['rpm']:8.1f}{entry['watt']:7.2f}{entry['v_in']:6.2f}")
+                line = "".join(cells) + f"   {reads_shown:5.1f} reads/s  slowest {slowest_shown:5.1f} ms"
+                print("\r" + line if live else line, end="" if live else "\n", flush=True)
+            next_read += period
+            time.sleep(max(0.0, next_read - time.time()))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        hil.motor_close()
+        print("\nstopped")
+
+
+def _stream_args():
+    """(seconds, enabled) from the command line: --stream [s] [--wheels 1,3]"""
+    arg = sys.argv[sys.argv.index("--stream") + 1 :][:1]
+    seconds = float(arg[0]) if arg and not arg[0].startswith("-") else None
+    enabled = (True, True, True, True)
+    if "--wheels" in sys.argv:
+        wheels = {int(w) for w in sys.argv[sys.argv.index("--wheels") + 1].split(",")}
+        enabled = tuple(i in wheels for i in (1, 2, 3, 4))
+    return seconds, enabled
+
+
 if __name__ == "__main__":
-    if UI_MODE:
+    if STREAM_MODE:
+        seconds, enabled = _stream_args()
+        stream(seconds, enabled=enabled)
+    elif UI_MODE:
         HILTestUI().run()
     elif HARDWARE_MODE:
         unittest.main(argv=[sys.argv[0], "TestHardware", "-v"])
