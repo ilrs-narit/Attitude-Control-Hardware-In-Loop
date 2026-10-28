@@ -43,6 +43,7 @@ except ImportError:
 
 from hil_interface.drivers import rs_interface  # noqa: E402
 from hil_interface.drivers.rs_interface import (  # noqa: E402
+    AXIS_SIGN,
     COUNTS_PER_REV,
     IMU_SILENT_S,
     MAX_ACC,
@@ -145,10 +146,6 @@ def connect():
     return RSInterface()
 
 
-# rs_interface flips every move command (dist = -1 * dist), the encoder is not flipped
-MOVE_SIGN = -1
-
-
 def words_to_int32(hi, lo):
     return int.from_bytes(((hi << 16) | lo).to_bytes(4, "big"), "big", signed=True)
 
@@ -247,8 +244,9 @@ class TestImu(RSInterfaceTestBase):
 
 class TestEncoder(RSInterfaceTestBase):
     def test_one_turn_each_way(self):
-        self.servos[0]._pos = COUNTS_PER_REV
-        self.servos[1]._pos = -COUNTS_PER_REV
+        # the encoder counts the other way than the axis, see AXIS_SIGN
+        self.servos[0]._pos = AXIS_SIGN * COUNTS_PER_REV
+        self.servos[1]._pos = AXIS_SIGN * -COUNTS_PER_REV
         self.assertEqual(self.rs.servo_encoder_read(), [360.0, -360.0, 0.0, 0.0])
         self.assertEqual(self.rs.servo_position_read(), [PITCH_M, -PITCH_M, 0.0, 0.0])
 
@@ -258,7 +256,7 @@ class TestEncoder(RSInterfaceTestBase):
         self.assertEqual(self.rs.servo_position_read(), [0.0, 0.0, None, 0.0])
 
     def test_one_axis_position(self):
-        self.servos[1]._pos = COUNTS_PER_REV
+        self.servos[1]._pos = AXIS_SIGN * COUNTS_PER_REV
         self.assertEqual(self.rs.servo_position_read_axis(2), PITCH_M)
         self.assertEqual(self.rs.servo_position_read_axis(1), 0.0)
 
@@ -279,18 +277,18 @@ class TestEncoder(RSInterfaceTestBase):
 class TestMove(RSInterfaceTestBase):
     def test_relative_move_in_metres(self):
         self.rs.servo_move_relative_axis(2, -PITCH_M, speed=600, acc=10)
-        self.assertEqual(self.last_move(self.servos[1]), (0xF4, 10, 600, MOVE_SIGN * -COUNTS_PER_REV))
+        self.assertEqual(self.last_move(self.servos[1]), (0xF4, 10, 600, AXIS_SIGN * -COUNTS_PER_REV))
 
     def test_absolute_move_in_metres(self):
         self.rs.servo_move_abs_axis(3, 2 * PITCH_M, speed=300, acc=2)
-        self.assertEqual(self.last_move(self.servos[2]), (0xF5, 2, 300, MOVE_SIGN * 2 * COUNTS_PER_REV))
+        self.assertEqual(self.last_move(self.servos[2]), (0xF5, 2, 300, AXIS_SIGN * 2 * COUNTS_PER_REV))
 
     def test_only_the_chosen_servo_moves(self):
         self.rs.servo_move_relative_axis(4, 0.01)
         self.assertEqual([len(servo.writes) for servo in self.servos], [0, 0, 0, 1])
 
     def test_dist_speed_and_acc_are_clamped(self):
-        max_counts = MOVE_SIGN * round(MAX_DIST_M / PITCH_M * COUNTS_PER_REV)
+        max_counts = AXIS_SIGN * round(MAX_DIST_M / PITCH_M * COUNTS_PER_REV)
         cases = [
             ((2.0, 9999, 999), (MAX_ACC, MAX_SPEED, max_counts)),
             ((-2.0, -5, -1), (0, 0, -max_counts)),
@@ -311,7 +309,22 @@ class TestMove(RSInterfaceTestBase):
     def test_simulated_servo_reaches_the_target(self):
         self.rs.servo_move_relative_axis(1, PITCH_M / 4, speed=MAX_SPEED, acc=255)
         time.sleep(0.02)  # a quarter turn at 3000 RPM takes 5 ms
-        self.assertEqual(self.rs.servo_encoder_read()[0], MOVE_SIGN * 90.0)
+        self.assertEqual(self.rs.servo_encoder_read()[0], 90.0)  # read back with the sign it was moved
+
+    def test_position_reads_back_with_the_commanded_sign(self):
+        for target in (0.002, -0.002):
+            with self.subTest(target=target):
+                self.rs.servo_move_abs_axis(1, target, speed=MAX_SPEED, acc=255)
+                time.sleep(0.05)  # half a turn at 3000 RPM takes 10 ms
+                self.assertAlmostEqual(self.rs.servo_position_read_axis(1), target)
+                self.assertAlmostEqual(self.rs.servo_position_read()[0], target)
+
+    def test_relative_move_adds_with_its_sign(self):
+        self.rs.servo_move_abs_axis(1, 0.002, speed=MAX_SPEED, acc=255)
+        time.sleep(0.05)
+        self.rs.servo_move_relative_axis(1, -0.003, speed=MAX_SPEED, acc=255)
+        time.sleep(0.05)
+        self.assertAlmostEqual(self.rs.servo_position_read_axis(1), -0.001)
 
 
 class TestStopAndHome(RSInterfaceTestBase):

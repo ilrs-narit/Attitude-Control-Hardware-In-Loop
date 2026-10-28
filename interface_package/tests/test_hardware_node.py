@@ -29,11 +29,28 @@ How many Hz the node publishes, all topics, like ros2 topic hz, once a second:
     python tests/test_hardware_node.py --hz
     python tests/test_hardware_node.py --hz 10
 
+Move one mass with the unary mass commands, motor 1-4, position or distance
+in m, speed in rpm (optional, default 3000). THESE MOVE THE SERVO:
+    python tests/test_hardware_node.py --set-mass 1 0.1        # SetMassPosition, to 0.1 m
+    python tests/test_hardware_node.py --set-mass 1 0.1 300    # at 300 rpm
+    python tests/test_hardware_node.py --mass-rel 1 -0.02      # SetMassRelative, 2 cm back
+    python tests/test_hardware_node.py --mass-home             # MassGoHome, all 4
+    python tests/test_hardware_node.py --mass-stop             # MassStop, all 4 at once
+    python tests/test_hardware_node.py --mass-stop 2           # MassStop, servo 2
+
+Window with every topic live and the mass commands (Go to, Move, Stop, Home all, STOP ALL),
+needs python3-tk. THE BUTTONS MOVE THE SERVOS:
+    python tests/test_hardware_node.py --ui
+The same window on the real node and gRPC server in this process, running on
+the fake drivers of the unit tests, no hardware and no running node needed:
+    python tests/test_hardware_node.py --ui --mock
+
 Another address than localhost:50051:
     python tests/test_hardware_node.py --echo --host 192.168.1.10:50051
 """
 
 import math
+import queue
 import sys
 import threading
 import time
@@ -47,6 +64,12 @@ ECHO_MASS_MODE = "--echo-mass" in sys.argv
 ECHO_RW_MODE = "--echo-rw" in sys.argv
 ECHO_ALL_MODE = "--echo-all" in sys.argv
 HZ_MODE = "--hz" in sys.argv
+SET_MASS_MODE = "--set-mass" in sys.argv
+MASS_REL_MODE = "--mass-rel" in sys.argv
+MASS_HOME_MODE = "--mass-home" in sys.argv
+MASS_STOP_MODE = "--mass-stop" in sys.argv
+UI_MODE = "--ui" in sys.argv
+MOCK_MODE = "--mock" in sys.argv
 HOST = sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "localhost:50051"
 
 # Hardware_node imports every driver, fake the hardware libraries that are not
@@ -77,7 +100,7 @@ from concurrent import futures  # noqa: E402
 import grpc  # noqa: E402
 
 from hil_interface import Hardware_node  # noqa: E402
-from hil_interface.Hardware_node import HardwareServicer, InterfaceNode, Timer, Topic  # noqa: E402
+from hil_interface.Hardware_node import DEFAULT_SPEED, HardwareServicer, InterfaceNode, Timer, Topic  # noqa: E402
 from hil_interface.drivers.rs_interface import MAX_DIST_M, MODBUS_ERRORS  # noqa: E402
 from hil_interface.grpc_gen import hardware_pb2, hardware_pb2_grpc  # noqa: E402
 
@@ -239,7 +262,11 @@ class FakeRS:
         self.answers = [True, True, True, True]
         self.imu_fails = 0  # the next reads that fail
         self.imu_dead = False  # every read fails
-        self.log = []  # "imu" or the servo number, per transaction
+        self.move_fails = 0  # the next moves that get no answer
+        # per command sent: ("abs" or "rel", servo_num, dist, speed, acc), ("home", servo_num)
+        # or ("stop_rel" or "stop_abs", servo_num, acc)
+        self.moves = []
+        self.log = []  # "imu", the servo number or ("move", servo number), per transaction
         self.threads = set()
 
     def _transaction(self, what):
@@ -258,6 +285,35 @@ class FakeRS:
     def servo_position_read_axis(self, servo_num):
         self._transaction(servo_num)
         return self.positions[servo_num - 1] if self.answers[servo_num - 1] else None
+
+    def _command(self, *move):
+        self._transaction(("move", move[1]))
+        if self.move_fails > 0:
+            self.move_fails -= 1
+            raise MODBUS_ERRORS[0]("no answer from the servo")
+        self.moves.append(move)
+        kind, index = move[0], move[1] - 1  # the mass gets there at once
+        if kind == "abs":
+            self.positions[index] = move[2]
+        elif kind == "rel":
+            self.positions[index] += move[2]
+        elif kind == "home":
+            self.positions[index] = 0.0
+
+    def servo_move_abs_axis(self, servo_num, dist, speed=3000, acc=255):
+        self._command("abs", servo_num, dist, speed, acc)
+
+    def servo_move_relative_axis(self, servo_num, dist, speed=3000, acc=255):
+        self._command("rel", servo_num, dist, speed, acc)
+
+    def servo_go_home(self, servo_num):
+        self._command("home", servo_num)
+
+    def servo_stop_relative_axis(self, servo_num, acc=255):
+        self._command("stop_rel", servo_num, acc)
+
+    def servo_stop_abs_axis(self, servo_num, acc=255):
+        self._command("stop_abs", servo_num, acc)
 
 
 class FakeRW:
@@ -507,7 +563,7 @@ class TestRWTele(NodeTestBase):
         )
 
 
-class TestStream(NodeTestBase):
+class ServerTestBase(NodeTestBase):
     """The real gRPC server and client on localhost, the real InterfaceNode on fake drivers"""
 
     def setUp(self):
@@ -519,6 +575,8 @@ class TestStream(NodeTestBase):
         self.server.start()
         self.addCleanup(self.server.stop, 0)
 
+
+class TestStream(ServerTestBase):
     def test_attitude_arrives_at_200_hz_without_gaps(self):
         msgs = subscribe(self.host, 1.0, "attitude")
         self.assertAlmostEqual(len(msgs), 200, delta=20)
@@ -558,6 +616,193 @@ class TestStream(NodeTestBase):
         # stream ends when its client cancels
         for _ in range(6):
             self.assertGreater(len(subscribe(self.host, 0.05)), 0)
+
+
+class TestMassCommands(ServerTestBase):
+    """The unary SetMassPosition, SetMassRelative and MassGoHome over the real gRPC server"""
+
+    def setUp(self):
+        super().setUp()
+        self.channel = grpc.insecure_channel(self.host)
+        self.addCleanup(self.channel.close)
+        self.stub = hardware_pb2_grpc.HardwareServiceStub(self.channel)
+
+    def set_mass(self, **fields):
+        return self.stub.SetMassPosition(hardware_pb2.MassPositionCommand(**fields), timeout=2.0)
+
+    def mass_rel(self, **fields):
+        return self.stub.SetMassRelative(hardware_pb2.MassRelativeCommand(**fields), timeout=2.0)
+
+    def mass_home(self, **fields):
+        return self.stub.MassGoHome(hardware_pb2.MassGoHomeCommand(**fields), timeout=2.0)
+
+    def mass_stop(self, **fields):
+        return self.stub.MassStop(hardware_pb2.MassStopCommand(**fields), timeout=2.0)
+
+    def assert_refused(self, code, call=None, **fields):
+        with self.assertRaises(grpc.RpcError) as caught:
+            (call or self.set_mass)(**fields)
+        self.assertEqual(caught.exception.code(), code)
+
+    def test_sends_the_move_to_the_servo(self):
+        self.set_mass(motor_id=2, position=0.15, speed=300, acc=100)
+        self.assertEqual(self.rs.moves, [("abs", 2, 0.15, 300, 100)])
+
+    def test_unset_speed_and_acc_are_the_defaults(self):
+        self.set_mass(motor_id=1, position=-0.1)
+        self.assertEqual(self.rs.moves, [("abs", 1, -0.1, DEFAULT_SPEED, 255)])
+
+    def test_relative_sends_the_move_to_the_servo(self):
+        self.mass_rel(motor_id=3, distance=-0.02, speed=500, acc=50)
+        self.assertEqual(self.rs.moves, [("rel", 3, -0.02, 500, 50)])
+
+    def test_relative_unset_speed_and_acc_are_the_defaults(self):
+        self.mass_rel(motor_id=4, distance=0.05)
+        self.assertEqual(self.rs.moves, [("rel", 4, 0.05, DEFAULT_SPEED, 255)])
+
+    def test_go_home_sends_all_4_home(self):
+        self.mass_home()
+        self.assertEqual(self.rs.moves, [("home", 1), ("home", 2), ("home", 3), ("home", 4)])
+
+    def test_go_home_sends_the_4_in_one_bus_turn(self):
+        self.mass_home()
+        moves = [i for i, what in enumerate(self.rs.log) if isinstance(what, tuple)]
+        self.assertEqual(moves, list(range(moves[0], moves[0] + 4)))  # no IMU or servo read between them
+
+    def test_go_home_reply_stamp_is_the_last_of_the_4(self):
+        before = time.time_ns()
+        reply = self.mass_home()
+        self.assertGreaterEqual(reply.stamp.ToNanoseconds(), before + 3 * int(self.rs.delay * 1e9))
+
+    def test_stop_unset_stops_all_4_at_once_with_both_stops(self):
+        self.mass_stop()
+        expected = [(kind, motor_id, 0) for motor_id in (1, 2, 3, 4) for kind in ("stop_rel", "stop_abs")]
+        self.assertEqual(self.rs.moves, expected)
+
+    def test_stop_one_servo_with_its_acc(self):
+        self.mass_stop(motor_id=3, acc=50)
+        self.assertEqual(self.rs.moves, [("stop_rel", 3, 50), ("stop_abs", 3, 50)])
+
+    def test_stop_all_goes_in_one_bus_turn(self):
+        self.mass_stop()
+        moves = [i for i, what in enumerate(self.rs.log) if isinstance(what, tuple)]
+        self.assertEqual(moves, list(range(moves[0], moves[0] + 8)))
+
+    def test_stop_out_of_range_is_refused(self):
+        for fields in ({"motor_id": 5}, {"acc": 256}):
+            with self.subTest(**fields):
+                self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, self.mass_stop, **fields)
+        self.assertEqual(self.rs.moves, [])
+
+    def test_stop_servo_without_answer_is_unavailable_the_others_stop(self):
+        self.rs.move_fails = 2  # both stops of servo 1
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.mass_stop()
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(caught.exception.details(), "servo [1] did not answer, the others stopped")
+        self.assertEqual([move[1] for move in self.rs.moves], [2, 2, 3, 3, 4, 4])
+
+    def test_stop_one_servo_without_answer_names_only_it(self):
+        self.rs.move_fails = 1
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.mass_stop(motor_id=2)
+        self.assertEqual(caught.exception.details(), "servo [2] did not answer")
+
+    def test_stop_does_not_move_the_mass(self):
+        self.set_mass(motor_id=1, position=0.2)
+        self.mass_stop()
+        self.assertEqual(self.rs.positions[0], 0.2)
+
+    def test_commands_run_in_the_order_sent(self):
+        self.mass_home()
+        self.set_mass(motor_id=1, position=0.1)
+        self.mass_rel(motor_id=1, distance=0.01)
+        self.assertEqual([move[0] for move in self.rs.moves], ["home"] * 4 + ["abs", "rel"])
+
+    def test_reply_stamp_is_when_the_move_was_sent(self):
+        before = time.time_ns()
+        reply = self.set_mass(motor_id=1, position=0.1)
+        self.assertGreaterEqual(reply.stamp.ToNanoseconds(), before)
+        self.assertLessEqual(reply.stamp.ToNanoseconds(), time.time_ns())
+
+    def test_only_the_bus_thread_uses_the_bus(self):
+        self.set_mass(motor_id=3, position=0.1)
+        self.assertEqual(self.rs.threads, {threading.main_thread(), self.node.bus_timer.thread})
+
+    def test_out_of_range_is_refused_and_nothing_moves(self):
+        for fields in (
+            {"motor_id": 0, "position": 0.1},
+            {"motor_id": 5, "position": 0.1},
+            {"motor_id": 1, "position": MAX_DIST_M + 0.01},
+            {"motor_id": 1, "position": -MAX_DIST_M - 0.01},
+            {"motor_id": 1, "position": math.nan},
+            {"motor_id": 1, "position": 0.1, "speed": 3001},
+            {"motor_id": 1, "position": 0.1, "acc": 256},
+        ):
+            with self.subTest(**fields):
+                self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, **fields)
+        self.assertEqual(self.rs.moves, [])
+
+    def test_relative_out_of_range_is_refused_and_nothing_moves(self):
+        for fields in (
+            {"motor_id": 0, "distance": 0.1},
+            {"motor_id": 1, "distance": MAX_DIST_M + 0.01},
+            {"motor_id": 1, "distance": -MAX_DIST_M - 0.01},
+            {"motor_id": 1, "distance": math.nan},
+            {"motor_id": 1, "distance": 0.1, "speed": 3001},
+            {"motor_id": 1, "distance": 0.1, "acc": 256},
+        ):
+            with self.subTest(**fields):
+                self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, self.mass_rel, **fields)
+        self.assertEqual(self.rs.moves, [])
+
+    def test_servo_that_does_not_answer_is_unavailable_and_the_node_runs_on(self):
+        self.rs.move_fails = 1
+        self.assert_refused(grpc.StatusCode.UNAVAILABLE, motor_id=1, position=0.1)
+        self.assertTrue(self.node.is_alive())
+        self.set_mass(motor_id=1, position=0.1)  # the next one works
+        self.assertEqual(self.rs.moves, [("abs", 1, 0.1, DEFAULT_SPEED, 255)])
+
+    def test_relative_without_answer_is_unavailable(self):
+        self.rs.move_fails = 1
+        self.assert_refused(grpc.StatusCode.UNAVAILABLE, self.mass_rel, motor_id=1, distance=0.1)
+        self.assertTrue(self.node.is_alive())
+
+    def test_go_home_servo_without_answer_is_unavailable_the_others_go_home(self):
+        self.rs.move_fails = 1  # servo 1 does not answer
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.mass_home()
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertIn("[1]", caught.exception.details())
+        self.assertEqual(self.rs.moves, [("home", 2), ("home", 3), ("home", 4)])
+        self.assertTrue(self.node.is_alive())
+
+    def test_go_home_dead_bus_thread_times_out_and_none_go_late(self):
+        self.node.bus_timer.cancel()
+        self.node.bus_timer.thread.join(1.0)
+        started = time.time()
+        self.assert_refused(grpc.StatusCode.UNAVAILABLE, self.mass_home)
+        self.assertLess(time.time() - started, 1.0)  # one MASS_CMD_TIMEOUT, not one per servo
+        self.node.bus_callback()
+        self.assertEqual(self.rs.moves, [])
+
+    def test_dead_bus_thread_times_out_and_never_moves_late(self):
+        self.node.bus_timer.cancel()
+        self.node.bus_timer.thread.join(1.0)
+        self.assert_refused(grpc.StatusCode.UNAVAILABLE, motor_id=1, position=0.1)  # after MASS_CMD_TIMEOUT
+        self.node.bus_callback()  # a bus turn after the timeout must not send it
+        self.assertEqual(self.rs.moves, [])
+
+    def test_streams_keep_running_during_moves(self):
+        msgs = []
+        thread = threading.Thread(target=lambda: msgs.extend(subscribe(self.host, 0.5, "massdist")))
+        thread.start()
+        for i in range(10):
+            self.set_mass(motor_id=i % 4 + 1, position=0.01 * i)
+        thread.join(2.0)
+        self.assertEqual(len(self.rs.moves), 10)
+        self.assertAlmostEqual(len(msgs), 100, delta=15)
+        self.assertEqual(skipped(msgs), 0)
 
 
 @unittest.skipUnless(NODE_MODE, "needs the running node, run with --node")
@@ -925,13 +1170,337 @@ def echo_all(host, seconds=None, show_hz=10):
         print("stopped")
 
 
+def mass_command(host, method, command):
+    """Sends one unary mass command and prints the reply or the error
+
+    Args:
+        method (str): stub method, like "SetMassPosition"
+        command: its request message
+    """
+    with grpc.insecure_channel(host) as channel:
+        stub = hardware_pb2_grpc.HardwareServiceStub(channel)
+        try:
+            reply = getattr(stub, method)(command, timeout=2.0)
+        except grpc.RpcError as error:
+            print(f"refused: {error.code().name}: {error.details()}")
+            return
+    has_motor = hasattr(command, "motor_id") and command.motor_id
+    target = f"servo {command.motor_id}" if has_motor else "all servos"
+    print(f"{method} {target}, sent at {reply.stamp.ToDatetime()}")
+
+
+def _mass_args(flag, count):
+    """The count values after flag, plus the optional speed, as strings"""
+    args = sys.argv[sys.argv.index(flag) + 1 :]
+    if len(args) > count and not args[count].startswith("-"):
+        return args[: count + 1]
+    return args[:count] + ["0"]  # speed 0: the node's default
+
+
+class NodeUI:
+    """Tkinter window for the node: every topic live and the mass commands.
+
+    One thread per stream keeps the newest message, the window shows it every
+    PERIOD_MS. A stream that drops (node stopped) retries once a second. The
+    mass commands run in their own thread, so a slow reply never freezes the
+    window. The node checks the values, a refused command shows its reason.
+    """
+
+    PERIOD_MS = 50  # window refresh, 20 Hz
+
+    def __init__(self, host, title="Hardware node"):
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+
+        self.messagebox = messagebox
+        self.host = host
+        self.channel = grpc.insecure_channel(host)
+        self.stub = hardware_pb2_grpc.HardwareServiceStub(self.channel)
+        self.running = True
+        self.lock = threading.Lock()
+        self.latest = {topic: None for topic in TOPICS}  # (arrival ns, message)
+        self.counts = {topic: 0 for topic in TOPICS}
+        self.errors = {topic: "connecting" for topic in TOPICS}  # None: streaming
+        self.streams = {}
+        self.rates = {topic: 0.0 for topic in TOPICS}
+        self.rate_counts = dict(self.counts)
+        self.rate_time = time.monotonic()
+        self.results = queue.Queue()  # command results for the Tk thread
+
+        self.root = tk.Tk()
+        self.root.title(f"{title} - {host}")
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        bold = ("TkDefaultFont", 9, "bold")
+        mono = ("TkFixedFont", 10)
+
+        def value_label(parent, row, column, width=10):
+            var = tk.StringVar(value="---")
+            ttk.Label(parent, textvariable=var, font=mono, width=width, anchor="e").grid(
+                row=row, column=column, padx=6, pady=2)
+            return var
+
+        def stream_label(frame, row, columnspan):
+            var = tk.StringVar(value="connecting")
+            ttk.Label(frame, textvariable=var, foreground="gray").grid(
+                row=row, column=0, columnspan=columnspan, sticky="w", padx=6, pady=(4, 0))
+            return var
+
+        # attitude
+        att = ttk.LabelFrame(self.root, text="Attitude (SubscribeAttitude)", padding=6)
+        att.grid(row=0, column=0, sticky="nsew", padx=8, pady=4)
+        self.att_vars = {}
+        for row, (name, field, unit) in enumerate((
+            ("Roll", "roll", "deg"), ("Pitch", "pitch", "deg"), ("Yaw", "yaw", "deg"),
+            ("X rate", "x_rate", "deg/s"), ("Y rate", "y_rate", "deg/s"), ("Z rate", "z_rate", "deg/s"),
+        )):
+            ttk.Label(att, text=name, font=bold).grid(row=row, column=0, sticky="w", padx=6)
+            self.att_vars[field] = value_label(att, row, 1)
+            ttk.Label(att, text=unit).grid(row=row, column=2, sticky="w")
+        self.att_stream = stream_label(att, 6, 3)
+
+        # reaction wheels
+        rw = ttk.LabelFrame(self.root, text="Reaction wheels (SubscribeRWTele)", padding=6)
+        rw.grid(row=0, column=1, sticky="nsew", padx=8, pady=4)
+        for column, head in enumerate(("Motor", "RPM", "Power (W)", "Vin (V)")):
+            ttk.Label(rw, text=head, font=bold).grid(row=0, column=column, padx=6)
+        self.rw_vars = []
+        for k in range(4):
+            ttk.Label(rw, text=f"RW{k + 1}").grid(row=k + 1, column=0, padx=6)
+            self.rw_vars.append([value_label(rw, k + 1, column) for column in (1, 2, 3)])
+        self.rw_stream = stream_label(rw, 5, 4)
+
+        # masses: positions and the commands
+        mass = ttk.LabelFrame(self.root, text="Masses (SubscribeMassDist, SetMassPosition, SetMassRelative, MassGoHome)",
+                              padding=6)
+        mass.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=8, pady=4)
+        heads = ("Servo", "Position (m)", "Speed (RPM)", "Acc", "Absolute (m)", "", "Relative (m)", "", "")
+        for column, head in enumerate(heads):
+            ttk.Label(mass, text=head, font=bold).grid(row=0, column=column, padx=6)
+        self.mass_vars, self.speed_vars, self.acc_vars, self.abs_vars, self.rel_vars = [], [], [], [], []
+        for k in range(4):
+            row = k + 1
+            ttk.Label(mass, text=f"M{k + 1}").grid(row=row, column=0, padx=6)
+            self.mass_vars.append(value_label(mass, row, 1))
+            entries = [tk.StringVar(value=v) for v in (str(DEFAULT_SPEED), "255", "0.0", "0.01")]
+            for column, var in zip((2, 3, 4, 6), entries):
+                ttk.Entry(mass, textvariable=var, width=8).grid(row=row, column=column, padx=4, pady=2)
+            ttk.Button(mass, text="Go to", command=lambda i=k: self.on_abs(i)).grid(row=row, column=5, padx=2)
+            ttk.Button(mass, text="Move", command=lambda i=k: self.on_rel(i)).grid(row=row, column=7, padx=2)
+            ttk.Button(mass, text="Stop", command=lambda i=k: self.on_stop(i)).grid(row=row, column=8, padx=2)
+            for store, var in zip((self.speed_vars, self.acc_vars, self.abs_vars, self.rel_vars), entries):
+                store.append(var)
+        bottom = ttk.Frame(mass)
+        bottom.grid(row=5, column=0, columnspan=len(heads), sticky="ew", pady=(6, 0))
+        tk.Button(bottom, text="STOP ALL (Esc)", bg="#c62828", fg="white", activebackground="#b71c1c",
+                  activeforeground="white", command=self.on_stop_all).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Home all", command=self.on_home_all).pack(side="left", padx=6)
+        self.root.bind("<Escape>", lambda event: self.on_stop_all())
+        self.mass_stream = tk.StringVar(value="connecting")
+        ttk.Label(bottom, textvariable=self.mass_stream, foreground="gray").pack(side="left", padx=6)
+
+        self.status = tk.StringVar(value=f"Node at {host}")
+        ttk.Label(self.root, textvariable=self.status, padding=8).grid(row=2, column=0, columnspan=2, sticky="w")
+
+        for topic in TOPICS:
+            threading.Thread(target=self._listen, args=(topic,), daemon=True).start()
+        self.root.after(self.PERIOD_MS, self.tick)
+
+    # streams, one thread each
+
+    def _listen(self, topic):
+        method, request = TOPICS[topic]
+        while self.running:
+            stream = getattr(self.stub, method)(request())
+            self.streams[topic] = stream
+            try:
+                for msg in stream:
+                    with self.lock:
+                        self.latest[topic] = (time.time_ns(), msg)
+                        self.counts[topic] += 1
+                        self.errors[topic] = None
+            except grpc.RpcError as error:
+                if not self.running:
+                    return
+                with self.lock:
+                    self.errors[topic] = error.code().name
+            time.sleep(1.0)  # the node is gone or restarting, try again
+
+    # commands, one thread each
+
+    def _command(self, text, method, request):
+        def run():
+            try:
+                getattr(self.stub, method)(request, timeout=2.0)
+            except grpc.RpcError as error:
+                self.results.put(f"{text}: refused, {error.code().name}: {error.details()}")
+            else:
+                self.results.put(f"{text}: sent")
+
+        self.status.set(f"{text} ...")
+        threading.Thread(target=run, daemon=True).start()
+
+    def _move_values(self, k, dist_var, what):
+        """(dist, speed, acc) from row k, None and a status message if one is not a number"""
+        try:
+            dist = float(dist_var.get())
+            speed = int(self.speed_vars[k].get())
+            acc = int(self.acc_vars[k].get())
+        except ValueError:
+            self.status.set(f"M{k + 1}: {what}, speed and acc must be numbers (speed and acc whole)")
+            return None
+        if speed < 0 or acc < 0:
+            self.status.set(f"M{k + 1}: speed and acc must not be negative")
+            return None
+        return dist, speed, acc
+
+    def on_abs(self, k):
+        values = self._move_values(k, self.abs_vars[k], "absolute position")
+        if values:
+            dist, speed, acc = values
+            self._command(f"M{k + 1} go to {dist:g} m at {speed} RPM", "SetMassPosition",
+                          hardware_pb2.MassPositionCommand(motor_id=k + 1, position=dist, speed=speed, acc=acc))
+
+    def on_rel(self, k):
+        values = self._move_values(k, self.rel_vars[k], "relative distance")
+        if values:
+            dist, speed, acc = values
+            self._command(f"M{k + 1} move {dist:+g} m at {speed} RPM", "SetMassRelative",
+                          hardware_pb2.MassRelativeCommand(motor_id=k + 1, distance=dist, speed=speed, acc=acc))
+
+    def on_stop(self, k):
+        try:
+            acc = int(self.acc_vars[k].get())
+        except ValueError:
+            acc = 0  # a stop is never refused for a bad entry, 0 stops at once
+        acc = acc if 0 <= acc <= 255 else 0
+        self._command(f"M{k + 1} stop (acc {acc})", "MassStop",
+                      hardware_pb2.MassStopCommand(motor_id=k + 1, acc=acc))
+
+    def on_stop_all(self):
+        """No question first, all 4 stop at once"""
+        self._command("STOP ALL", "MassStop", hardware_pb2.MassStopCommand())
+
+    def on_home_all(self):
+        if self.messagebox.askyesno("Home all", "Send all 4 masses home?", parent=self.root):
+            self._command("Home all", "MassGoHome", hardware_pb2.MassGoHomeCommand())
+
+    # window
+
+    @staticmethod
+    def _fmt(value, spec):
+        return "---" if math.isnan(value) else format(value, spec)
+
+    def _stream_text(self, topic, entry, error, age_name):
+        if error is not None:
+            return f"{error}, retrying" if error != "connecting" else "connecting"
+        arrival_ns, msg = entry
+        age_ms = (arrival_ns - msg.header.stamp.ToNanoseconds()) / 1e6
+        return f"{self.rates[topic]:5.0f} Hz   seq {msg.header.seq}   {age_name} {age_ms:6.1f} ms"
+
+    def tick(self):
+        with self.lock:
+            latest, counts, errors = dict(self.latest), dict(self.counts), dict(self.errors)
+        now = time.monotonic()
+        if now - self.rate_time >= 1.0:
+            for topic in TOPICS:
+                self.rates[topic] = (counts[topic] - self.rate_counts[topic]) / (now - self.rate_time)
+            self.rate_counts, self.rate_time = counts, now
+
+        if latest["attitude"] is not None:
+            msg = latest["attitude"][1]
+            for field, var in self.att_vars.items():
+                var.set(self._fmt(math.degrees(getattr(msg, field)), "10.3f"))
+            self.att_stream.set(self._stream_text("attitude", latest["attitude"], errors["attitude"], "latency"))
+        else:
+            self.att_stream.set(errors["attitude"] or "connecting")
+
+        if latest["rwtele"] is not None:
+            msg = latest["rwtele"][1]
+            for motor, row in zip(msg.motors, self.rw_vars):
+                for var, value, spec in zip(row, (motor.rpm, motor.power, motor.vin), ("10.1f", "9.2f", "8.2f")):
+                    var.set(self._fmt(value, spec))
+            self.rw_stream.set(self._stream_text("rwtele", latest["rwtele"], errors["rwtele"], "age"))
+        else:
+            self.rw_stream.set(errors["rwtele"] or "connecting")
+
+        if latest["massdist"] is not None:
+            msg = latest["massdist"][1]
+            positions = (msg.dist_one, msg.dist_two, msg.dist_three, msg.dist_four)
+            for var, position in zip(self.mass_vars, positions):
+                var.set(self._fmt(position, "10.4f"))
+            self.mass_stream.set(self._stream_text("massdist", latest["massdist"], errors["massdist"], "age"))
+        else:
+            self.mass_stream.set(errors["massdist"] or "connecting")
+
+        while True:
+            try:
+                self.status.set(self.results.get_nowait())
+            except queue.Empty:
+                break
+        self.root.after(self.PERIOD_MS, self.tick)
+
+    def run(self):
+        self.root.mainloop()
+
+    def close(self):
+        self.running = False
+        for stream in list(self.streams.values()):
+            stream.cancel()
+        self.channel.close()
+        self.root.destroy()
+
+
+def start_mock_node():
+    """The real InterfaceNode and gRPC server in this process, on the fake
+    drivers of the unit tests, with moving values. For --ui --mock.
+
+    Returns:
+        tuple: (node, server, host)
+    """
+    vn, rs, rw = FakeVN(), FakeRS(), FakeRW()
+    vn.vn_read = lambda: [0.2 * math.sin(time.time()), 0.1 * math.cos(time.time()), 0.0]
+    vn.vn_read_rate = lambda: [0.2 * math.cos(time.time()), -0.1 * math.sin(time.time()), 0.0]
+    rs.yaw_step = 0.05  # deg per HWT101 read
+    for name, fake in (("VNInterface", vn), ("RSInterface", rs), ("VESCInterface", rw)):
+        mock.patch.object(Hardware_node, name, return_value=fake).start()
+    node = InterfaceNode()
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+    hardware_pb2_grpc.add_HardwareServiceServicer_to_server(HardwareServicer(node), server)
+    port = server.add_insecure_port("localhost:0")  # any free port
+    server.start()
+    return node, server, f"localhost:{port}"
+
+
 def _seconds_after(flag):
     arg = sys.argv[sys.argv.index(flag) + 1 :][:1]
     return float(arg[0]) if arg and not arg[0].startswith("-") else None
 
 
 if __name__ == "__main__":
-    if ECHO_ALL_MODE:
+    if UI_MODE and MOCK_MODE:
+        mock_node, mock_server, mock_host = start_mock_node()
+        try:
+            NodeUI(mock_host, "Hardware node (mock)").run()
+        finally:
+            mock_server.stop(0.5)
+            mock_node.close()
+    elif UI_MODE:
+        NodeUI(HOST).run()
+    elif SET_MASS_MODE:
+        motor, position, speed = _mass_args("--set-mass", 2)
+        mass_command(HOST, "SetMassPosition", hardware_pb2.MassPositionCommand(
+            motor_id=int(motor), position=float(position), speed=int(speed)))
+    elif MASS_REL_MODE:
+        motor, distance, speed = _mass_args("--mass-rel", 2)
+        mass_command(HOST, "SetMassRelative", hardware_pb2.MassRelativeCommand(
+            motor_id=int(motor), distance=float(distance), speed=int(speed)))
+    elif MASS_STOP_MODE:
+        args = sys.argv[sys.argv.index("--mass-stop") + 1 :]
+        motor = int(args[0]) if args and not args[0].startswith("-") else 0
+        mass_command(HOST, "MassStop", hardware_pb2.MassStopCommand(motor_id=motor))
+    elif MASS_HOME_MODE:
+        mass_command(HOST, "MassGoHome", hardware_pb2.MassGoHomeCommand())
+    elif ECHO_ALL_MODE:
         echo_all(HOST, _seconds_after("--echo-all"))
     elif HZ_MODE:
         hz(HOST, _seconds_after("--hz"))

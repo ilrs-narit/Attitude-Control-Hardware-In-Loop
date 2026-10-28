@@ -1,4 +1,4 @@
-from .drivers.rs_interface import MODBUS_ERRORS, RSInterface
+from .drivers.rs_interface import MAX_ACC, MAX_DIST_M, MAX_SPEED, MODBUS_ERRORS, RSInterface
 from .drivers.vesc_interface import VESCInterface
 from .drivers.vn_interface import VNInterface
 
@@ -7,12 +7,15 @@ from .grpc_gen import hardware_pb2
 
 import grpc
 import math
+import queue
 import threading
 import time
 from concurrent import futures
 
 GRPC_PORT = 50051
 IMU_TIMEOUT = 0.1  # s without a new HWT101 reading before the node stops
+MASS_CMD_TIMEOUT = 0.5  # s a mass command waits for the bus thread to take it
+DEFAULT_SPEED = MAX_SPEED  # motor rpm when a mass command has no speed, 3000
 
 class Timer:
     def __init__(self, timer_period_sec, callback):
@@ -101,6 +104,8 @@ class InterfaceNode:
         self.mass = ([math.nan] * 4, time.time_ns())  # (m per servo, stamp ns), NaN: no answer yet
         self.next_servo = 1
         self.rw_tele = ([None] * 4, time.time_ns())  # (feedback per VESC, stamp ns), None: no answer yet
+        # (future, RSInterface method name, args) from the mass RPCs, sent by the bus thread
+        self.mass_commands = queue.Queue()
 
         self.seq = 0
         self.attitude_topic = Topic()
@@ -128,6 +133,7 @@ class InterfaceNode:
     def bus_callback(self):
         """One turn on the RS485 bus: the HWT101, then the next servo.
         The only place that uses self.rs."""
+        self._send_mass_commands()
         try:
             self.imu = self._read_imu()
         except MODBUS_ERRORS:
@@ -142,6 +148,64 @@ class InterfaceNode:
             positions[index] = position
         self.mass = (positions, time.time_ns())
         self.next_servo = self.next_servo % 4 + 1
+
+    def _send_mass_commands(self):
+        """Sends every queued mass command on the bus, bus thread only"""
+        while True:
+            try:
+                future, method, args = self.mass_commands.get_nowait()
+            except queue.Empty:
+                return
+            if not future.set_running_or_notify_cancel():
+                continue  # the caller stopped waiting, a late move would surprise it
+            try:
+                getattr(self.rs, method)(*args)
+            except MODBUS_ERRORS as error:
+                future.set_exception(error)  # one bad reply, the caller hears about it
+            except BaseException as error:
+                future.set_exception(error)
+                raise
+            else:
+                future.set_result(time.time_ns())
+
+    def queue_mass_command(self, method, *args):
+        """Queues one RSInterface servo call for the bus thread, without waiting.
+        Safe to call from any thread.
+
+        Args:
+            method (str): RSInterface method, like "servo_move_abs_axis"
+            *args: its arguments
+
+        Returns:
+            concurrent.futures.Future: for wait_mass_command
+        """
+        future = futures.Future()
+        self.mass_commands.put((future, method, args))
+        return future
+
+    @staticmethod
+    def wait_mass_command(future, timeout=MASS_CMD_TIMEOUT):
+        """Waits for one queued mass command
+
+        Returns:
+            int: time.time_ns when the servo took the command
+
+        Raises:
+            TimeoutError: the bus thread did not take it within timeout s, nothing was sent
+            minimalmodbus.NoResponseError: the servo did not answer
+            minimalmodbus.InvalidResponseError: the reply is short or broken
+        """
+        try:
+            return future.result(timeout)
+        except futures.TimeoutError:
+            if future.cancel():
+                raise TimeoutError(f"bus thread did not take the command in {timeout} s") from None
+            return future.result()  # already on the bus, the Modbus timeout ends it
+
+    def mass_command(self, method, *args, timeout=MASS_CMD_TIMEOUT):
+        """One RSInterface servo call on the bus thread, waits for it, see
+        queue_mass_command and wait_mass_command"""
+        return self.wait_mass_command(self.queue_mass_command(method, *args), timeout)
 
     def rw_callback(self):
         """One read of the 4 VESCs. The only place that uses self.rw.
@@ -245,6 +309,110 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
 
     def SubscribeRWTele(self, request, context):
         yield from self._stream(self.node.rwtele_topic, context)
+
+    @staticmethod
+    def _check_motor(request, context):
+        if request.motor_id not in (1, 2, 3, 4):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"motor_id {request.motor_id}, expected 1-4")
+
+    @staticmethod
+    def _move_args(request, dist_field, context):
+        """Checks a move command, out of range values are refused instead of
+        clamped like the driver does, so the client knows where the mass goes
+
+        Returns:
+            tuple: (motor_id, dist, speed, acc) for the RSInterface move
+        """
+        HardwareServicer._check_motor(request, context)
+        dist = getattr(request, dist_field)
+        speed = request.speed or DEFAULT_SPEED  # proto3 sends 0 when the field is not set
+        acc = request.acc or MAX_ACC
+        if not abs(dist) <= MAX_DIST_M:  # also catches NaN
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{dist_field} {dist} m, expected +-{MAX_DIST_M}")
+        if speed > MAX_SPEED:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"speed {speed}, expected 0-{MAX_SPEED}")
+        if acc > MAX_ACC:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"acc {acc}, expected 0-{MAX_ACC}")
+        return request.motor_id, dist, speed, acc
+
+    def _run_mass_command(self, context, method, *args):
+        """Runs one mass command on the bus thread, args[0] is the motor_id
+
+        Returns:
+            hardware_pb2.MassCommandReply: stamped when the servo took the command
+        """
+        try:
+            stamp_ns = self.node.mass_command(method, *args)
+        except TimeoutError as error:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+        except MODBUS_ERRORS as error:
+            context.abort(grpc.StatusCode.UNAVAILABLE, f"servo {args[0]}: {error}")
+
+        reply = hardware_pb2.MassCommandReply()
+        reply.stamp.FromNanoseconds(stamp_ns)
+        return reply
+
+    def SetMassPosition(self, request, context):
+        """Unary: one absolute move of one mass"""
+        args = self._move_args(request, "position", context)
+        return self._run_mass_command(context, "servo_move_abs_axis", *args)
+
+    def SetMassRelative(self, request, context):
+        """Unary: one relative move of one mass, from where it is now"""
+        args = self._move_args(request, "distance", context)
+        return self._run_mass_command(context, "servo_move_relative_axis", *args)
+
+    def _run_mass_commands(self, context, calls, done):
+        """Runs several mass commands, queued together so the bus thread sends
+        them in one turn. A servo that does not answer does not stop the others.
+
+        Args:
+            calls (list): (method, motor_id, *args) per command
+            done (str): what the others did, for the error, like "went home"
+
+        Returns:
+            hardware_pb2.MassCommandReply: stamped when the last command was taken
+        """
+        pending = [(call[1], self.node.queue_mass_command(*call)) for call in calls]
+        failed = []
+        for motor_id, future in pending:
+            try:
+                stamp_ns = self.node.wait_mass_command(future)
+            except TimeoutError as error:
+                for _, other in pending:
+                    other.cancel()  # the bus thread is stuck, none of them may go late
+                context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+            except MODBUS_ERRORS:
+                if motor_id not in failed:
+                    failed.append(motor_id)
+        if failed:
+            others = "" if len({call[1] for call in calls}) == 1 else f", the others {done}"
+            context.abort(grpc.StatusCode.UNAVAILABLE, f"servo {failed} did not answer{others}")
+
+        reply = hardware_pb2.MassCommandReply()
+        reply.stamp.FromNanoseconds(stamp_ns)
+        return reply
+
+    def MassGoHome(self, request, context):
+        """Unary: all 4 masses to their home position"""
+        return self._run_mass_commands(
+            context, [("servo_go_home", motor_id) for motor_id in (1, 2, 3, 4)], "went home")
+
+    def MassStop(self, request, context):
+        """Unary: stops one mass, or all 4 when motor_id is 0. The node does
+        not know which move a servo is doing (after a go home nobody does),
+        so it sends both the relative and the absolute stop."""
+        if request.motor_id not in (0, 1, 2, 3, 4):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"motor_id {request.motor_id}, expected 1-4 or 0 for all")
+        if request.acc > MAX_ACC:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"acc {request.acc}, expected 0-{MAX_ACC}")
+        motor_ids = (request.motor_id,) if request.motor_id else (1, 2, 3, 4)
+        calls = [
+            (method, motor_id, request.acc)  # acc 0: stops at once, like the driver
+            for motor_id in motor_ids
+            for method in ("servo_stop_relative_axis", "servo_stop_abs_axis")
+        ]
+        return self._run_mass_commands(context, calls, "stopped")
 
 if __name__ == "__main__":
 

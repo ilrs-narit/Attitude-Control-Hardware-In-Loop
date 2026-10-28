@@ -80,3 +80,45 @@ class MassDistSubscribeRequest(_message.Message):
 class RWTeleSubscribeRequest(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
+
+class MassPositionCommand(_message.Message):
+    __slots__ = ("motor_id", "position", "speed", "acc")
+    MOTOR_ID_FIELD_NUMBER: _ClassVar[int]
+    POSITION_FIELD_NUMBER: _ClassVar[int]
+    SPEED_FIELD_NUMBER: _ClassVar[int]
+    ACC_FIELD_NUMBER: _ClassVar[int]
+    motor_id: int
+    position: float
+    speed: int
+    acc: int
+    def __init__(self, motor_id: _Optional[int] = ..., position: _Optional[float] = ..., speed: _Optional[int] = ..., acc: _Optional[int] = ...) -> None: ...
+
+class MassRelativeCommand(_message.Message):
+    __slots__ = ("motor_id", "distance", "speed", "acc")
+    MOTOR_ID_FIELD_NUMBER: _ClassVar[int]
+    DISTANCE_FIELD_NUMBER: _ClassVar[int]
+    SPEED_FIELD_NUMBER: _ClassVar[int]
+    ACC_FIELD_NUMBER: _ClassVar[int]
+    motor_id: int
+    distance: float
+    speed: int
+    acc: int
+    def __init__(self, motor_id: _Optional[int] = ..., distance: _Optional[float] = ..., speed: _Optional[int] = ..., acc: _Optional[int] = ...) -> None: ...
+
+class MassGoHomeCommand(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class MassStopCommand(_message.Message):
+    __slots__ = ("motor_id", "acc")
+    MOTOR_ID_FIELD_NUMBER: _ClassVar[int]
+    ACC_FIELD_NUMBER: _ClassVar[int]
+    motor_id: int
+    acc: int
+    def __init__(self, motor_id: _Optional[int] = ..., acc: _Optional[int] = ...) -> None: ...
+
+class MassCommandReply(_message.Message):
+    __slots__ = ("stamp",)
+    STAMP_FIELD_NUMBER: _ClassVar[int]
+    stamp: _timestamp_pb2.Timestamp
+    def __init__(self, stamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...

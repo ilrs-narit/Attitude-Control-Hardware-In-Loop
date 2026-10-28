@@ -49,6 +49,26 @@ class HardwareServiceStub:
                 request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTeleSubscribeRequest.SerializeToString,
                 response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTele.FromString,
                 _registered_method=True)
+        self.SetMassPosition = channel.unary_unary(
+                '/hil.hardware.v1.HardwareService/SetMassPosition',
+                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassPositionCommand.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
+                _registered_method=True)
+        self.SetMassRelative = channel.unary_unary(
+                '/hil.hardware.v1.HardwareService/SetMassRelative',
+                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassRelativeCommand.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
+                _registered_method=True)
+        self.MassGoHome = channel.unary_unary(
+                '/hil.hardware.v1.HardwareService/MassGoHome',
+                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassGoHomeCommand.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
+                _registered_method=True)
+        self.MassStop = channel.unary_unary(
+                '/hil.hardware.v1.HardwareService/MassStop',
+                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassStopCommand.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
+                _registered_method=True)
 
 
 class HardwareServiceServicer:
@@ -72,6 +92,38 @@ class HardwareServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SetMassPosition(self, request, context):
+        """the mass commands return once the servo took the command, not when the
+        mass got there: watch SubscribeMassDist for that
+
+        moves one mass to a position from the zero point
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetMassRelative(self, request, context):
+        """moves one mass by a distance from where it is now
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def MassGoHome(self, request, context):
+        """sends all 4 masses to their home position
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def MassStop(self, request, context):
+        """stops one mass or all 4, sends both the relative and the absolute stop,
+        so it stops whichever move the servo is doing
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_HardwareServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -89,6 +141,26 @@ def add_HardwareServiceServicer_to_server(servicer, server):
                     servicer.SubscribeRWTele,
                     request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTeleSubscribeRequest.FromString,
                     response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTele.SerializeToString,
+            ),
+            'SetMassPosition': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetMassPosition,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassPositionCommand.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.SerializeToString,
+            ),
+            'SetMassRelative': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetMassRelative,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassRelativeCommand.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.SerializeToString,
+            ),
+            'MassGoHome': grpc.unary_unary_rpc_method_handler(
+                    servicer.MassGoHome,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassGoHomeCommand.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.SerializeToString,
+            ),
+            'MassStop': grpc.unary_unary_rpc_method_handler(
+                    servicer.MassStop,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassStopCommand.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -172,6 +244,114 @@ class HardwareService:
             '/hil.hardware.v1.HardwareService/SubscribeRWTele',
             hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTeleSubscribeRequest.SerializeToString,
             hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTele.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetMassPosition(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.hardware.v1.HardwareService/SetMassPosition',
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassPositionCommand.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetMassRelative(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.hardware.v1.HardwareService/SetMassRelative',
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassRelativeCommand.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def MassGoHome(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.hardware.v1.HardwareService/MassGoHome',
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassGoHomeCommand.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def MassStop(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.hardware.v1.HardwareService/MassStop',
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassStopCommand.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
             options,
             channel_credentials,
             insecure,

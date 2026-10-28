@@ -5,6 +5,9 @@ import serial
 
 COUNTS_PER_REV = 0x4000
 PITCH_M = 0.004
+# +m on the axis is -counts on the encoder. Used for the moves and the reads,
+# so a position read back has the sign it was commanded with
+AXIS_SIGN = -1
 MAX_DIST_M = 0.5
 MAX_SPEED = 3000
 MAX_ACC = 255
@@ -100,17 +103,17 @@ class RSInterface:
         """Move command register words function, clamps dist, speed and acc first
 
         Args:
-            dist (float): distance (m), clamped to +-MAX_DIST_M
+            dist (float): distance on the axis (m), clamped to +-MAX_DIST_M
             speed (int): motor speed (RPM), clamped to 0-MAX_SPEED
             acc (int): acceleration, clamped to 0-MAX_ACC
 
         Returns:
-            list: [acc, speed, high word, low word]
+            list: [acc, speed, high word, low word], counts in the encoder direction
         """
         dist = self._clamp(dist, -MAX_DIST_M, MAX_DIST_M)
         speed = int(self._clamp(speed, 0, MAX_SPEED))
         acc = int(self._clamp(acc, 0, MAX_ACC))
-        counts = round(dist / PITCH_M * COUNTS_PER_REV)
+        counts = AXIS_SIGN * round(dist / PITCH_M * COUNTS_PER_REV)
         return [acc, speed] + self._int32_words(counts)
 
     @staticmethod
@@ -193,21 +196,23 @@ class RSInterface:
             servo (minimalmodbus.Instrument): instrument of that motor
 
         Returns:
-            float: angle (deg), multi-turn since power on, None if the motor did not answer
+            float: angle (deg) in the axis direction (AXIS_SIGN), multi-turn
+                since power on, None if the motor did not answer
         """
         try:
             words = servo.read_registers(0x31, 3, functioncode=4)
         except MODBUS_ERRORS:
             return None  # this motor did not answer
         raw = int.from_bytes(b"".join(w.to_bytes(2, "big") for w in words), "big", signed=True)
-        return raw * 360.0 / COUNTS_PER_REV
+        return AXIS_SIGN * raw * 360.0 / COUNTS_PER_REV
 
     def servo_encoder_read(self):
         """Stepper motor encoder reader function. Interface via RS485
 
         Returns:
-            list: angles of each motor [deg, deg, deg, deg], multi-turn since
-                power on, None for a motor that did not answer
+            list: angles of each motor [deg, deg, deg, deg] in the axis
+                direction, multi-turn since power on, None for a motor that
+                did not answer
         """
         return [self._encoder_angle(servo) for servo in self._servos]
 
@@ -245,7 +250,7 @@ class RSInterface:
         servo = self._servo(servo_num)
         servo.write_register(0x91, 1, functioncode=6)
 
-    def servo_move_relative_axis(self, servo_num, dist, speed=200, acc=255):
+    def servo_move_relative_axis(self, servo_num, dist, speed=MAX_SPEED, acc=255):
         """Stepper motor relative move function, moves from where the axis is now
 
         Args:
@@ -255,7 +260,6 @@ class RSInterface:
             acc (int): acceleration, clamped to 0-255
         """
         servo = self._servo(servo_num)
-        dist = -1 * dist
         servo.write_registers(0xF4, self._move_words(dist, speed, acc))
 
     def servo_stop_relative_axis(self, servo_num, acc=255):
@@ -268,7 +272,7 @@ class RSInterface:
         servo = self._servo(servo_num)
         servo.write_registers(0xF4, self._move_words(0, 0, acc))
 
-    def servo_move_abs_axis(self, servo_num, dist, speed=200, acc=255):
+    def servo_move_abs_axis(self, servo_num, dist, speed=MAX_SPEED, acc=255):
         """Stepper motor absolute move function, moves to a position from the zero point
 
         Args:
@@ -277,7 +281,6 @@ class RSInterface:
             speed (int): motor speed (RPM), clamped to 0-3000
             acc (int): acceleration, clamped to 0-255
         """
-        dist = -1 * dist
         servo = self._servo(servo_num)
         servo.write_registers(0xF5, self._move_words(dist, speed, acc))
 

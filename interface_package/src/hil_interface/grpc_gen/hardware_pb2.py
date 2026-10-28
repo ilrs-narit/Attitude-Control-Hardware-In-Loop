@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n%hil_interface/grpc_gen/hardware.proto\x12\x0fhil.hardware.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"\x8d\x01\n\x08\x41ttitude\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12\x0c\n\x04roll\x18\x02 \x01(\x01\x12\r\n\x05pitch\x18\x03 \x01(\x01\x12\x0b\n\x03yaw\x18\x04 \x01(\x01\x12\x0e\n\x06x_rate\x18\x05 \x01(\x01\x12\x0e\n\x06y_rate\x18\x06 \x01(\x01\x12\x0e\n\x06z_rate\x18\x07 \x01(\x01\"\x82\x01\n\x0cMassDistance\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12\x10\n\x08\x64ist_one\x18\x02 \x01(\x01\x12\x10\n\x08\x64ist_two\x18\x03 \x01(\x01\x12\x12\n\ndist_three\x18\x04 \x01(\x01\x12\x11\n\tdist_four\x18\x05 \x01(\x01\"D\n\x07RWMotor\x12\x10\n\x08motor_id\x18\x01 \x01(\r\x12\x0b\n\x03rpm\x18\x02 \x01(\x01\x12\r\n\x05power\x18\x03 \x01(\x01\x12\x0b\n\x03vin\x18\x04 \x01(\x01\"[\n\x06RWTele\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12(\n\x06motors\x18\x02 \x03(\x0b\x32\x18.hil.hardware.v1.RWMotor\"\x1a\n\x18\x41ttitudeSubscribeRequest\"\x1a\n\x18MassDistSubscribeRequest\"\x18\n\x16RWTeleSubscribeRequest2\xa6\x02\n\x0fHardwareService\x12[\n\x11SubscribeAttitude\x12).hil.hardware.v1.AttitudeSubscribeRequest\x1a\x19.hil.hardware.v1.Attitude0\x01\x12_\n\x11SubscribeMassDist\x12).hil.hardware.v1.MassDistSubscribeRequest\x1a\x1d.hil.hardware.v1.MassDistance0\x01\x12U\n\x0fSubscribeRWTele\x12\'.hil.hardware.v1.RWTeleSubscribeRequest\x1a\x17.hil.hardware.v1.RWTele0\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n%hil_interface/grpc_gen/hardware.proto\x12\x0fhil.hardware.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"\x8d\x01\n\x08\x41ttitude\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12\x0c\n\x04roll\x18\x02 \x01(\x01\x12\r\n\x05pitch\x18\x03 \x01(\x01\x12\x0b\n\x03yaw\x18\x04 \x01(\x01\x12\x0e\n\x06x_rate\x18\x05 \x01(\x01\x12\x0e\n\x06y_rate\x18\x06 \x01(\x01\x12\x0e\n\x06z_rate\x18\x07 \x01(\x01\"\x82\x01\n\x0cMassDistance\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12\x10\n\x08\x64ist_one\x18\x02 \x01(\x01\x12\x10\n\x08\x64ist_two\x18\x03 \x01(\x01\x12\x12\n\ndist_three\x18\x04 \x01(\x01\x12\x11\n\tdist_four\x18\x05 \x01(\x01\"D\n\x07RWMotor\x12\x10\n\x08motor_id\x18\x01 \x01(\r\x12\x0b\n\x03rpm\x18\x02 \x01(\x01\x12\r\n\x05power\x18\x03 \x01(\x01\x12\x0b\n\x03vin\x18\x04 \x01(\x01\"[\n\x06RWTele\x12\'\n\x06header\x18\x01 \x01(\x0b\x32\x17.hil.hardware.v1.Header\x12(\n\x06motors\x18\x02 \x03(\x0b\x32\x18.hil.hardware.v1.RWMotor\"\x1a\n\x18\x41ttitudeSubscribeRequest\"\x1a\n\x18MassDistSubscribeRequest\"\x18\n\x16RWTeleSubscribeRequest\"U\n\x13MassPositionCommand\x12\x10\n\x08motor_id\x18\x01 \x01(\r\x12\x10\n\x08position\x18\x02 \x01(\x01\x12\r\n\x05speed\x18\x03 \x01(\r\x12\x0b\n\x03\x61\x63\x63\x18\x04 \x01(\r\"U\n\x13MassRelativeCommand\x12\x10\n\x08motor_id\x18\x01 \x01(\r\x12\x10\n\x08\x64istance\x18\x02 \x01(\x01\x12\r\n\x05speed\x18\x03 \x01(\r\x12\x0b\n\x03\x61\x63\x63\x18\x04 \x01(\r\"\x13\n\x11MassGoHomeCommand\"0\n\x0fMassStopCommand\x12\x10\n\x08motor_id\x18\x01 \x01(\r\x12\x0b\n\x03\x61\x63\x63\x18\x02 \x01(\r\"=\n\x10MassCommandReply\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp2\x84\x05\n\x0fHardwareService\x12[\n\x11SubscribeAttitude\x12).hil.hardware.v1.AttitudeSubscribeRequest\x1a\x19.hil.hardware.v1.Attitude0\x01\x12_\n\x11SubscribeMassDist\x12).hil.hardware.v1.MassDistSubscribeRequest\x1a\x1d.hil.hardware.v1.MassDistance0\x01\x12U\n\x0fSubscribeRWTele\x12\'.hil.hardware.v1.RWTeleSubscribeRequest\x1a\x17.hil.hardware.v1.RWTele0\x01\x12Z\n\x0fSetMassPosition\x12$.hil.hardware.v1.MassPositionCommand\x1a!.hil.hardware.v1.MassCommandReply\x12Z\n\x0fSetMassRelative\x12$.hil.hardware.v1.MassRelativeCommand\x1a!.hil.hardware.v1.MassCommandReply\x12S\n\nMassGoHome\x12\".hil.hardware.v1.MassGoHomeCommand\x1a!.hil.hardware.v1.MassCommandReply\x12O\n\x08MassStop\x12 .hil.hardware.v1.MassStopCommand\x1a!.hil.hardware.v1.MassCommandReplyb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -48,6 +48,16 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_MASSDISTSUBSCRIBEREQUEST']._serialized_end=651
   _globals['_RWTELESUBSCRIBEREQUEST']._serialized_start=653
   _globals['_RWTELESUBSCRIBEREQUEST']._serialized_end=677
-  _globals['_HARDWARESERVICE']._serialized_start=680
-  _globals['_HARDWARESERVICE']._serialized_end=974
+  _globals['_MASSPOSITIONCOMMAND']._serialized_start=679
+  _globals['_MASSPOSITIONCOMMAND']._serialized_end=764
+  _globals['_MASSRELATIVECOMMAND']._serialized_start=766
+  _globals['_MASSRELATIVECOMMAND']._serialized_end=851
+  _globals['_MASSGOHOMECOMMAND']._serialized_start=853
+  _globals['_MASSGOHOMECOMMAND']._serialized_end=872
+  _globals['_MASSSTOPCOMMAND']._serialized_start=874
+  _globals['_MASSSTOPCOMMAND']._serialized_end=922
+  _globals['_MASSCOMMANDREPLY']._serialized_start=924
+  _globals['_MASSCOMMANDREPLY']._serialized_end=985
+  _globals['_HARDWARESERVICE']._serialized_start=988
+  _globals['_HARDWARESERVICE']._serialized_end=1632
 # @@protoc_insertion_point(module_scope)

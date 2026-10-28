@@ -217,6 +217,82 @@ for msg in stub.SubscribeAttitude(hardware_pb2.AttitudeSubscribeRequest()):
 `SubscribeMassDist(hardware_pb2.MassDistSubscribeRequest())` works the same.
 Each open stream holds one of the 8 server worker threads (`max_workers`).
 
+### Moving the masses (unary commands)
+
+Three unary calls (one command in, one reply out) move the servos:
+
+| RPC | Request | Does | Driver call |
+|---|---|---|---|
+| `SetMassPosition` | `MassPositionCommand` | moves one mass to `position` from the zero point | `servo_move_abs_axis` |
+| `SetMassRelative` | `MassRelativeCommand` | moves one mass by `distance` from where it is now | `servo_move_relative_axis` |
+| `MassGoHome` | `MassGoHomeCommand` (empty) | sends all 4 masses to their home position | `servo_go_home` for 1-4 |
+| `MassStop` | `MassStopCommand` | stops one mass, or all 4 when `motor_id` is 0 (unset) | `servo_stop_relative_axis` and `servo_stop_abs_axis` |
+
+All three reply with `MassCommandReply`, whose `stamp` is when the command went on the bus:
+
+```python
+stub.SetMassPosition(hardware_pb2.MassPositionCommand(motor_id=1, position=0.1, speed=300), timeout=2.0)
+stub.SetMassRelative(hardware_pb2.MassRelativeCommand(motor_id=1, distance=-0.02), timeout=2.0)
+stub.MassStop(hardware_pb2.MassStopCommand(), timeout=2.0)                # all 4, at once
+stub.MassStop(hardware_pb2.MassStopCommand(motor_id=2, acc=50), timeout=2.0)  # servo 2, decelerating
+reply = stub.MassGoHome(hardware_pb2.MassGoHomeCommand(), timeout=2.0)   # all 4
+print(reply.stamp.ToDatetime())
+```
+
+| Field | Range | Unset (0) |
+|---|---|---|
+| `motor_id` | 1-4 | refused |
+| `position` (absolute) | m, +-0.5 from the zero point | 0 m |
+| `distance` (relative) | m, +-0.5 per command, negative moves backward | no move |
+| `speed` | motor rpm, 0-3000 | 3000 |
+| `acc` | 0-255 | 255 |
+
+`MassStopCommand`: `motor_id` 1-4, or 0 (unset) for all 4. `acc` 0-255 is the
+deceleration, 0 (unset) stops at once like the driver does, so a stop with no
+fields stops everything at once. The node does not know which move a servo is
+doing (after a go home nobody does), so it sends both the relative and the
+absolute stop to each servo: 2 bus transactions per servo, all 4 in one turn.
+
+- The reply comes when the servo took the command, not when the mass got
+  there. Watch `SubscribeMassDist` for that.
+- Out of range values are refused with `INVALID_ARGUMENT` and nothing moves,
+  the driver would clamp them silently. A relative move only checks its own
+  distance, not where the mass ends up.
+- The gRPC thread never uses the bus. It queues the command and the bus thread
+  sends it at the start of its next turn, so it never mixes with an IMU read.
+  Commands are sent in the order they arrive.
+- A servo that does not answer gives `UNAVAILABLE`, the node keeps running.
+  `MassGoHome` sends all 4 in one bus turn. If one servo does not answer, the
+  others still go home, and the error names the servo that did not answer. If the bus thread does not take the command in `MASS_CMD_TIMEOUT` (0.5 s)
+  it is dropped, never sent late, and the call gives `UNAVAILABLE`.
+
+From the command line, with the node running (**these move the servo**):
+
+```bash
+python tests/test_hardware_node.py --set-mass 1 0.1        # servo 1 to 0.1 m, 3000 rpm
+python tests/test_hardware_node.py --set-mass 1 0.1 300    # 300 rpm
+python tests/test_hardware_node.py --mass-rel 1 -0.02      # servo 1, 2 cm back
+python tests/test_hardware_node.py --mass-home             # all 4 servos home
+python tests/test_hardware_node.py --mass-stop             # all 4 servos stop at once
+python tests/test_hardware_node.py --mass-stop 2           # servo 2 stops
+```
+
+### Node UI
+
+```bash
+python tests/test_hardware_node.py --ui          # the running node, the buttons move the servos
+python tests/test_hardware_node.py --ui --mock   # no hardware: the node runs on fake drivers in the UI process
+```
+
+One window with everything the node publishes, refreshed at 20 Hz: attitude
+(deg, deg/s), reaction wheel rpm, power and voltage, and the 4 mass positions,
+each with its rate, `seq` and latency or age. Each mass row has speed and acc,
+**Go to** (`SetMassPosition`), **Move** (`SetMassRelative`) and **Stop**
+(`MassStop`, with the row's acc). **STOP ALL** or the Esc key stops all 4 at
+once without asking, **Home all** (`MassGoHome`) asks first. The node checks the values, a refused command shows
+its reason in the status line. If the node stops, the streams retry once a
+second. `--host` works here too.
+
 ### Changing the proto
 
 After editing `proto/hardware.proto`, regenerate `grpc_gen/` from `interface_package/`:
@@ -271,6 +347,12 @@ node running, see [Hardware node](#hardware-node)):
 | `python tests/test_hardware_node.py --echo-mass` | prints the node's mass distance stream live |
 | `python tests/test_hardware_node.py --echo-rw` | prints the node's reaction wheel telemetry live |
 | `python tests/test_hardware_node.py --echo-all` | everything the node publishes, all topics in one live view |
+| `python tests/test_hardware_node.py --set-mass 1 0.1` | moves servo 1 to 0.1 m through the node (unary `SetMassPosition`) |
+| `python tests/test_hardware_node.py --mass-rel 1 -0.02` | moves servo 1 back 2 cm through the node (unary `SetMassRelative`) |
+| `python tests/test_hardware_node.py --mass-home` | sends all 4 servos home through the node (unary `MassGoHome`) |
+| `python tests/test_hardware_node.py --mass-stop` | stops all 4 servos at once through the node (unary `MassStop`, `--mass-stop 2` for one) |
+| `python tests/test_hardware_node.py --ui` | window with every topic live and buttons for the mass commands (**moves the servos**) |
+| `python tests/test_hardware_node.py --ui --mock` | the same window on the node running on fake drivers, no hardware |
 | `python tests/test_hardware_node.py --hz` | prints the publish rate of both topics once a second, like `ros2 topic hz` |
 
 ## Timing benchmark
