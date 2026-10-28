@@ -801,14 +801,14 @@ class TestMassCommands(ServerTestBase):
         self.node.bus_timer.thread.join(1.0)
         started = time.time()
         self.assert_refused(grpc.StatusCode.UNAVAILABLE, self.mass_home)
-        self.assertLess(time.time() - started, 1.0)  # one MASS_CMD_TIMEOUT, not one per servo
+        self.assertLess(time.time() - started, 1.0)  # one COMMAND_TIMEOUT, not one per servo
         self.node.bus_callback()
         self.assertEqual(self.rs.moves, [])
 
     def test_dead_bus_thread_times_out_and_never_moves_late(self):
         self.node.bus_timer.cancel()
         self.node.bus_timer.thread.join(1.0)
-        self.assert_refused(grpc.StatusCode.UNAVAILABLE, motor_id=1, position=0.1)  # after MASS_CMD_TIMEOUT
+        self.assert_refused(grpc.StatusCode.UNAVAILABLE, motor_id=1, position=0.1)  # after COMMAND_TIMEOUT
         self.node.bus_callback()  # a bus turn after the timeout must not send it
         self.assertEqual(self.rs.moves, [])
 
@@ -882,7 +882,7 @@ class TestRWTorque(ServerTestBase):
     def test_dead_vesc_thread_times_out_and_never_sends_late(self):
         self.node.rw_timer.cancel()
         self.node.rw_timer.thread.join(1.0)
-        self.assert_refused(grpc.StatusCode.UNAVAILABLE, 0.01, 0, 0, 0)  # after MASS_CMD_TIMEOUT
+        self.assert_refused(grpc.StatusCode.UNAVAILABLE, 0.01, 0, 0, 0)  # after COMMAND_TIMEOUT
         self.node.rw_callback()  # a VESC tick after the timeout must not send it
         self.assertEqual(self.rw.torques, [])
 

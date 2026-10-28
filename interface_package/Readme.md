@@ -263,7 +263,7 @@ absolute stop to each servo: 2 bus transactions per servo, all 4 in one turn.
   Commands are sent in the order they arrive.
 - A servo that does not answer gives `UNAVAILABLE`, the node keeps running.
   `MassGoHome` sends all 4 in one bus turn. If one servo does not answer, the
-  others still go home, and the error names the servo that did not answer. If the bus thread does not take the command in `MASS_CMD_TIMEOUT` (0.5 s)
+  others still go home, and the error names the servo that did not answer. If the bus thread does not take the command in `COMMAND_TIMEOUT` (0.5 s)
   it is dropped, never sent late, and the call gives `UNAVAILABLE`.
 
 From the command line, with the node running (**these move the servo**):
