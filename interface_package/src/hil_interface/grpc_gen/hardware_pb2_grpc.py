@@ -69,6 +69,11 @@ class HardwareServiceStub:
                 request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassStopCommand.SerializeToString,
                 response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
                 _registered_method=True)
+        self.SetRWTorque = channel.unary_unary(
+                '/hil.hardware.v1.HardwareService/SetRWTorque',
+                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueCommand.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueReply.FromString,
+                _registered_method=True)
 
 
 class HardwareServiceServicer:
@@ -124,6 +129,14 @@ class HardwareServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SetRWTorque(self, request, context):
+        """torque of the 4 reaction wheels at once, held until the next command or
+        until the node stops (0 A). Any torque over 0.05 Nm refuses the whole command
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_HardwareServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -161,6 +174,11 @@ def add_HardwareServiceServicer_to_server(servicer, server):
                     servicer.MassStop,
                     request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassStopCommand.FromString,
                     response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.SerializeToString,
+            ),
+            'SetRWTorque': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetRWTorque,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueCommand.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueReply.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -352,6 +370,33 @@ class HardwareService:
             '/hil.hardware.v1.HardwareService/MassStop',
             hil__interface_dot_grpc__gen_dot_hardware__pb2.MassStopCommand.SerializeToString,
             hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetRWTorque(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.hardware.v1.HardwareService/SetRWTorque',
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueCommand.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueReply.FromString,
             options,
             channel_credentials,
             insecure,

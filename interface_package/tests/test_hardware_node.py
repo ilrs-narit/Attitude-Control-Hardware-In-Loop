@@ -38,7 +38,13 @@ in m, speed in rpm (optional, default 3000). THESE MOVE THE SERVO:
     python tests/test_hardware_node.py --mass-stop             # MassStop, all 4 at once
     python tests/test_hardware_node.py --mass-stop 2           # MassStop, servo 2
 
-Window with every topic live and the mass commands (Go to, Move, Stop, Home all, STOP ALL),
+Reaction wheel torques (unary SetRWTorque), Nm per wheel, each within +-0.05.
+THIS SPINS THE WHEELS, the torque stays until the next command, 0 0 0 0 stops:
+    python tests/test_hardware_node.py --rw-torque 0.01 0 0 -0.01
+    python tests/test_hardware_node.py --rw-torque 0 0 0 0
+
+Window with every topic live, the mass commands (Go to, Move, Stop, Home all,
+STOP ALL) and the wheel torques (Set torque, Zero torque),
 needs python3-tk. THE BUTTONS MOVE THE SERVOS:
     python tests/test_hardware_node.py --ui
 The same window on the real node and gRPC server in this process, running on
@@ -68,6 +74,7 @@ SET_MASS_MODE = "--set-mass" in sys.argv
 MASS_REL_MODE = "--mass-rel" in sys.argv
 MASS_HOME_MODE = "--mass-home" in sys.argv
 MASS_STOP_MODE = "--mass-stop" in sys.argv
+RW_TORQUE_MODE = "--rw-torque" in sys.argv
 UI_MODE = "--ui" in sys.argv
 MOCK_MODE = "--mock" in sys.argv
 HOST = sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "localhost:50051"
@@ -100,7 +107,14 @@ from concurrent import futures  # noqa: E402
 import grpc  # noqa: E402
 
 from hil_interface import Hardware_node  # noqa: E402
-from hil_interface.Hardware_node import DEFAULT_SPEED, HardwareServicer, InterfaceNode, Timer, Topic  # noqa: E402
+from hil_interface.Hardware_node import (  # noqa: E402
+    DEFAULT_SPEED,
+    MAX_TORQUE_NM,
+    HardwareServicer,
+    InterfaceNode,
+    Timer,
+    Topic,
+)
 from hil_interface.drivers.rs_interface import MAX_DIST_M, MODBUS_ERRORS  # noqa: E402
 from hil_interface.grpc_gen import hardware_pb2, hardware_pb2_grpc  # noqa: E402
 
@@ -326,9 +340,11 @@ class FakeRW:
             {"rpm": 1000.0 * i, "watt": 1.5 * i, "v_in": 24.0} for i in (1, 2, 3, 4)
         ]  # None in a slot: that VESC did not answer
         self.feedback_error = None  # raised by feedback when set, like a pulled USB cable
+        self.torque_error = None  # raised by torque_control when set
         self.opened = False
         self.closed = False
-        self.currents = []  # every current sent, the node must never send one
+        self.currents = []  # every current sent, the node must never send one on its own
+        self.torques = []  # every torque_control, (Nm, Nm, Nm, Nm)
         self.threads = set()
 
     def RW_motor_init(self):
@@ -345,7 +361,10 @@ class FakeRW:
         self.currents.append(currents)
 
     def torque_control(self, *torques):
-        self.currents.append(torques)
+        self.threads.add(threading.current_thread())
+        if self.torque_error is not None:
+            raise self.torque_error
+        self.torques.append(torques)
 
     def motor_close(self):
         self.closed = True
@@ -805,6 +824,87 @@ class TestMassCommands(ServerTestBase):
         self.assertEqual(skipped(msgs), 0)
 
 
+class TestRWTorque(ServerTestBase):
+    """The unary SetRWTorque over the real gRPC server"""
+
+    def setUp(self):
+        super().setUp()
+        self.channel = grpc.insecure_channel(self.host)
+        self.addCleanup(self.channel.close)
+        self.stub = hardware_pb2_grpc.HardwareServiceStub(self.channel)
+
+    def set_torque(self, *torques):
+        fields = {f"torque_motor{i}": t for i, t in enumerate(torques, 1)}
+        return self.stub.SetRWTorque(hardware_pb2.RWTorqueCommand(**fields), timeout=2.0)
+
+    def assert_refused(self, code, *torques):
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.set_torque(*torques)
+        self.assertEqual(caught.exception.code(), code)
+        return caught.exception
+
+    def test_sends_the_4_torques_in_order(self):
+        self.set_torque(0.01, -0.02, 0.03, -0.04)
+        self.assertEqual(self.rw.torques, [(0.01, -0.02, 0.03, -0.04)])
+
+    def test_unset_torques_are_0(self):
+        self.set_torque(0.01)
+        self.assertEqual(self.rw.torques, [(0.01, 0.0, 0.0, 0.0)])
+
+    def test_the_limit_itself_is_allowed(self):
+        self.set_torque(MAX_TORQUE_NM, -MAX_TORQUE_NM, 0, 0)
+        self.assertEqual(self.rw.torques, [(MAX_TORQUE_NM, -MAX_TORQUE_NM, 0.0, 0.0)])
+
+    def test_over_the_limit_refuses_all_4(self):
+        for torques in ((0.051, 0, 0, 0), (0, 0, 0, -0.051), (0.01, math.nan, 0, 0), (0, 0, math.inf, 0)):
+            with self.subTest(torques=torques):
+                self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, *torques)
+        self.assertEqual(self.rw.torques, [])
+
+    def test_refusal_names_the_wheel(self):
+        error = self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, 0, 0, 0.2, 0)
+        self.assertIn("torque_motor3", error.details())
+
+    def test_reply_stamp_is_when_the_torques_were_sent(self):
+        before = time.time_ns()
+        reply = self.set_torque(0.01, 0, 0, 0)
+        self.assertGreaterEqual(reply.stamp.ToNanoseconds(), before)
+        self.assertLessEqual(reply.stamp.ToNanoseconds(), time.time_ns())
+
+    def test_only_the_vesc_thread_uses_the_vescs(self):
+        self.set_torque(0.01, 0, 0, 0)
+        self.assertEqual(self.rw.threads, {self.node.rw_timer.thread})
+
+    def test_never_uses_the_rs485_bus(self):
+        self.set_torque(0.01, 0, 0, 0)
+        self.assertEqual([what for what in self.rs.log if isinstance(what, tuple)], [])
+
+    def test_dead_vesc_thread_times_out_and_never_sends_late(self):
+        self.node.rw_timer.cancel()
+        self.node.rw_timer.thread.join(1.0)
+        self.assert_refused(grpc.StatusCode.UNAVAILABLE, 0.01, 0, 0, 0)  # after MASS_CMD_TIMEOUT
+        self.node.rw_callback()  # a VESC tick after the timeout must not send it
+        self.assertEqual(self.rw.torques, [])
+
+    def test_vesc_error_is_unavailable_and_stops_the_node(self):
+        self.rw.torque_error = OSError("USB cable pulled")
+        error = self.assert_refused(grpc.StatusCode.UNAVAILABLE, 0.01, 0, 0, 0)
+        self.assertIn("USB cable pulled", error.details())
+        time.sleep(1.1)
+        self.assertFalse(self.node.is_alive())  # like a failed VESC read
+
+    def test_rw_telemetry_keeps_200_hz_during_commands(self):
+        msgs = []
+        thread = threading.Thread(target=lambda: msgs.extend(subscribe(self.host, 0.5, "rwtele")))
+        thread.start()
+        for i in range(20):
+            self.set_torque(0.001 * i, 0, 0, 0)
+        thread.join(2.0)
+        self.assertEqual(len(self.rw.torques), 20)
+        self.assertAlmostEqual(len(msgs), 100, delta=15)
+        self.assertEqual(skipped(msgs), 0)
+
+
 @unittest.skipUnless(NODE_MODE, "needs the running node, run with --node")
 class TestRunningNode(unittest.TestCase):
     """Runs against the real node: python -m hil_interface.Hardware_node"""
@@ -1259,15 +1359,22 @@ class NodeUI:
         self.att_stream = stream_label(att, 6, 3)
 
         # reaction wheels
-        rw = ttk.LabelFrame(self.root, text="Reaction wheels (SubscribeRWTele)", padding=6)
+        rw = ttk.LabelFrame(self.root, text="Reaction wheels (SubscribeRWTele, SetRWTorque)", padding=6)
         rw.grid(row=0, column=1, sticky="nsew", padx=8, pady=4)
-        for column, head in enumerate(("Motor", "RPM", "Power (W)", "Vin (V)")):
+        for column, head in enumerate(("Motor", "RPM", "Power (W)", "Vin (V)", f"Torque (Nm, +-{MAX_TORQUE_NM})")):
             ttk.Label(rw, text=head, font=bold).grid(row=0, column=column, padx=6)
-        self.rw_vars = []
+        self.rw_vars, self.torque_vars = [], []
         for k in range(4):
             ttk.Label(rw, text=f"RW{k + 1}").grid(row=k + 1, column=0, padx=6)
             self.rw_vars.append([value_label(rw, k + 1, column) for column in (1, 2, 3)])
-        self.rw_stream = stream_label(rw, 5, 4)
+            torque = tk.StringVar(value="0.0")
+            ttk.Entry(rw, textvariable=torque, width=8).grid(row=k + 1, column=4, padx=4, pady=2)
+            self.torque_vars.append(torque)
+        torque_buttons = ttk.Frame(rw)
+        torque_buttons.grid(row=5, column=0, columnspan=5, sticky="e", pady=(4, 0))
+        ttk.Button(torque_buttons, text="Set torque", command=self.on_set_torque).pack(side="left", padx=2)
+        ttk.Button(torque_buttons, text="Zero torque", command=self.on_zero_torque).pack(side="left", padx=2)
+        self.rw_stream = stream_label(rw, 6, 5)
 
         # masses: positions and the commands
         mass = ttk.LabelFrame(self.root, text="Masses (SubscribeMassDist, SetMassPosition, SetMassRelative, MassGoHome)",
@@ -1379,6 +1486,21 @@ class NodeUI:
     def on_stop_all(self):
         """No question first, all 4 stop at once"""
         self._command("STOP ALL", "MassStop", hardware_pb2.MassStopCommand())
+
+    def on_set_torque(self):
+        try:
+            torques = [float(var.get()) for var in self.torque_vars]
+        except ValueError:
+            self.status.set("Torques must be numbers (Nm)")
+            return
+        fields = {f"torque_motor{i}": t for i, t in enumerate(torques, 1)}
+        self._command("Torque " + " ".join(f"{t:+g}" for t in torques) + " Nm", "SetRWTorque",
+                      hardware_pb2.RWTorqueCommand(**fields))
+
+    def on_zero_torque(self):
+        for var in self.torque_vars:
+            var.set("0.0")
+        self._command("Zero torque", "SetRWTorque", hardware_pb2.RWTorqueCommand())
 
     def on_home_all(self):
         if self.messagebox.askyesno("Home all", "Send all 4 masses home?", parent=self.root):
@@ -1494,6 +1616,18 @@ if __name__ == "__main__":
         motor, distance, speed = _mass_args("--mass-rel", 2)
         mass_command(HOST, "SetMassRelative", hardware_pb2.MassRelativeCommand(
             motor_id=int(motor), distance=float(distance), speed=int(speed)))
+    elif RW_TORQUE_MODE:
+        args = sys.argv[sys.argv.index("--rw-torque") + 1 :][:4]
+        torques = [float(arg) for arg in args] + [0.0] * (4 - len(args))
+        with grpc.insecure_channel(HOST) as channel:
+            try:
+                reply = hardware_pb2_grpc.HardwareServiceStub(channel).SetRWTorque(
+                    hardware_pb2.RWTorqueCommand(**{f"torque_motor{i}": t for i, t in enumerate(torques, 1)}),
+                    timeout=2.0)
+            except grpc.RpcError as error:
+                print(f"refused: {error.code().name}: {error.details()}")
+            else:
+                print(f"torques {torques} Nm, sent at {reply.stamp.ToDatetime()}")
     elif MASS_STOP_MODE:
         args = sys.argv[sys.argv.index("--mass-stop") + 1 :]
         motor = int(args[0]) if args and not args[0].startswith("-") else 0

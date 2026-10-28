@@ -65,6 +65,17 @@ message MassStopCommand {
     uint32 acc = 2;         // deceleration, 0-255, 0 (unset): stops at once
 }
 
+message RWTorqueCommand {
+    double torque_motor1 = 1;   // Nm, reaction wheel 1, within +-0.05
+    double torque_motor2 = 2;   // Nm, reaction wheel 2, within +-0.05
+    double torque_motor3 = 3;   // Nm, reaction wheel 3, within +-0.05
+    double torque_motor4 = 4;   // Nm, reaction wheel 4, within +-0.05
+}
+
+message RWTorqueReply {
+    google.protobuf.Timestamp stamp = 1;   // when the VESC thread sent the torques
+}
+
 message MassCommandReply {
     google.protobuf.Timestamp stamp = 1;   // when the command went on the bus
 }
@@ -91,5 +102,9 @@ service HardwareService {
     // stops one mass or all 4, sends both the relative and the absolute stop,
     // so it stops whichever move the servo is doing
     rpc MassStop(MassStopCommand) returns (MassCommandReply);
+
+    // torque of the 4 reaction wheels at once, held until the next command or
+    // until the node stops (0 A). Any torque over 0.05 Nm refuses the whole command
+    rpc SetRWTorque(RWTorqueCommand) returns (RWTorqueReply);
 }
         

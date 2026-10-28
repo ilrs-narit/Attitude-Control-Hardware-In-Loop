@@ -277,6 +277,38 @@ python tests/test_hardware_node.py --mass-stop             # all 4 servos stop a
 python tests/test_hardware_node.py --mass-stop 2           # servo 2 stops
 ```
 
+### Reaction wheel torque (SetRWTorque)
+
+`SetRWTorque` is a unary call that sets the torque of all 4 reaction wheels at once:
+
+```python
+reply = stub.SetRWTorque(
+    hardware_pb2.RWTorqueCommand(torque_motor1=0.01, torque_motor2=0.0,
+                                 torque_motor3=0.0, torque_motor4=-0.01),   # Nm
+    timeout=2.0,
+)
+print(reply.stamp.ToDatetime())   # when the VESC thread sent them
+```
+
+- `torque_motor1` ... `torque_motor4` in Nm, each within +-0.05 (`MAX_TORQUE_NM`,
+  about 5.4 A at Km 0.00925). An unset torque is 0.
+- One torque over the limit, or NaN, refuses the whole command with
+  `INVALID_ARGUMENT` and none of the 4 is sent.
+- The torque is held until the next command. Send all 0 to stop the wheels.
+  When the node stops, `motor_close` sets 0 A. A client that disconnects does
+  not zero the torque.
+- Only the VESC thread uses the VESCs: the command is queued and sent at the
+  start of its next tick (5 ms at most), then the VESCs are read as before.
+- A VESC error (USB cable pulled) gives `UNAVAILABLE` and stops the node, like
+  a failed VESC read does.
+
+From the command line, with the node running (**this spins the wheels**):
+
+```bash
+python tests/test_hardware_node.py --rw-torque 0.01 0 0 -0.01   # Nm per wheel
+python tests/test_hardware_node.py --rw-torque 0 0 0 0          # stop
+```
+
 ### Node UI
 
 ```bash
@@ -289,7 +321,9 @@ One window with everything the node publishes, refreshed at 20 Hz: attitude
 each with its rate, `seq` and latency or age. Each mass row has speed and acc,
 **Go to** (`SetMassPosition`), **Move** (`SetMassRelative`) and **Stop**
 (`MassStop`, with the row's acc). **STOP ALL** or the Esc key stops all 4 at
-once without asking, **Home all** (`MassGoHome`) asks first. The node checks the values, a refused command shows
+once without asking, **Home all** (`MassGoHome`) asks first. The wheel panel
+has a torque entry per wheel (Nm), **Set torque** sends all 4 (`SetRWTorque`)
+and **Zero torque** sends 0 to all 4. The node checks the values, a refused command shows
 its reason in the status line. If the node stops, the streams retry once a
 second. `--host` works here too.
 
@@ -350,6 +384,7 @@ node running, see [Hardware node](#hardware-node)):
 | `python tests/test_hardware_node.py --set-mass 1 0.1` | moves servo 1 to 0.1 m through the node (unary `SetMassPosition`) |
 | `python tests/test_hardware_node.py --mass-rel 1 -0.02` | moves servo 1 back 2 cm through the node (unary `SetMassRelative`) |
 | `python tests/test_hardware_node.py --mass-home` | sends all 4 servos home through the node (unary `MassGoHome`) |
+| `python tests/test_hardware_node.py --rw-torque 0.01 0 0 0` | sets the 4 wheel torques in Nm through the node (unary `SetRWTorque`, max 0.05), `0 0 0 0` stops |
 | `python tests/test_hardware_node.py --mass-stop` | stops all 4 servos at once through the node (unary `MassStop`, `--mass-stop 2` for one) |
 | `python tests/test_hardware_node.py --ui` | window with every topic live and buttons for the mass commands (**moves the servos**) |
 | `python tests/test_hardware_node.py --ui --mock` | the same window on the node running on fake drivers, no hardware |

@@ -14,7 +14,8 @@ from concurrent import futures
 
 GRPC_PORT = 50051
 IMU_TIMEOUT = 0.1  # s without a new HWT101 reading before the node stops
-MASS_CMD_TIMEOUT = 0.5  # s a mass command waits for the bus thread to take it
+MASS_CMD_TIMEOUT = 0.5  # s a mass or torque command waits for its thread to take it
+MAX_TORQUE_NM = 0.05  # reaction wheel torque limit, about 5.4 A at Km 0.00925
 DEFAULT_SPEED = MAX_SPEED  # motor rpm when a mass command has no speed, 3000
 
 class Timer:
@@ -106,6 +107,8 @@ class InterfaceNode:
         self.rw_tele = ([None] * 4, time.time_ns())  # (feedback per VESC, stamp ns), None: no answer yet
         # (future, RSInterface method name, args) from the mass RPCs, sent by the bus thread
         self.mass_commands = queue.Queue()
+        # (future, VESCInterface method name, args) from SetRWTorque, sent by the VESC thread
+        self.rw_commands = queue.Queue()
 
         self.seq = 0
         self.attitude_topic = Topic()
@@ -133,7 +136,7 @@ class InterfaceNode:
     def bus_callback(self):
         """One turn on the RS485 bus: the HWT101, then the next servo.
         The only place that uses self.rs."""
-        self._send_mass_commands()
+        self._send_commands(self.mass_commands, self.rs, MODBUS_ERRORS)
         try:
             self.imu = self._read_imu()
         except MODBUS_ERRORS:
@@ -149,18 +152,26 @@ class InterfaceNode:
         self.mass = (positions, time.time_ns())
         self.next_servo = self.next_servo % 4 + 1
 
-    def _send_mass_commands(self):
-        """Sends every queued mass command on the bus, bus thread only"""
+    @staticmethod
+    def _send_commands(commands, device, recoverable=()):
+        """Runs every queued call on device, only from the thread that owns it
+
+        Args:
+            commands (queue.Queue): (future, method name, args) per call
+            device: self.rs (bus thread) or self.rw (VESC thread)
+            recoverable (tuple): errors that only fail that call, any other
+                error also stops the thread, like a failed read does
+        """
         while True:
             try:
-                future, method, args = self.mass_commands.get_nowait()
+                future, method, args = commands.get_nowait()
             except queue.Empty:
                 return
             if not future.set_running_or_notify_cancel():
-                continue  # the caller stopped waiting, a late move would surprise it
+                continue  # the caller stopped waiting, a late command would surprise it
             try:
-                getattr(self.rs, method)(*args)
-            except MODBUS_ERRORS as error:
+                getattr(device, method)(*args)
+            except recoverable as error:
                 future.set_exception(error)  # one bad reply, the caller hears about it
             except BaseException as error:
                 future.set_exception(error)
@@ -177,39 +188,60 @@ class InterfaceNode:
             *args: its arguments
 
         Returns:
-            concurrent.futures.Future: for wait_mass_command
+            concurrent.futures.Future: for wait_command
         """
         future = futures.Future()
         self.mass_commands.put((future, method, args))
         return future
 
-    @staticmethod
-    def wait_mass_command(future, timeout=MASS_CMD_TIMEOUT):
-        """Waits for one queued mass command
+    def queue_rw_command(self, method, *args):
+        """Queues one VESCInterface call for the VESC thread, like queue_mass_command
+
+        Args:
+            method (str): VESCInterface method, like "torque_control"
+            *args: its arguments
 
         Returns:
-            int: time.time_ns when the servo took the command
+            concurrent.futures.Future: for wait_command
+        """
+        future = futures.Future()
+        self.rw_commands.put((future, method, args))
+        return future
+
+    @staticmethod
+    def wait_command(future, timeout=MASS_CMD_TIMEOUT):
+        """Waits for one queued mass or torque command
+
+        Returns:
+            int: time.time_ns when the device took the command
 
         Raises:
-            TimeoutError: the bus thread did not take it within timeout s, nothing was sent
+            TimeoutError: its thread did not take it within timeout s, nothing was sent
             minimalmodbus.NoResponseError: the servo did not answer
             minimalmodbus.InvalidResponseError: the reply is short or broken
+            Exception: the VESC error, that also stopped the VESC thread
         """
         try:
             return future.result(timeout)
         except futures.TimeoutError:
             if future.cancel():
-                raise TimeoutError(f"bus thread did not take the command in {timeout} s") from None
-            return future.result()  # already on the bus, the Modbus timeout ends it
+                raise TimeoutError(f"the device thread did not take the command in {timeout} s") from None
+            return future.result()  # already being sent, the device timeout ends it
 
     def mass_command(self, method, *args, timeout=MASS_CMD_TIMEOUT):
         """One RSInterface servo call on the bus thread, waits for it, see
-        queue_mass_command and wait_mass_command"""
-        return self.wait_mass_command(self.queue_mass_command(method, *args), timeout)
+        queue_mass_command and wait_command"""
+        return self.wait_command(self.queue_mass_command(method, *args), timeout)
+
+    def rw_command(self, method, *args, timeout=MASS_CMD_TIMEOUT):
+        """One VESCInterface call on the VESC thread, waits for it, see
+        queue_rw_command and wait_command"""
+        return self.wait_command(self.queue_rw_command(method, *args), timeout)
 
     def rw_callback(self):
-        """One read of the 4 VESCs. The only place that uses self.rw.
-        Reads only, it never sends a current."""
+        """Queued SetRWTorque commands, then one read of the 4 VESCs. The only
+        place that uses self.rw, it never sends a current on its own."""
+        self._send_commands(self.rw_commands, self.rw)
         self.rw_tele = (self.rw.feedback(), time.time_ns())
 
     @staticmethod
@@ -377,7 +409,7 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
         failed = []
         for motor_id, future in pending:
             try:
-                stamp_ns = self.node.wait_mass_command(future)
+                stamp_ns = self.node.wait_command(future)
             except TimeoutError as error:
                 for _, other in pending:
                     other.cancel()  # the bus thread is stuck, none of them may go late
@@ -413,6 +445,27 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
             for method in ("servo_stop_relative_axis", "servo_stop_abs_axis")
         ]
         return self._run_mass_commands(context, calls, "stopped")
+
+    def SetRWTorque(self, request, context):
+        """Unary: torque of the 4 reaction wheels, sent by the VESC thread on
+        its next tick. A torque over MAX_TORQUE_NM is refused instead of
+        clamped, and then none of the 4 is sent."""
+        torques = [request.torque_motor1, request.torque_motor2, request.torque_motor3, request.torque_motor4]
+        for motor_id, torque in enumerate(torques, 1):
+            if not abs(torque) <= MAX_TORQUE_NM:  # also catches NaN
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                              f"torque_motor{motor_id} {torque} Nm, expected +-{MAX_TORQUE_NM}")
+
+        try:
+            stamp_ns = self.node.rw_command("torque_control", *torques)
+        except TimeoutError as error:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+        except Exception as error:
+            context.abort(grpc.StatusCode.UNAVAILABLE, f"VESC: {error!r}")
+
+        reply = hardware_pb2.RWTorqueReply()
+        reply.stamp.FromNanoseconds(stamp_ns)
+        return reply
 
 if __name__ == "__main__":
 

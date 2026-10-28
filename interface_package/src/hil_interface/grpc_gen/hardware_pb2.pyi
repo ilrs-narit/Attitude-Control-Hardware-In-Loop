@@ -117,6 +117,24 @@ class MassStopCommand(_message.Message):
     acc: int
     def __init__(self, motor_id: _Optional[int] = ..., acc: _Optional[int] = ...) -> None: ...
 
+class RWTorqueCommand(_message.Message):
+    __slots__ = ("torque_motor1", "torque_motor2", "torque_motor3", "torque_motor4")
+    TORQUE_MOTOR1_FIELD_NUMBER: _ClassVar[int]
+    TORQUE_MOTOR2_FIELD_NUMBER: _ClassVar[int]
+    TORQUE_MOTOR3_FIELD_NUMBER: _ClassVar[int]
+    TORQUE_MOTOR4_FIELD_NUMBER: _ClassVar[int]
+    torque_motor1: float
+    torque_motor2: float
+    torque_motor3: float
+    torque_motor4: float
+    def __init__(self, torque_motor1: _Optional[float] = ..., torque_motor2: _Optional[float] = ..., torque_motor3: _Optional[float] = ..., torque_motor4: _Optional[float] = ...) -> None: ...
+
+class RWTorqueReply(_message.Message):
+    __slots__ = ("stamp",)
+    STAMP_FIELD_NUMBER: _ClassVar[int]
+    stamp: _timestamp_pb2.Timestamp
+    def __init__(self, stamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
 class MassCommandReply(_message.Message):
     __slots__ = ("stamp",)
     STAMP_FIELD_NUMBER: _ClassVar[int]
