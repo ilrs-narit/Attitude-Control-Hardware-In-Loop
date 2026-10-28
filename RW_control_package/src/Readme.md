@@ -53,21 +53,6 @@ Do it again after updating pdaqp or juliacall.
 
 ## Usage
 
-```python
-import numpy as np
-import quaternion
-from ReactionWheelControl import ReactionWheelControl
-
-rwc = ReactionWheelControl()          # sf = 100 Hz
-
-q_c = quaternion.from_rotation_vector([0.1, 0.0, 0.0])   # current attitude
-w_c = np.zeros(3)                                        # current body rate [rad/s]
-q_d = quaternion.one                                     # desired attitude
-w_d = np.zeros(3)                                        # desired rate [rad/s]
-```
-
-Run the controller at the sampling frequency (`sf`, every 10 ms by default).
-
 ### PD
 
 ```python
@@ -138,24 +123,6 @@ state up in the tree, so no solver runs on the rig.
   to the edge, so the wheels push at the limit until the error comes back inside.
   A larger range gives more regions and a longer setup.
 - A lookup takes about 0.14 ms (slowest 3.3 ms) at N = 3.
-
-## Tests
-
-Simulated at 100 Hz with the rig inertias, body torque = -(`_map_matrix` @ u),
-Q = diag(10, 10, 10, 1, 1, 1), R = 100 I, starting at rest from an attitude error
-about x, y, z and all three axes. Error after 60 s:
-
-| Controller | Start | x / y / z / all three | Peak torque |
-|---|---|---|---|
-| PD (omega = 0.5, zeta = 1, clipped at 0.05 Nm) | 10, 40, 90 deg | 0.000 deg on every axis | 0.05 Nm |
-| LQR | 10 deg | 0.000 / 0.000 / 0.001 / 0.000 deg | 0.0195 Nm |
-| Online MPC, N = 20 | 10 deg | 0.000 / 0.000 / 0.001 / 0.000 deg | 0.0195 Nm |
-| Explicit MPC, N = 3 | 10 deg | 0.000 / 0.000 / 0.001 / 0.000 deg | 0.0195 Nm |
-| Explicit MPC, N = 3 | 40 deg (outside `state_max`) | 0.002 / 0.002 / 0.010 / 0.002 deg | 0.0500 Nm |
-| Explicit MPC, N = 3 | 90 deg (outside `state_max`) | 0.016 / 0.011 / 0.041 / 0.023 deg | 0.0500 Nm |
-
-The explicit MPC at N = 3 matched the online MPC at N = 3 within 1e-5 Nm over
-1000 random states. z is always the slowest axis, because `Izz` is the largest inertia.
 
 ## API
 
