@@ -434,3 +434,213 @@ sudo udevadm trigger --action=add --subsystem-match=usb-serial
 sudo udevadm settle                                       # wait until udev applied it
 cat /sys/bus/usb-serial/devices/ttyUSB*/latency_timer   # all 1
 ```
+
+## Client guide
+
+How to use the hardware node from your own program: read the sensors with the
+3 streams, and move the masses and the reaction wheels with the unary commands.
+The node must be running (`python -m hil_interface.Hardware_node`).
+
+### Connect
+
+The client needs `grpcio` and the generated code. In this venv, `hil_interface`
+is already installed. In another project, either install this package
+(`pip install -e interface_package`) or generate the code from
+`proto/hardware.proto`, see [Changing the proto](#changing-the-proto).
+
+```python
+import grpc
+from hil_interface.grpc_gen import hardware_pb2, hardware_pb2_grpc
+
+channel = grpc.insecure_channel("localhost:50051")   # the node's IP on another machine
+stub = hardware_pb2_grpc.HardwareServiceStub(channel)
+```
+
+One channel and one stub are enough for everything below, also from several threads.
+
+### Subscribe to the sensors (server streaming)
+
+Each `Subscribe...` call sends one empty request and gets a message every 5 ms
+(200 Hz) until you stop it. Looping over the call blocks, so run each stream in
+its own thread if you need more than one, see [Example program](#example-program).
+
+**Attitude** (VN-100 and HWT101CT):
+
+```python
+for msg in stub.SubscribeAttitude(hardware_pb2.AttitudeSubscribeRequest()):
+    print(msg.header.seq, msg.roll, msg.pitch, msg.yaw)   # rad
+    print(msg.x_rate, msg.y_rate, msg.z_rate)             # rad/s
+```
+
+**Mass distance** (the 4 servo positions):
+
+```python
+for msg in stub.SubscribeMassDist(hardware_pb2.MassDistSubscribeRequest()):
+    print(msg.dist_one, msg.dist_two, msg.dist_three, msg.dist_four)   # m, NaN: no answer
+```
+
+**Reaction wheel telemetry** (the 4 VESCs):
+
+```python
+for msg in stub.SubscribeRWTele(hardware_pb2.RWTeleSubscribeRequest()):
+    for motor in msg.motors:   # motors[0] is wheel 1
+        print(motor.motor_id, motor.rpm, motor.power, motor.vin)   # rpm, W, V, NaN: no answer
+```
+
+| Stream | Message | Fields | Units |
+|---|---|---|---|
+| `SubscribeAttitude` | `Attitude` | `roll`, `pitch`, `yaw` | rad |
+| | | `x_rate`, `y_rate`, `z_rate` | rad/s |
+| `SubscribeMassDist` | `MassDistance` | `dist_one` ... `dist_four` | m, NaN if that servo did not answer |
+| `SubscribeRWTele` | `RWTele` | `motors[i].motor_id` | 1-4 |
+| | | `motors[i].rpm` | motor rpm |
+| | | `motors[i].power` | W |
+| | | `motors[i].vin` | V |
+
+Every message also has a `header`:
+
+- `header.seq`: +1 per message, the same on all 3 streams at the same moment. A
+  gap means you missed messages because your loop was too slow.
+- `header.stamp`: when the hardware was really read. The servos and the HWT101CT
+  are slower than 200 Hz, so a value can repeat with the same stamp until a new
+  reading comes. Get the age with `time.time_ns() - msg.header.stamp.ToNanoseconds()`.
+
+To stop a stream, call `cancel()` on it (or `break` out of the loop and cancel):
+
+```python
+stream = stub.SubscribeAttitude(hardware_pb2.AttitudeSubscribeRequest())
+for msg in stream:
+    if msg.header.seq > 1000:
+        break
+stream.cancel()   # frees the node's worker thread for this stream
+```
+
+The node has 8 worker threads, and each open stream holds one. Cancel the streams
+you do not need.
+
+### Control the masses (unary)
+
+A unary call sends one command and waits for one reply. The reply comes when the
+servo took the command, not when the mass got there: watch `SubscribeMassDist`
+for that. Always pass a `timeout`.
+
+```python
+# servo 1 to 0.1 m from the zero point, at 3000 rpm (the default)
+stub.SetMassPosition(hardware_pb2.MassPositionCommand(motor_id=1, position=0.1), timeout=2.0)
+
+# servo 2 back by 2 cm from where it is now, slower
+stub.SetMassRelative(hardware_pb2.MassRelativeCommand(motor_id=2, distance=-0.02, speed=500), timeout=2.0)
+
+# all 4 servos home
+stub.MassGoHome(hardware_pb2.MassGoHomeCommand(), timeout=2.0)
+
+# stop servo 3 with deceleration 50, then stop all 4 at once
+stub.MassStop(hardware_pb2.MassStopCommand(motor_id=3, acc=50), timeout=2.0)
+stub.MassStop(hardware_pb2.MassStopCommand(), timeout=2.0)
+```
+
+| Command | Fields | Range | Unset (0) |
+|---|---|---|---|
+| `SetMassPosition` | `motor_id` | 1-4 | refused |
+| | `position` | m, +-0.5 from the zero point | 0 m |
+| | `speed`, `acc` | rpm 0-3000, acc 0-255 | 3000, 255 |
+| `SetMassRelative` | `motor_id` | 1-4 | refused |
+| | `distance` | m, +-0.5 per command, negative moves backward | no move |
+| | `speed`, `acc` | rpm 0-3000, acc 0-255 | 3000, 255 |
+| `MassGoHome` | none | | all 4 go home |
+| `MassStop` | `motor_id` | 1-4 | 0: all 4 |
+| | `acc` | deceleration 0-255 | 0: stop at once |
+
+Every mass command replies with `MassCommandReply`, whose `stamp` is when the
+command went on the bus.
+
+### Control the reaction wheels (unary)
+
+`SetRWTorque` sets the torque of all 4 wheels at once, in Nm, each within +-0.05.
+An unset wheel gets 0. **The torque stays on until the next command**, also when
+your program stops or crashes, so always send 0 when you are done:
+
+```python
+stub.SetRWTorque(hardware_pb2.RWTorqueCommand(
+    torque_motor1=0.01, torque_motor2=0.0, torque_motor3=0.0, torque_motor4=-0.01,   # Nm
+), timeout=2.0)
+
+stub.SetRWTorque(hardware_pb2.RWTorqueCommand(), timeout=2.0)   # all 4 to 0 Nm
+```
+
+The reply is `RWTorqueReply`, whose `stamp` is when the torques were sent to the VESCs.
+
+### Errors
+
+A refused command raises `grpc.RpcError`. Its `code()` says why and `details()`
+says what to fix:
+
+```python
+try:
+    stub.SetMassPosition(hardware_pb2.MassPositionCommand(motor_id=1, position=0.9), timeout=2.0)
+except grpc.RpcError as error:
+    print(error.code().name, error.details())   # INVALID_ARGUMENT position 0.9 m, expected +-0.5
+```
+
+| Code | Meaning | Did anything move? |
+|---|---|---|
+| `INVALID_ARGUMENT` | A value is out of range, like a position over 0.5 m or a torque over 0.05 Nm | No |
+| `UNAVAILABLE` | A servo or VESC did not answer, the node was busy for 0.5 s, or the node is not running | Only the servos that answered |
+| `DEADLINE_EXCEEDED` | Your `timeout` ran out before the reply came | Maybe, check the streams |
+
+### Example program
+
+Reads all 3 streams in the background, moves a mass, spins the wheels for 2 s,
+and leaves everything stopped. **This moves the hardware.**
+
+```python
+import threading
+import time
+
+import grpc
+from hil_interface.grpc_gen import hardware_pb2, hardware_pb2_grpc
+
+stub = hardware_pb2_grpc.HardwareServiceStub(grpc.insecure_channel("localhost:50051"))
+latest = {}  # newest message of each stream
+
+
+def listen(name, stream):
+    try:
+        for msg in stream:
+            latest[name] = msg
+    except grpc.RpcError as error:
+        if error.code() != grpc.StatusCode.CANCELLED:   # CANCELLED: we stopped it
+            print(f"{name} stream ended: {error.code().name}")
+
+
+streams = {
+    "attitude": stub.SubscribeAttitude(hardware_pb2.AttitudeSubscribeRequest()),
+    "massdist": stub.SubscribeMassDist(hardware_pb2.MassDistSubscribeRequest()),
+    "rwtele": stub.SubscribeRWTele(hardware_pb2.RWTeleSubscribeRequest()),
+}
+for name, stream in streams.items():
+    threading.Thread(target=listen, args=(name, stream), daemon=True).start()
+
+try:
+    stub.SetMassPosition(hardware_pb2.MassPositionCommand(motor_id=1, position=0.05), timeout=2.0)
+    stub.SetRWTorque(hardware_pb2.RWTorqueCommand(torque_motor1=0.01), timeout=2.0)
+
+    end = time.time() + 2.0
+    while time.time() < end:
+        time.sleep(0.5)
+        if latest.keys() >= streams.keys():
+            att, mass, rw = latest["attitude"], latest["massdist"], latest["rwtele"]
+            print(f"yaw {att.yaw:+.3f} rad | mass 1 {mass.dist_one:.4f} m | wheel 1 {rw.motors[0].rpm:.0f} rpm")
+except grpc.RpcError as error:
+    print(f"command refused: {error.code().name}: {error.details()}")
+finally:
+    stub.SetRWTorque(hardware_pb2.RWTorqueCommand(), timeout=2.0)   # wheels to 0 Nm
+    stub.MassStop(hardware_pb2.MassStopCommand(), timeout=2.0)       # all masses stop
+    for stream in streams.values():
+        stream.cancel()
+```
+
+To try a client without the hardware, `python tests/test_hardware_node.py --ui --mock`
+runs the node on fake drivers. For a script, start the same mock node in your
+script with `start_mock_node()` from `tests/test_hardware_node.py`: it returns
+`(node, server, host)`, use `host` in place of `"localhost:50051"`.
