@@ -1,4 +1,4 @@
-"""Tests for hil_interface/Hardware_node.py (InterfaceNode, the gRPC streams).
+"""Tests for hil_interface.hardware_node.py (InterfaceNode, the gRPC streams).
 
 The node reads the RS485 bus (HWT101 + 4 servos) in its own loop as fast as the
 bus allows and the 4 VESCs in another loop, and publishes the attitude, the mass
@@ -10,7 +10,7 @@ server is real):
     python -m unittest tests/test_hardware_node.py -v
 
 The modes below need the real node running in another terminal:
-    python -m hil_interface.Hardware_node
+    python -m hil_interface.hardware_node
 
 Automated test of the running node (all topics: rate, no lost samples, data, latency):
     python tests/test_hardware_node.py --node
@@ -79,7 +79,7 @@ UI_MODE = "--ui" in sys.argv
 MOCK_MODE = "--mock" in sys.argv
 HOST = sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "localhost:50051"
 
-# Hardware_node imports every driver, fake the hardware libraries that are not
+# hardware_node imports every driver, fake the hardware libraries that are not
 # installed on this machine, the tests never touch the real drivers
 try:
     import vectornav  # noqa: F401
@@ -106,8 +106,8 @@ from concurrent import futures  # noqa: E402
 
 import grpc  # noqa: E402
 
-from hil_interface import Hardware_node  # noqa: E402
-from hil_interface.Hardware_node import (  # noqa: E402
+from hil_interface import hardware_node  # noqa: E402
+from hil_interface.hardware_node import (  # noqa: E402
     DEFAULT_SPEED,
     MAX_TORQUE_NM,
     HardwareServicer,
@@ -300,7 +300,7 @@ class NodeTestBase(unittest.TestCase):
         self.rs = FakeRS()
         self.rw = FakeRW()
         for name, fake in (("VNInterface", self.vn), ("RSInterface", self.rs), ("VESCInterface", self.rw)):
-            patcher = mock.patch.object(Hardware_node, name, return_value=fake)
+            patcher = mock.patch.object(hardware_node, name, return_value=fake)
             patcher.start()
             self.addCleanup(patcher.stop)
         self.print_patcher = mock.patch("builtins.print")  # the timer prints when it stops
@@ -846,7 +846,7 @@ class TestRWTorque(ServerTestBase):
 
 @unittest.skipUnless(NODE_MODE, "needs the running node, run with --node")
 class TestRunningNode(unittest.TestCase):
-    """Runs against the real node: python -m hil_interface.Hardware_node"""
+    """Runs against the real node: python -m hil_interface.hardware_node"""
 
     RATE_TIME = 3.0  # s of stream collected
     RATE = 200  # Hz the node publishes at
@@ -1010,7 +1010,7 @@ def echo(host, topic="attitude", seconds=None, show_hz=20):
         pass
     except grpc.RpcError as error:
         print(f"\nno stream from {host}: {error.code().name}, is the node running?")
-        print("    python -m hil_interface.Hardware_node")
+        print("    python -m hil_interface.hardware_node")
     finally:
         stream.cancel()
         channel.close()
@@ -1070,7 +1070,7 @@ def hz(host, seconds=None):
             if errors:
                 topic, error = next(iter(errors.items()))
                 print(f"no {topic} stream from {host}: {error.code().name}, is the node running?")
-                print("    python -m hil_interface.Hardware_node")
+                print("    python -m hil_interface.hardware_node")
                 return
             now = time.perf_counter()
             elapsed, window_start = now - window_start, now
@@ -1182,7 +1182,7 @@ def echo_all(host, seconds=None, show_hz=10):
             if errors:
                 topic, error = next(iter(errors.items()))
                 print(f"no {topic} stream from {host}: {error.code().name}, is the node running?")
-                print("    python -m hil_interface.Hardware_node")
+                print("    python -m hil_interface.hardware_node")
                 return
             now = time.perf_counter()
             with lock:
@@ -1523,7 +1523,7 @@ def start_mock_node():
     vn.vn_read_rate = lambda: [0.2 * math.cos(time.time()), -0.1 * math.sin(time.time()), 0.0]
     rs.yaw_step = 0.05  # deg per HWT101 read
     for name, fake in (("VNInterface", vn), ("RSInterface", rs), ("VESCInterface", rw)):
-        mock.patch.object(Hardware_node, name, return_value=fake).start()
+        mock.patch.object(hardware_node, name, return_value=fake).start()
     node = InterfaceNode()
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
     hardware_pb2_grpc.add_HardwareServiceServicer_to_server(HardwareServicer(node), server)

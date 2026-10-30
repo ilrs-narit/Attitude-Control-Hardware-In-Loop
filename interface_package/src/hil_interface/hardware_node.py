@@ -4,7 +4,7 @@ Reads the VN-100, the HWT101, the 4 mass servos and the 4 reaction wheel VESCs,
 publishes them at 200 Hz as server streams, and takes unary commands for the
 masses and the wheel torques. Run it from interface_package/:
 
-    python -m hil_interface.Hardware_node
+    python -m hil_interface.hardware_node
 
 Threads:
     bus thread (bus_callback)        the RS485 bus: HWT101 + servos, as fast as the bus allows

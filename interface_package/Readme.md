@@ -8,7 +8,7 @@ Python interface for the hardware-in-the-loop rig, installed as `hil_interface`:
 | `hil_interface/drivers/vn_interface.py` | `VNInterface` | VectorNav VN-100 IMU (USB) | `/dev/vn100` |
 | `hil_interface/drivers/rs_interface.py` | `RSInterface` | 4 MKS servo lead-screw axes + WITMOTION HWT101CT IMU on one RS485 Modbus RTU bus | `/dev/rs485` |
 
-On top of the drivers, `hil_interface/Hardware_node.py` reads the hardware and
+On top of the drivers, `hil_interface/hardware_node.py` reads the hardware and
 publishes it over gRPC at 200 Hz, like a ROS 2 node, see [Hardware node](#hardware-node).
 
 ## Layout
@@ -22,7 +22,7 @@ interface_package/
 │   ├── drivers/                # one module per device, no app logic
 │   ├── grpc_gen/               # generated from proto/, do not edit
 │   ├── node.py                 # Timer and Topic, shared by every node of the rig
-│   └── Hardware_node.py        # the gRPC hardware node, uses the drivers
+│   └── hardware_node.py        # the gRPC hardware node, uses the drivers
 ├── tools/                      # bench_timing.py, driver timing benchmark
 └── tests/                      # one test file per driver + test_node.py + test_hardware_node.py
 ```
@@ -50,7 +50,7 @@ sudo apt install python3-venv python3-tk git
 | `crccheck` | 1.3.1 | `pyvesc` | PyPI |
 | `pyvesc` | 1.0.5, GitHub commit `d2f2076` | `vesc_interface` | GitHub, **not PyPI**: the PyPI 1.0.5 has no `VESC` class |
 | `vectornav` | 1.2.0 | `vn_interface` | VectorNav SDK download, **not on PyPI** |
-| `grpcio` | 1.84.0 | `Hardware_node`, its clients | PyPI |
+| `grpcio` | 1.84.0 | `hardware_node`, its clients | PyPI |
 | `grpcio-tools` | 1.84.0 | regenerating `grpc_gen/` from the proto | PyPI |
 
 ## Install
@@ -154,11 +154,11 @@ With 0.5 ms (`IMU_SILENT_S`) it reaches about 245 reads/s.
 
 ## Hardware node
 
-`Hardware_node.py` reads the VN-100, the HWT101 and the 4 servos and publishes
+`hardware_node.py` reads the VN-100, the HWT101 and the 4 servos and publishes
 them over gRPC at 200 Hz. Run it from `interface_package/`:
 
 ```bash
-python -m hil_interface.Hardware_node        # -m is needed, the file uses relative imports
+python -m hil_interface.hardware_node        # -m is needed, the file uses relative imports
 ```
 
 Ctrl+C stops it and closes the hardware. Port `50051` (`GRPC_PORT`).
@@ -441,7 +441,7 @@ cat /sys/bus/usb-serial/devices/ttyUSB*/latency_timer   # all 1
 
 How to use the hardware node from your own program: read the sensors with the
 3 streams, and move the masses and the reaction wheels with the unary commands.
-The node must be running (`python -m hil_interface.Hardware_node`).
+The node must be running (`python -m hil_interface.hardware_node`).
 
 ### Connect
 
