@@ -18,7 +18,7 @@ class Header(_message.Message):
     def __init__(self, stamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., seq: _Optional[int] = ...) -> None: ...
 
 class Attitude(_message.Message):
-    __slots__ = ("header", "roll", "pitch", "yaw", "x_rate", "y_rate", "z_rate")
+    __slots__ = ("header", "roll", "pitch", "yaw", "x_rate", "y_rate", "z_rate", "q_w", "q_x", "q_y", "q_z")
     HEADER_FIELD_NUMBER: _ClassVar[int]
     ROLL_FIELD_NUMBER: _ClassVar[int]
     PITCH_FIELD_NUMBER: _ClassVar[int]
@@ -26,6 +26,10 @@ class Attitude(_message.Message):
     X_RATE_FIELD_NUMBER: _ClassVar[int]
     Y_RATE_FIELD_NUMBER: _ClassVar[int]
     Z_RATE_FIELD_NUMBER: _ClassVar[int]
+    Q_W_FIELD_NUMBER: _ClassVar[int]
+    Q_X_FIELD_NUMBER: _ClassVar[int]
+    Q_Y_FIELD_NUMBER: _ClassVar[int]
+    Q_Z_FIELD_NUMBER: _ClassVar[int]
     header: Header
     roll: float
     pitch: float
@@ -33,7 +37,11 @@ class Attitude(_message.Message):
     x_rate: float
     y_rate: float
     z_rate: float
-    def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., roll: _Optional[float] = ..., pitch: _Optional[float] = ..., yaw: _Optional[float] = ..., x_rate: _Optional[float] = ..., y_rate: _Optional[float] = ..., z_rate: _Optional[float] = ...) -> None: ...
+    q_w: float
+    q_x: float
+    q_y: float
+    q_z: float
+    def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., roll: _Optional[float] = ..., pitch: _Optional[float] = ..., yaw: _Optional[float] = ..., x_rate: _Optional[float] = ..., y_rate: _Optional[float] = ..., z_rate: _Optional[float] = ..., q_w: _Optional[float] = ..., q_x: _Optional[float] = ..., q_y: _Optional[float] = ..., q_z: _Optional[float] = ...) -> None: ...
 
 class MassDistance(_message.Message):
     __slots__ = ("header", "dist_one", "dist_two", "dist_three", "dist_four")

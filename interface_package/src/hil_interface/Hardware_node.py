@@ -24,6 +24,7 @@ import time
 from concurrent import futures
 
 import grpc
+import quaternion
 
 from .drivers.rs_interface import MAX_ACC, MAX_DIST_M, MAX_SPEED, MODBUS_ERRORS, RSInterface
 from .drivers.vesc_interface import VESCInterface
@@ -299,6 +300,7 @@ class InterfaceNode:
         positions, mass_stamp_ns = self.mass
         rw_feedback, rw_stamp_ns = self.rw_tele
         self.seq += 1
+        q = self._euler_to_quaternion(roll, pitch, yaw)
 
         attitude = hardware_pb2.Attitude(
             roll=roll,
@@ -307,6 +309,10 @@ class InterfaceNode:
             x_rate=x_rate,
             y_rate=y_rate,
             z_rate=z_rate,  # same sensor as yaw
+            q_w=q.w,
+            q_x=q.x,
+            q_y=q.y,
+            q_z=q.z,
         )
         self._publish(self.attitude_topic, attitude, stamp_ns)
 
@@ -334,6 +340,26 @@ class InterfaceNode:
         msg.header.stamp.FromNanoseconds(stamp_ns)
         msg.header.seq = self.seq
         topic.publish(msg)
+
+    @staticmethod
+    def _euler_to_quaternion(roll, pitch, yaw):
+        """Unit quaternion of a ZYX (yaw, pitch, roll) attitude. Not
+        quaternion.from_euler_angles, that one is ZYZ.
+
+        Args:
+            roll (float): rad about x
+            pitch (float): rad about y
+            yaw (float): rad about z
+
+        Returns:
+            quaternion.quaternion: with w >= 0, q and -q are the same attitude
+        """
+        q = (
+            quaternion.from_rotation_vector([0.0, 0.0, yaw])
+            * quaternion.from_rotation_vector([0.0, pitch, 0.0])
+            * quaternion.from_rotation_vector([roll, 0.0, 0.0])
+        )
+        return -q if q.w < 0 else q
 
     @staticmethod
     def _rw_motor_msg(motor_id, feedback):

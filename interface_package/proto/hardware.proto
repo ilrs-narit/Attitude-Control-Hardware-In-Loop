@@ -16,6 +16,11 @@ message Attitude {
     double x_rate = 5;    // rad/s about body x, VN-100
     double y_rate = 6;    // rad/s about body y, VN-100
     double z_rate = 7;    // rad/s about body z, HWT101
+    // the same attitude as roll, pitch, yaw (ZYX), unit quaternion with q_w >= 0
+    double q_w = 8;
+    double q_x = 9;
+    double q_y = 10;
+    double q_z = 11;
 }
 
 message MassDistance{

@@ -3,7 +3,7 @@
 Python interface for the hardware-in-the-loop rig, installed as `hil_interface`:
 
 | Module (in `src/`) | Class | Hardware | Port |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `hil_interface/drivers/vesc_interface.py` | `VESCInterface` | 4 reaction wheels on VESC motor controllers (USB) | `/dev/vesc_motor1` … `/dev/vesc_motor4` |
 | `hil_interface/drivers/vn_interface.py` | `VNInterface` | VectorNav VN-100 IMU (USB) | `/dev/vn100` |
 | `hil_interface/drivers/rs_interface.py` | `RSInterface` | 4 MKS servo lead-screw axes + WITMOTION HWT101CT IMU on one RS485 Modbus RTU bus | `/dev/rs485` |
@@ -43,7 +43,7 @@ sudo apt install python3-venv python3-tk git
 ### Python packages
 
 | Package | Version | Used by | Install from |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `minimalmodbus` | 2.1.1 | `rs_interface` | PyPI |
 | `pyserial` | 3.5 | `rs_interface`, `vesc_interface` | PyPI |
 | `crccheck` | 1.3.1 | `pyvesc` | PyPI |
@@ -90,7 +90,7 @@ the `ttyUSB`/`ttyACM` numbers change every boot. The names come from udev rules
 in `/etc/udev/rules.d/`:
 
 | Rule file | Makes | Matches on |
-|---|---|---|
+| --- | --- | --- |
 | `99-vn100.rules` | `/dev/vn100` | the VN-100's FTDI serial number |
 | `99-rs485.rules` | `/dev/rs485` | the RS485 adapter's FTDI serial number |
 | `99-vesc.rules` | `/dev/vesc_motor1` … `4` | the USB port each VESC is plugged into |
@@ -165,11 +165,12 @@ Ctrl+C stops it and closes the hardware. Port `50051` (`GRPC_PORT`).
 ### Topics
 
 | RPC | Message | Fields | Units | From |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `SubscribeAttitude` | `Attitude` | `roll`, `pitch` | rad | VN-100 |
 | | | `yaw` | rad | HWT101 |
 | | | `x_rate`, `y_rate` | rad/s about body x, y | VN-100 |
 | | | `z_rate` | rad/s about body z | HWT101 |
+| | | `q_w`, `q_x`, `q_y`, `q_z` | unit quaternion of roll, pitch, yaw (ZYX), `q_w` >= 0 | from the angles above |
 | `SubscribeMassDist` | `MassDistance` | `dist_one` … `dist_four` | m per servo, NaN if the servo did not answer | servos |
 
 Every message has a `header`: `stamp` (when the hardware was read) and `seq`
@@ -222,7 +223,7 @@ Each open stream holds one of the 8 server worker threads (`max_workers`).
 Three unary calls (one command in, one reply out) move the servos:
 
 | RPC | Request | Does | Driver call |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `SetMassPosition` | `MassPositionCommand` | moves one mass to `position` from the zero point | `servo_move_abs_axis` |
 | `SetMassRelative` | `MassRelativeCommand` | moves one mass by `distance` from where it is now | `servo_move_relative_axis` |
 | `MassGoHome` | `MassGoHomeCommand` (empty) | sends all 4 masses to their home position | `servo_go_home` for 1-4 |
@@ -240,7 +241,7 @@ print(reply.stamp.ToDatetime())
 ```
 
 | Field | Range | Unset (0) |
-|---|---|---|
+| --- | --- | --- |
 | `motor_id` | 1-4 | refused |
 | `position` (absolute) | m, +-0.5 from the zero point | 0 m |
 | `distance` (relative) | m, +-0.5 per command, negative moves backward | no move |
@@ -368,7 +369,7 @@ Tests and UIs on the real hardware (the `test_hardware_node.py` ones need the
 node running, see [Hardware node](#hardware-node)):
 
 | Command | What it does |
-|---|---|
+| --- | --- |
 | `python tests/test_vesc.py --hardware` | spins each reaction wheel, max 0.3 A |
 | `python tests/test_vesc.py --ui` | UI to run each wheel (`--mock` for no hardware) |
 | `python tests/test_vesc.py --stream` | prints rpm, power and voltage of each wheel live, read only (`--wheels 1,3` for some, `--mock` for no hardware) |
@@ -470,6 +471,7 @@ its own thread if you need more than one, see [Example program](#example-program
 for msg in stub.SubscribeAttitude(hardware_pb2.AttitudeSubscribeRequest()):
     print(msg.header.seq, msg.roll, msg.pitch, msg.yaw)   # rad
     print(msg.x_rate, msg.y_rate, msg.z_rate)             # rad/s
+    print(msg.q_w, msg.q_x, msg.q_y, msg.q_z)             # the same attitude as a quaternion
 ```
 
 **Mass distance** (the 4 servo positions):
@@ -488,9 +490,10 @@ for msg in stub.SubscribeRWTele(hardware_pb2.RWTeleSubscribeRequest()):
 ```
 
 | Stream | Message | Fields | Units |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `SubscribeAttitude` | `Attitude` | `roll`, `pitch`, `yaw` | rad |
 | | | `x_rate`, `y_rate`, `z_rate` | rad/s |
+| | | `q_w`, `q_x`, `q_y`, `q_z` | unit quaternion (ZYX of roll, pitch, yaw), `q_w` >= 0 |
 | `SubscribeMassDist` | `MassDistance` | `dist_one` ... `dist_four` | m, NaN if that servo did not answer |
 | `SubscribeRWTele` | `RWTele` | `motors[i].motor_id` | 1-4 |
 | | | `motors[i].rpm` | motor rpm |
@@ -540,7 +543,7 @@ stub.MassStop(hardware_pb2.MassStopCommand(), timeout=2.0)
 ```
 
 | Command | Fields | Range | Unset (0) |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `SetMassPosition` | `motor_id` | 1-4 | refused |
 | | `position` | m, +-0.5 from the zero point | 0 m |
 | | `speed`, `acc` | rpm 0-3000, acc 0-255 | 3000, 255 |
@@ -583,7 +586,7 @@ except grpc.RpcError as error:
 ```
 
 | Code | Meaning | Did anything move? |
-|---|---|---|
+| --- | --- | --- |
 | `INVALID_ARGUMENT` | A value is out of range, like a position over 0.5 m or a torque over 0.05 Nm | No |
 | `UNAVAILABLE` | A servo or VESC did not answer, the node was busy for 0.5 s, or the node is not running | Only the servos that answered |
 | `DEADLINE_EXCEEDED` | Your `timeout` ran out before the reply came | Maybe, check the streams |

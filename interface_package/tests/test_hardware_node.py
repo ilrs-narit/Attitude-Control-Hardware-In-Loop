@@ -402,6 +402,23 @@ class TestInterfaceNode(NodeTestBase):
         self.assertAlmostEqual(msg.y_rate, 0.4)
         self.assertAlmostEqual(msg.z_rate, math.pi / 2)  # 90 deg/s from the HWT101
 
+    def test_attitude_quaternion_is_zyx_of_roll_pitch_yaw(self):
+        node = self.start_node()
+        msg = collect(node.attitude_topic, 0.05)[-1]
+        # ZYX by hand for roll 0.1, pitch 0.2, yaw pi/4
+        cr, sr = math.cos(0.05), math.sin(0.05)
+        cp, sp = math.cos(0.1), math.sin(0.1)
+        cy, sy = math.cos(math.pi / 8), math.sin(math.pi / 8)
+        self.assertAlmostEqual(msg.q_w, cr * cp * cy + sr * sp * sy)
+        self.assertAlmostEqual(msg.q_x, sr * cp * cy - cr * sp * sy)
+        self.assertAlmostEqual(msg.q_y, cr * sp * cy + sr * cp * sy)
+        self.assertAlmostEqual(msg.q_z, cr * cp * sy - sr * sp * cy)
+
+    def test_quaternion_keeps_w_positive_past_yaw_180(self):
+        q = InterfaceNode._euler_to_quaternion(0.0, 0.0, math.radians(270))  # w would be cos(135 deg) < 0
+        self.assertGreaterEqual(q.w, 0)
+        self.assertAlmostEqual(q.z, -math.sin(math.radians(45)))  # the same as yaw -90 deg
+
     def test_mass_distance_has_each_servo_position(self):
         node = self.start_node()
         time.sleep(0.05)  # a few bus rounds, every servo was read
