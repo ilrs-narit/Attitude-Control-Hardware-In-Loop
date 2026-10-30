@@ -1,0 +1,191 @@
+"""Tests for hil_interface/rw_control_node.py, no hardware: the real hardware
+node and its gRPC server run on the fake drivers of test_hardware_node.py, the
+RW control node connects to it like on the rig.
+
+    python -m unittest tests/test_rw_control_node.py -v
+
+The fake rig stands still at roll 0.1, pitch 0.2 rad, yaw 45 deg, z rate 90 deg/s,
+wheels at 1000-4000 rpm, so every Hover goal needs more than the torque limit.
+"""
+
+import math
+import sys
+import time
+import types
+import unittest
+from concurrent import futures
+from unittest import mock
+
+import grpc
+
+# the fakes of the hardware libraries and drivers, imported first
+from tests.test_hardware_node import FakeRS, FakeRW, FakeVN  # isort: skip
+
+# reaction_wheel_control imports pdaqp, which starts a Julia runtime. Only the
+# explicit MPC uses it, fake it where Julia does not start
+try:
+    import pdaqp  # noqa: F401
+except Exception:
+    sys.modules["pdaqp"] = types.SimpleNamespace(MPQP=None)
+
+from hil_interface import hardware_node, rw_control_node
+from hil_interface.grpc_gen import hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
+from hil_interface.rw_control_node import MAX_TORQUE_NM, RWControlNode, RWControlServicer
+
+HOVER = rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER)
+
+
+class RWNodeTestBase(unittest.TestCase):
+    """Hardware node on fake drivers + RW control node + its gRPC server"""
+
+    def setUp(self):
+        self.vn, self.rs, self.rw = FakeVN(), FakeRS(), FakeRW()
+        for name, fake in (("VNInterface", self.vn), ("RSInterface", self.rs), ("VESCInterface", self.rw)):
+            patcher = mock.patch.object(hardware_node, name, return_value=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        print_patcher = mock.patch("builtins.print")  # the timers print when they stop
+        print_patcher.start()
+        self.addCleanup(print_patcher.stop)
+
+        hw = hardware_node.InterfaceNode()
+        self.addCleanup(hw.close)
+        hw_server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+        hardware_pb2_grpc.add_HardwareServiceServicer_to_server(hardware_node.HardwareServicer(hw), hw_server)
+        hw_port = hw_server.add_insecure_port("localhost:0")
+        hw_server.start()
+        self.addCleanup(hw_server.stop, None)
+
+        self.node = RWControlNode(f"localhost:{hw_port}")
+        self.addCleanup(self.node.close)
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+        rw_control_pb2_grpc.add_RWControlServiceServicer_to_server(RWControlServicer(self.node), server)
+        port = server.add_insecure_port("localhost:0")
+        server.start()
+        self.addCleanup(server.stop, None)
+        channel = grpc.insecure_channel(f"localhost:{port}")
+        self.addCleanup(channel.close)
+        self.stub = rw_control_pb2_grpc.RWControlServiceStub(channel)
+
+        deadline = time.time() + 2.0
+        while None in self.node.newest.values():  # both hardware streams connected
+            self.assertLess(time.time(), deadline, "no data from the hardware node")
+            time.sleep(0.01)
+
+    def execute(self, goal, count):
+        """Starts goal and takes count statuses
+
+        Returns:
+            tuple: (the stream, the statuses)
+        """
+        stream = self.stub.Execute(goal, timeout=5.0)
+        statuses = [next(stream) for _ in range(count)]
+        return stream, statuses
+
+    def torques_after(self, seconds):
+        """Wheel torques sent from now for seconds s"""
+        start = len(self.rw.torques)
+        time.sleep(seconds)
+        return self.rw.torques[start:]
+
+
+class TestGoals(RWNodeTestBase):
+    def test_hover_keeps_every_wheel_within_the_limit(self):
+        stream, statuses = self.execute(HOVER, 20)
+        stream.cancel()
+        self.assertEqual({s.state for s in statuses}, {rw_control_pb2.RW_HOVER})
+        wheel = [abs(t) for torques in self.rw.torques for t in torques]
+        self.assertLessEqual(max(wheel), MAX_TORQUE_NM)  # no tolerance, the hardware node has none
+        self.assertAlmostEqual(max(wheel), MAX_TORQUE_NM)  # the fake rig needs more, so scaled to the limit
+
+    def test_hover_from_yaw_45_turns_the_body_back_about_z(self):
+        stream, statuses = self.execute(HOVER, 10)
+        stream.cancel()
+        self.assertLess(statuses[-1].torque_z, 0)
+
+    def test_cancelled_stream_stops_the_wheels(self):
+        stream, _ = self.execute(HOVER, 5)
+        stream.cancel()
+        time.sleep(0.1)
+        self.assertEqual(self.node.state, rw_control_pb2.RW_STOP)
+        self.assertEqual(self.node.reason, "goal stream closed")
+        self.assertEqual(self.rw.torques[-1], (0.0, 0.0, 0.0, 0.0))
+
+    def test_stop_sends_zero_once_then_nothing(self):
+        stream, _ = self.execute(HOVER, 5)
+        status = self.stub.Stop(rw_control_pb2.RWStopRequest(), timeout=1.0)
+        self.assertEqual(status.state, rw_control_pb2.RW_STOP)
+        self.assertEqual(status.reason, "Stop command")
+        last = list(stream)[-1]  # the stream ends with the Stop status
+        self.assertEqual(last.state, rw_control_pb2.RW_STOP)
+        self.assertEqual(self.rw.torques[-1], (0.0, 0.0, 0.0, 0.0))
+        self.assertEqual(self.torques_after(0.1), [])  # no torque while stopped, the UI may set its own
+
+    def test_new_goal_replaces_the_old_one_without_stopping(self):
+        first, old = self.execute(HOVER, 5)
+        moveto = rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MOVETO, yaw=0.5)
+        second, statuses = self.execute(moveto, 5)
+        rest = list(first)  # the old stream ends, maybe after statuses already on the way
+        self.assertEqual({(s.goal, s.state) for s in rest} - {(old[0].goal, rw_control_pb2.RW_HOVER)}, set())
+        time.sleep(0.05)
+        self.assertEqual(self.node.state, rw_control_pb2.RW_MOVETO)
+        self.assertNotEqual(self.torques_after(0.05)[-1], (0.0, 0.0, 0.0, 0.0))
+        self.assertEqual({s.goal for s in statuses}, {statuses[0].goal})
+        second.cancel()
+
+    def test_moveto_at_the_current_attitude_ends_holding(self):
+        self.vn.rates = [0.0, 0.0, 9.9]
+        self.rs.yaw_rate_deg = 0.0
+        here = rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MOVETO, roll=0.1, pitch=0.2, yaw=math.pi / 4)
+        with mock.patch.object(rw_control_node, "SETTLE_TIME", 0.05):
+            stream, statuses = self.execute(here, 40)
+        stream.cancel()
+        self.assertFalse(statuses[0].holding)
+        self.assertTrue(statuses[-1].holding)
+
+    def test_stop_and_nan_goals_are_refused(self):
+        for goal in (rw_control_pb2.RWGoal(state=rw_control_pb2.RW_STOP),
+                     rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MOVETO, roll=math.nan)):
+            with self.assertRaises(grpc.RpcError) as caught:
+                self.execute(goal, 1)
+            self.assertEqual(caught.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(self.rw.torques, [])
+
+    def test_pd_gains_must_be_above_zero(self):
+        gains = rw_control_pb2.PDGains(wn_x=1, wn_y=1, wn_z=1, zeta_x=1, zeta_y=1, zeta_z=0)
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.SetPDGains(gains, timeout=1.0)
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        gains.zeta_z = 1
+        self.assertEqual(self.stub.SetPDGains(gains, timeout=1.0), gains)
+
+
+class TestFaults(RWNodeTestBase):
+    def assert_fault_stops(self, make_fault, reason):
+        stream, _ = self.execute(HOVER, 5)
+        make_fault()
+        last = list(stream)[-1]
+        self.assertEqual(last.state, rw_control_pb2.RW_STOP)
+        self.assertIn(reason, last.reason)
+        self.assertEqual(self.rw.torques[-1], (0.0, 0.0, 0.0, 0.0))
+
+    def test_wheel_at_7000_rpm(self):
+        self.assert_fault_stops(lambda: self.rw.feedback_values[1].update(rpm=-7000.0), "wheel 2 at -7000 rpm")
+
+    def test_vesc_not_answering(self):
+        self.assert_fault_stops(lambda: self.rw.feedback_values.__setitem__(2, None), "wheel 3: VESC did not answer")
+
+    def test_tilt_past_the_limit(self):
+        self.assert_fault_stops(lambda: self.vn.angles.__setitem__(1, math.radians(31)), "tilt")
+
+    def test_goal_refused_while_a_fault_is_there(self):
+        self.vn.angles[0] = math.radians(40)
+        time.sleep(0.05)
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.execute(HOVER, 1)
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(self.rw.torques, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

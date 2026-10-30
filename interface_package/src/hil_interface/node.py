@@ -1,12 +1,15 @@
 """Building blocks shared by every node of the rig: Timer runs a callback at
 a fixed rate in its own thread, Topic holds the newest message for the gRPC
-streams, like a ROS timer and a ROS topic with depth 1.
+streams, like a ROS timer and a ROS topic with depth 1. euler_to_quaternion
+is the one attitude convention of the rig.
 
-    from hil_interface.node import Timer, Topic
+    from hil_interface.node import Timer, Topic, euler_to_quaternion
 """
 
 import threading
 import time
+
+import quaternion
 
 
 class Timer:
@@ -103,3 +106,23 @@ class Topic:
             if self._msg is None or self._msg.header.seq == last_seq:
                 return None
             return self._msg
+
+
+def euler_to_quaternion(roll, pitch, yaw):
+    """Unit quaternion of a ZYX (yaw, pitch, roll) attitude. Not
+    quaternion.from_euler_angles, that one is ZYZ.
+
+    Args:
+        roll (float): rad about x
+        pitch (float): rad about y
+        yaw (float): rad about z
+
+    Returns:
+        quaternion.quaternion: with w >= 0, q and -q are the same attitude
+    """
+    q = (
+        quaternion.from_rotation_vector([0.0, 0.0, yaw])
+        * quaternion.from_rotation_vector([0.0, pitch, 0.0])
+        * quaternion.from_rotation_vector([roll, 0.0, 0.0])
+    )
+    return -q if q.w < 0 else q

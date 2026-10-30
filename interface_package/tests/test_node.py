@@ -2,13 +2,14 @@
     python -m unittest tests/test_node.py -v
 """
 
+import math
 import threading
 import time
 import unittest
 from unittest import mock
 
 from hil_interface.grpc_gen import hardware_pb2
-from hil_interface.node import Timer, Topic
+from hil_interface.node import Timer, Topic, euler_to_quaternion
 
 
 def make_msg(seq):
@@ -85,6 +86,23 @@ class TestTimer(unittest.TestCase):
             timer.thread.join(1.0)
         self.assertFalse(timer.is_alive())
         self.assertIsInstance(timer.error, TimeoutError)
+
+
+class TestEulerToQuaternion(unittest.TestCase):
+    def test_zyx_by_hand(self):
+        q = euler_to_quaternion(0.1, 0.2, math.pi / 4)
+        cr, sr = math.cos(0.05), math.sin(0.05)
+        cp, sp = math.cos(0.1), math.sin(0.1)
+        cy, sy = math.cos(math.pi / 8), math.sin(math.pi / 8)
+        self.assertAlmostEqual(q.w, cr * cp * cy + sr * sp * sy)
+        self.assertAlmostEqual(q.x, sr * cp * cy - cr * sp * sy)
+        self.assertAlmostEqual(q.y, cr * sp * cy + sr * cp * sy)
+        self.assertAlmostEqual(q.z, cr * cp * sy - sr * sp * cy)
+
+    def test_w_stays_positive_past_yaw_180(self):
+        q = euler_to_quaternion(0.0, 0.0, math.radians(270))  # w would be cos(135 deg) < 0
+        self.assertGreaterEqual(q.w, 0)
+        self.assertAlmostEqual(q.z, -math.sin(math.radians(45)))  # the same as yaw -90 deg
 
 
 if __name__ == "__main__":

@@ -1,0 +1,58 @@
+syntax = "proto3";
+package hil.rw_control.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message Header {
+    google.protobuf.Timestamp stamp = 1;   // when the control step ran
+    uint64 seq = 2;                        // +1 per control step
+}
+
+enum RWState {
+    RW_STOP = 0;     // wheel torques 0, the wheels coast
+    RW_HOVER = 1;    // drives to roll, pitch, yaw 0 and keeps it
+    RW_MOVETO = 2;   // drives to the goal setpoint and keeps it
+}
+
+message RWGoal {
+    RWState state = 1;   // RW_HOVER or RW_MOVETO, RW_STOP is refused: use Stop
+    double roll = 2;     // rad, RW_MOVETO only
+    double pitch = 3;    // rad, RW_MOVETO only
+    double yaw = 4;      // rad, RW_MOVETO only
+}
+
+message RWStatus {
+    Header header = 1;
+    RWState state = 2;
+    bool holding = 3;       // settled at the goal, stays true until the next goal
+    double torque_x = 4;    // Nm on the body about x, after the wheel torque limit
+    double torque_y = 5;    // Nm on the body about y
+    double torque_z = 6;    // Nm on the body about z
+    string reason = 7;      // why the state is RW_STOP: "Stop command", "goal stream closed" or the fault
+    uint64 goal = 8;        // +1 per Execute, the goal this status belongs to
+}
+
+message RWStopRequest {}
+
+message PDGains {
+    double wn_x = 1;     // rad/s, natural frequency about x, above 0
+    double wn_y = 2;
+    double wn_z = 3;
+    double zeta_x = 4;   // damping ratio about x, above 0, 1: critically damped
+    double zeta_y = 5;
+    double zeta_z = 6;
+}
+
+service RWControlService {
+    // runs one goal and streams its status at 200 Hz. The stream ends after the
+    // status that went to RW_STOP (Stop, a fault), or when a new Execute replaces
+    // it. Cancelling the stream stops the wheels. Refused with FAILED_PRECONDITION
+    // when a fault is already there, nothing is sent to the wheels then
+    rpc Execute(RWGoal) returns (stream RWStatus);
+
+    // wheel torques to 0 once, then nothing more is sent until the next goal
+    rpc Stop(RWStopRequest) returns (RWStatus);
+
+    // PD gains, also while a goal runs, they take effect on the next step
+    rpc SetPDGains(PDGains) returns (PDGains);
+}
