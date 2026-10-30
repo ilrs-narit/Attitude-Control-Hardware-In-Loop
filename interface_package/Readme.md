@@ -296,9 +296,12 @@ print(reply.stamp.ToDatetime())   # when the VESC thread sent them
   about 5.4 A at Km 0.00925). An unset torque is 0.
 - One torque over the limit, or NaN, refuses the whole command with
   `INVALID_ARGUMENT` and none of the 4 is sent.
-- The torque is held until the next command. Send all 0 to stop the wheels.
-  When the node stops, `motor_close` sets 0 A. A client that disconnects does
-  not zero the torque.
+- The torque is held until the next command, but at most 0.2 s
+  (`TORQUE_WATCHDOG`): a non-zero torque with no new command for that long
+  gets 0 Nm once, so a client that crashed or hangs does not leave the wheels
+  spinning up. To keep a torque, send it again faster than that, like the
+  reaction wheel control node does at 200 Hz. Send all 0 to stop the wheels.
+  When the node stops, `motor_close` sets 0 A.
 - Only the VESC thread uses the VESCs: the command is queued and sent at the
   start of its next tick (5 ms at most), then the VESCs are read as before.
 - A VESC error (USB cable pulled) gives `UNAVAILABLE` and stops the node, like
@@ -307,7 +310,7 @@ print(reply.stamp.ToDatetime())   # when the VESC thread sent them
 From the command line, with the node running (**this spins the wheels**):
 
 ```bash
-python tests/test_hardware_node.py --rw-torque 0.01 0 0 -0.01   # Nm per wheel
+python tests/test_hardware_node.py --rw-torque 0.01 0 0 -0.01   # Nm per wheel, sent again at 20 Hz until Ctrl+C, then 0
 python tests/test_hardware_node.py --rw-torque 0 0 0 0          # stop
 ```
 
@@ -386,7 +389,7 @@ node running, see [Hardware node](#hardware-node)):
 | `python tests/test_hardware_node.py --set-mass 1 0.1` | moves servo 1 to 0.1 m through the node (unary `SetMassPosition`) |
 | `python tests/test_hardware_node.py --mass-rel 1 -0.02` | moves servo 1 back 2 cm through the node (unary `SetMassRelative`) |
 | `python tests/test_hardware_node.py --mass-home` | sends all 4 servos home through the node (unary `MassGoHome`) |
-| `python tests/test_hardware_node.py --rw-torque 0.01 0 0 0` | sets the 4 wheel torques in Nm through the node (unary `SetRWTorque`, max 0.05), `0 0 0 0` stops |
+| `python tests/test_hardware_node.py --rw-torque 0.01 0 0 0` | sets the 4 wheel torques in Nm through the node (unary `SetRWTorque`, max 0.05) until Ctrl+C, `0 0 0 0` stops |
 | `python tests/test_hardware_node.py --mass-stop` | stops all 4 servos at once through the node (unary `MassStop`, `--mass-stop 2` for one) |
 | `python tests/test_hardware_node.py --ui` | window with every topic live and buttons for the mass commands (**moves the servos**) |
 | `python tests/test_hardware_node.py --ui --mock` | the same window on the node running on fake drivers, no hardware |
@@ -561,8 +564,10 @@ command went on the bus.
 ### Control the reaction wheels (unary)
 
 `SetRWTorque` sets the torque of all 4 wheels at once, in Nm, each within +-0.05.
-An unset wheel gets 0. **The torque stays on until the next command**, also when
-your program stops or crashes, so always send 0 when you are done:
+An unset wheel gets 0. **The torque stays on until the next command, at most
+0.2 s**: then the node sets 0 Nm by itself (`TORQUE_WATCHDOG`), also when your
+program crashes. To keep a torque, send it again faster than every 0.2 s. Still
+send 0 when you are done, the watchdog is the last line, not the way to stop:
 
 ```python
 stub.SetRWTorque(hardware_pb2.RWTorqueCommand(
@@ -627,11 +632,11 @@ for name, stream in streams.items():
 
 try:
     stub.SetMassPosition(hardware_pb2.MassPositionCommand(motor_id=1, position=0.05), timeout=2.0)
-    stub.SetRWTorque(hardware_pb2.RWTorqueCommand(torque_motor1=0.01), timeout=2.0)
-
     end = time.time() + 2.0
     while time.time() < end:
-        time.sleep(0.5)
+        # sent again every 0.1 s, the node sets 0 Nm after 0.2 s without a new one
+        stub.SetRWTorque(hardware_pb2.RWTorqueCommand(torque_motor1=0.01), timeout=2.0)
+        time.sleep(0.1)
         if latest.keys() >= streams.keys():
             att, mass, rw = latest["attitude"], latest["massdist"], latest["rwtele"]
             print(f"yaw {att.yaw:+.3f} rad | mass 1 {mass.dist_one:.4f} m | wheel 1 {rw.motors[0].rpm:.0f} rpm")

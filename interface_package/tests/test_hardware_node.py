@@ -39,7 +39,8 @@ in m, speed in rpm (optional, default 3000). THESE MOVE THE SERVO:
     python tests/test_hardware_node.py --mass-stop 2           # MassStop, servo 2
 
 Reaction wheel torques (unary SetRWTorque), Nm per wheel, each within +-0.05.
-THIS SPINS THE WHEELS, the torque stays until the next command, 0 0 0 0 stops:
+THIS SPINS THE WHEELS. The node holds a torque only 0.2 s (its watchdog), so
+it is sent again at 20 Hz until Ctrl+C, then 0. 0 0 0 0 stops:
     python tests/test_hardware_node.py --rw-torque 0.01 0 0 -0.01
     python tests/test_hardware_node.py --rw-torque 0 0 0 0
 
@@ -162,6 +163,14 @@ def skipped(msgs):
     """Number of seq numbers missing between the (arrival, message) pairs"""
     seqs = [msg.header.seq for _, msg in msgs]
     return sum(b - a - 1 for a, b in zip(seqs, seqs[1:]))
+
+
+def publish_rate(msgs):
+    """Hz the node published at while msgs came, from the seq: a test client
+    that falls behind on a busy machine misses messages (the topic keeps only
+    the newest), but the seq still counts every publish"""
+    (first_ns, first), (last_ns, last) = msgs[0], msgs[-1]
+    return (last.header.seq - first.header.seq) / ((last_ns - first_ns) / 1e9)
 
 
 class FakeVN:
@@ -758,9 +767,9 @@ class TestMassCommands(ServerTestBase):
         for i in range(10):
             self.set_mass(motor_id=i % 4 + 1, position=0.01 * i)
         thread.join(2.0)
+        self.assertFalse(thread.is_alive(), "the stream did not end, the node stopped publishing")
         self.assertEqual(len(self.rs.moves), 10)
-        self.assertAlmostEqual(len(msgs), 100, delta=15)
-        self.assertEqual(skipped(msgs), 0)
+        self.assertAlmostEqual(publish_rate(msgs), 200, delta=30)
 
 
 class TestRWTorque(ServerTestBase):
@@ -839,9 +848,30 @@ class TestRWTorque(ServerTestBase):
         for i in range(20):
             self.set_torque(0.001 * i, 0, 0, 0)
         thread.join(2.0)
-        self.assertEqual(len(self.rw.torques), 20)
-        self.assertAlmostEqual(len(msgs), 100, delta=15)
-        self.assertEqual(skipped(msgs), 0)
+        self.assertFalse(thread.is_alive(), "the stream did not end, the node stopped publishing")
+        # then the watchdog's 0 Nm, nothing sends 0.019 Nm again
+        self.assertEqual(self.rw.torques[:20], [(0.001 * i, 0.0, 0.0, 0.0) for i in range(20)])
+        self.assertAlmostEqual(publish_rate(msgs), 200, delta=30)
+
+    def test_watchdog_zeroes_a_torque_not_sent_again(self):
+        with mock.patch.object(hardware_node, "TORQUE_WATCHDOG", 0.05):
+            self.set_torque(0.01, 0, 0, 0)
+            time.sleep(0.15)
+        self.assertEqual(self.rw.torques, [(0.01, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)])  # 0 Nm once
+
+    def test_torque_sent_again_in_time_is_kept(self):
+        with mock.patch.object(hardware_node, "TORQUE_WATCHDOG", 0.05):
+            for _ in range(10):
+                self.set_torque(0.01, 0, 0, 0)
+                time.sleep(0.02)
+        self.assertEqual(set(self.rw.torques), {(0.01, 0.0, 0.0, 0.0)})
+
+    def test_watchdog_sends_nothing_after_a_zero_torque(self):
+        with mock.patch.object(hardware_node, "TORQUE_WATCHDOG", 0.05):
+            self.set_torque(0.01, 0, 0, 0)
+            self.set_torque(0, 0, 0, 0)
+            time.sleep(0.15)
+        self.assertEqual(self.rw.torques, [(0.01, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)])
 
 
 @unittest.skipUnless(NODE_MODE, "needs the running node, run with --node")
@@ -1265,6 +1295,7 @@ class NodeUI:
         self.rate_counts = dict(self.counts)
         self.rate_time = time.monotonic()
         self.results = queue.Queue()  # command results for the Tk thread
+        self.torque_command = None  # sent again every tick, the node holds a torque only 0.2 s
 
         self.root = tk.Tk()
         self.root.title(f"{title} - {host}")
@@ -1433,13 +1464,31 @@ class NodeUI:
             self.status.set("Torques must be numbers (Nm)")
             return
         fields = {f"torque_motor{i}": t for i, t in enumerate(torques, 1)}
-        self._command("Torque " + " ".join(f"{t:+g}" for t in torques) + " Nm", "SetRWTorque",
-                      hardware_pb2.RWTorqueCommand(**fields))
+        command = hardware_pb2.RWTorqueCommand(**fields)
+        self.torque_command = command if any(torques) else None
+        self._command("Torque " + " ".join(f"{t:+g}" for t in torques) + " Nm", "SetRWTorque", command)
 
     def on_zero_torque(self):
         for var in self.torque_vars:
             var.set("0.0")
+        # ponytail: a resend already on the way can land after this 0, the
+        # node's watchdog zeroes it 0.2 s later
+        self.torque_command = None
         self._command("Zero torque", "SetRWTorque", hardware_pb2.RWTorqueCommand())
+
+    def _resend_torque(self):
+        """The torque of Set torque again, once per tick, stops at the first refusal"""
+        command = self.torque_command
+        if command is None:
+            return
+
+        def done(future):
+            if future.exception() is not None and self.torque_command is command:
+                self.torque_command = None
+                self.results.put(f"Torque not sent again, {future.exception().code().name}: "
+                                 "the node sets 0 Nm after 0.2 s")
+
+        self.stub.SetRWTorque.future(command, timeout=1.0).add_done_callback(done)
 
     def on_home_all(self):
         if self.messagebox.askyesno("Home all", "Send all 4 masses home?", parent=self.root):
@@ -1459,6 +1508,7 @@ class NodeUI:
         return f"{self.rates[topic]:5.0f} Hz   seq {msg.header.seq}   {age_name} {age_ms:6.1f} ms"
 
     def tick(self):
+        self._resend_torque()
         with self.lock:
             latest, counts, errors = dict(self.latest), dict(self.counts), dict(self.errors)
         now = time.monotonic()
@@ -1558,15 +1608,25 @@ if __name__ == "__main__":
     elif RW_TORQUE_MODE:
         args = sys.argv[sys.argv.index("--rw-torque") + 1 :][:4]
         torques = [float(arg) for arg in args] + [0.0] * (4 - len(args))
+        command = hardware_pb2.RWTorqueCommand(**{f"torque_motor{i}": t for i, t in enumerate(torques, 1)})
         with grpc.insecure_channel(HOST) as channel:
+            stub = hardware_pb2_grpc.HardwareServiceStub(channel)
             try:
-                reply = hardware_pb2_grpc.HardwareServiceStub(channel).SetRWTorque(
-                    hardware_pb2.RWTorqueCommand(**{f"torque_motor{i}": t for i, t in enumerate(torques, 1)}),
-                    timeout=2.0)
+                reply = stub.SetRWTorque(command, timeout=2.0)
+                print(f"torques {torques} Nm, sent at {reply.stamp.ToDatetime()}")
+                if any(torques):
+                    print("sent again at 20 Hz (the node holds a torque 0.2 s), Ctrl+C stops the wheels")
+                    try:
+                        while True:
+                            time.sleep(0.05)
+                            stub.SetRWTorque(command, timeout=2.0)
+                    finally:
+                        stub.SetRWTorque(hardware_pb2.RWTorqueCommand(), timeout=2.0)
+                        print("0 Nm sent")
             except grpc.RpcError as error:
                 print(f"refused: {error.code().name}: {error.details()}")
-            else:
-                print(f"torques {torques} Nm, sent at {reply.stamp.ToDatetime()}")
+            except KeyboardInterrupt:
+                pass
     elif MASS_STOP_MODE:
         args = sys.argv[sys.argv.index("--mass-stop") + 1 :]
         motor = int(args[0]) if args and not args[0].startswith("-") else 0

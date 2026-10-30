@@ -108,8 +108,9 @@ service HardwareService {
     // so it stops whichever move the servo is doing
     rpc MassStop(MassStopCommand) returns (MassCommandReply);
 
-    // torque of the 4 reaction wheels at once, held until the next command or
-    // until the node stops (0 A). Any torque over 0.05 Nm refuses the whole command
+    // torque of the 4 reaction wheels at once, held until the next command, at
+    // most 0.2 s (TORQUE_WATCHDOG): then 0 Nm, send again faster than that to keep
+    // it. 0 A when the node stops. Any torque over 0.05 Nm refuses the whole command
     rpc SetRWTorque(RWTorqueCommand) returns (RWTorqueReply);
 }
         

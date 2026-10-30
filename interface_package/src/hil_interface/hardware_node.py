@@ -37,6 +37,7 @@ IMU_TIMEOUT = 0.1  # s without a new HWT101 reading before the node stops
 COMMAND_TIMEOUT = 0.5  # s a mass or torque command waits for its thread to take it
 DEFAULT_SPEED = MAX_SPEED  # motor rpm when a mass command has no speed, 3000
 MAX_TORQUE_NM = 0.05  # reaction wheel torque limit, about 5.4 A at Km 0.00925
+TORQUE_WATCHDOG = 0.2  # s a non-zero torque is held without a new torque command, then 0 Nm
 MOTOR_IDS = (1, 2, 3, 4)  # the 4 servos and the 4 reaction wheels
 
 
@@ -82,6 +83,9 @@ class InterfaceNode:
         self.mass = ([math.nan] * 4, time.time_ns())  # (m per servo, stamp ns), NaN: no answer yet
         self.next_servo = 1
         self.rw_tele = ([None] * 4, time.time_ns())  # (feedback per VESC, stamp ns), None: no answer yet
+        # (time.monotonic the VESCs took the last torque command, any wheel not 0),
+        # only the VESC thread uses it, see _torque_watchdog
+        self.torque_held = (time.monotonic(), False)
 
         # (future, driver method name, args) per command, run by the owner thread
         self.mass_commands = queue.Queue()  # RSInterface, bus thread
@@ -162,10 +166,23 @@ class InterfaceNode:
     # ---- VESCs: reaction wheels, VESC thread ----
 
     def rw_callback(self):
-        """The queued torque commands, then one read of the 4 VESCs. The only
-        place that uses self.rw, it never sends a current on its own."""
-        self._send_commands(self.rw_commands, self.rw)
+        """The queued torque commands, the torque watchdog, then one read of
+        the 4 VESCs. The only place that uses self.rw, it never sends a
+        current on its own, only the watchdog's 0 Nm."""
+        for method, args in self._send_commands(self.rw_commands, self.rw):
+            if method == "torque_control":
+                self.torque_held = (time.monotonic(), any(args))
+        self._torque_watchdog()
         self.rw_tele = (self.rw.feedback(), time.time_ns())
+
+    def _torque_watchdog(self):
+        """0 Nm once when a non-zero torque got no new torque command for
+        TORQUE_WATCHDOG s, so a client that crashed or hangs does not leave the
+        wheels spinning up. VESC thread only."""
+        stamp, nonzero = self.torque_held
+        if nonzero and time.monotonic() - stamp > TORQUE_WATCHDOG:
+            self.rw.torque_control(0.0, 0.0, 0.0, 0.0)
+            self.torque_held = (stamp, False)
 
     def queue_rw_command(self, method, *args):
         """Queues one VESCInterface call for the VESC thread, without waiting.
@@ -331,12 +348,16 @@ class InterfaceNode:
             device: self.rs (bus thread) or self.rw (VESC thread)
             recoverable (tuple): errors that only fail that call, any other
                 error also stops the thread, like a failed read does
+
+        Returns:
+            list: (method name, args) of every call the device took
         """
+        sent = []
         while True:
             try:
                 future, method, args = commands.get_nowait()
             except queue.Empty:
-                return
+                return sent
             if not future.set_running_or_notify_cancel():
                 continue  # the caller stopped waiting, a late command would surprise it
             try:
@@ -347,6 +368,7 @@ class InterfaceNode:
                 future.set_exception(error)
                 raise
             else:
+                sent.append((method, args))
                 future.set_result(time.time_ns())
 
 
@@ -498,7 +520,8 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
 
     def SetRWTorque(self, request, context):
         """Unary: torque of the 4 reaction wheels, sent by the VESC thread on
-        its next tick and held until the next command.
+        its next tick and held until the next command, at most TORQUE_WATCHDOG
+        s: then the wheels get 0 Nm. Send again faster than that to keep it.
 
         A torque over MAX_TORQUE_NM, or NaN, refuses the whole command, none
         of the 4 is sent.
