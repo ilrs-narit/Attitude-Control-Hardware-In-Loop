@@ -1,0 +1,105 @@
+"""Building blocks shared by every node of the rig: Timer runs a callback at
+a fixed rate in its own thread, Topic holds the newest message for the gRPC
+streams, like a ROS timer and a ROS topic with depth 1.
+
+    from hil_interface.node import Timer, Topic
+"""
+
+import threading
+import time
+
+
+class Timer:
+    """Calls callback every timer_period_sec in its own daemon thread.
+
+    The period is kept from the start time, so it does not drift. A callback
+    longer than the period is not caught up: the next one runs at once. An
+    error in the callback stops the timer and is kept in error.
+    """
+
+    def __init__(self, timer_period_sec, callback):
+        """
+        Args:
+            timer_period_sec (float): period (s), 0 runs the callback again at once
+            callback (callable): called with no arguments
+        """
+        self.timer_period = timer_period_sec
+        self.callback = callback
+        self.is_running = False
+        self.thread = None
+        self.error = None  # the exception that stopped the timer
+
+    def start(self):
+        """Starts the timer thread"""
+        self.is_running = True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        """Timer thread loop"""
+        next_time = time.perf_counter()
+        while self.is_running:
+            try:
+                self.callback()
+            except Exception as error:
+                self.error = error
+                print(f"timer stopped by {error!r}")
+                return
+
+            next_time += self.timer_period
+            sleep_time = next_time - time.perf_counter()
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+            else:
+                next_time = time.perf_counter()  # late, start the period again from now
+
+    def is_alive(self):
+        """
+        Returns:
+            bool: the timer thread runs
+        """
+        return self.thread is not None and self.thread.is_alive()
+
+    def cancel(self):
+        """Stops the timer after the callback that runs now"""
+        self.is_running = False
+
+
+class Topic:
+    """Newest message of one topic, like a ROS topic with depth 1.
+
+    The publish timer publishes, every gRPC stream waits for the next message.
+    The message must have header.seq, that is how a new one is found.
+    """
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._msg = None
+
+    def publish(self, msg):
+        """Replaces the message and wakes every subscriber
+
+        Args:
+            msg: protobuf message with header.seq
+        """
+        with self._cond:
+            self._msg = msg
+            self._cond.notify_all()
+
+    def wait_next(self, last_seq, timeout=0.1):
+        """Waits for a message newer than last_seq
+
+        Args:
+            last_seq (int): seq of the last message the caller got, 0 for none
+            timeout (float): s to wait
+
+        Returns:
+            message, or None after timeout s, so the caller can check its client
+        """
+        with self._cond:
+            self._cond.wait_for(
+                lambda: self._msg is not None and self._msg.header.seq != last_seq, timeout
+            )
+            if self._msg is None or self._msg.header.seq == last_seq:
+                return None
+            return self._msg

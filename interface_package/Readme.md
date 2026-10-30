@@ -21,9 +21,10 @@ interface_package/
 ├── src/hil_interface/
 │   ├── drivers/                # one module per device, no app logic
 │   ├── grpc_gen/               # generated from proto/, do not edit
+│   ├── node.py                 # Timer and Topic, shared by every node of the rig
 │   └── Hardware_node.py        # the gRPC hardware node, uses the drivers
 ├── tools/                      # bench_timing.py, driver timing benchmark
-└── tests/                      # one test file per driver + test_hardware_node.py
+└── tests/                      # one test file per driver + test_node.py + test_hardware_node.py
 ```
 
 The drivers never import the node, only the node imports the drivers.
@@ -362,7 +363,7 @@ hardware, nothing moves. `test_hardware_node.py` runs the real node and gRPC
 server on fake drivers:
 
 ```bash
-python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_modbus.py tests/test_hardware_node.py
+python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_modbus.py tests/test_node.py tests/test_hardware_node.py
 ```
 
 Tests and UIs on the real hardware (the `test_hardware_node.py` ones need the
