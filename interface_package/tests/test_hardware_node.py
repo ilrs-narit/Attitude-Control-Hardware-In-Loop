@@ -345,11 +345,6 @@ class TestInterfaceNode(NodeTestBase):
         self.assertAlmostEqual(msg.q_y, cr * sp * cy + sr * cp * sy)
         self.assertAlmostEqual(msg.q_z, cr * cp * sy - sr * sp * cy)
 
-    def test_quaternion_keeps_w_positive_past_yaw_180(self):
-        q = InterfaceNode._euler_to_quaternion(0.0, 0.0, math.radians(270))  # w would be cos(135 deg) < 0
-        self.assertGreaterEqual(q.w, 0)
-        self.assertAlmostEqual(q.z, -math.sin(math.radians(45)))  # the same as yaw -90 deg
-
     def test_mass_distance_has_each_servo_position(self):
         node = self.start_node()
         time.sleep(0.05)  # a few bus rounds, every servo was read
@@ -1575,7 +1570,7 @@ def start_mock_node():
     for name, fake in (("VNInterface", vn), ("RSInterface", rs), ("VESCInterface", rw)):
         mock.patch.object(hardware_node, name, return_value=fake).start()
     node = InterfaceNode()
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=hardware_node.GRPC_WORKERS))
     hardware_pb2_grpc.add_HardwareServiceServicer_to_server(HardwareServicer(node), server)
     port = server.add_insecure_port("localhost:0")  # any free port
     server.start()

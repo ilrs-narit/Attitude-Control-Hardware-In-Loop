@@ -23,15 +23,17 @@ import time
 from concurrent import futures
 
 import grpc
-import quaternion
 
 from .drivers.rs_interface import MAX_ACC, MAX_DIST_M, MAX_SPEED, MODBUS_ERRORS, RSInterface
 from .drivers.vesc_interface import VESCInterface
 from .drivers.vn_interface import VNInterface
 from .grpc_gen import hardware_pb2, hardware_pb2_grpc
-from .node import Timer, Topic
+from .node import Timer, Topic, euler_to_quaternion
 
 GRPC_PORT = 50051
+# each open stream holds one worker: the RW control node 2, the AMB node 2 and
+# the UI 3 make 7, the rest is for the unary commands (torques at 200 Hz)
+GRPC_WORKERS = 32
 PUBLISH_PERIOD = 0.005  # s, 200 Hz
 IMU_TIMEOUT = 0.1  # s without a new HWT101 reading before the node stops
 COMMAND_TIMEOUT = 0.5  # s a mass or torque command waits for its thread to take it
@@ -221,7 +223,7 @@ class InterfaceNode:
         positions, mass_stamp_ns = self.mass
         rw_feedback, rw_stamp_ns = self.rw_tele
         self.seq += 1
-        q = self._euler_to_quaternion(roll, pitch, yaw)
+        q = euler_to_quaternion(roll, pitch, yaw)
 
         attitude = hardware_pb2.Attitude(
             roll=roll,
@@ -261,26 +263,6 @@ class InterfaceNode:
         msg.header.stamp.FromNanoseconds(stamp_ns)
         msg.header.seq = self.seq
         topic.publish(msg)
-
-    @staticmethod
-    def _euler_to_quaternion(roll, pitch, yaw):
-        """Unit quaternion of a ZYX (yaw, pitch, roll) attitude. Not
-        quaternion.from_euler_angles, that one is ZYZ.
-
-        Args:
-            roll (float): rad about x
-            pitch (float): rad about y
-            yaw (float): rad about z
-
-        Returns:
-            quaternion.quaternion: with w >= 0, q and -q are the same attitude
-        """
-        q = (
-            quaternion.from_rotation_vector([0.0, 0.0, yaw])
-            * quaternion.from_rotation_vector([0.0, pitch, 0.0])
-            * quaternion.from_rotation_vector([roll, 0.0, 0.0])
-        )
-        return -q if q.w < 0 else q
 
     @staticmethod
     def _rw_motor_msg(motor_id, feedback):
@@ -548,8 +530,7 @@ def main():
     """Runs the node and the gRPC server until Ctrl+C or a thread stops"""
     node = InterfaceNode()
 
-    # each open stream holds one worker thread
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=GRPC_WORKERS))
     hardware_pb2_grpc.add_HardwareServiceServicer_to_server(HardwareServicer(node), server)
     server.add_insecure_port(f"[::]:{GRPC_PORT}")
     server.start()

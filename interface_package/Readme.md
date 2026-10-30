@@ -217,7 +217,7 @@ for msg in stub.SubscribeAttitude(hardware_pb2.AttitudeSubscribeRequest()):
 ```
 
 `SubscribeMassDist(hardware_pb2.MassDistSubscribeRequest())` works the same.
-Each open stream holds one of the 8 server worker threads (`max_workers`).
+Each open stream holds one of the 32 server worker threads (`GRPC_WORKERS`).
 
 ### Moving the masses (unary commands)
 
@@ -522,8 +522,8 @@ for msg in stream:
 stream.cancel()   # frees the node's worker thread for this stream
 ```
 
-The node has 8 worker threads, and each open stream holds one. Cancel the streams
-you do not need.
+The node has 32 worker threads (`GRPC_WORKERS`), and each open stream holds one.
+Cancel the streams you do not need.
 
 ### Control the masses (unary)
 
