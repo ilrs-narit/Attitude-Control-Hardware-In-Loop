@@ -9,6 +9,9 @@ wheels at 1000-4000 rpm, so every Hover goal needs more than the torque limit.
 """
 
 import math
+import os
+import signal
+import subprocess
 import sys
 import time
 import types
@@ -58,12 +61,13 @@ class RWNodeTestBase(unittest.TestCase):
 
         self.node = RWControlNode(f"localhost:{hw_port}")
         self.addCleanup(self.node.close)
-        server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=8), options=rw_control_node.SERVER_OPTIONS)
         rw_control_pb2_grpc.add_RWControlServiceServicer_to_server(RWControlServicer(self.node), server)
         port = server.add_insecure_port("localhost:0")
         server.start()
         self.addCleanup(server.stop, None)
-        channel = grpc.insecure_channel(f"localhost:{port}")
+        self.host = f"localhost:{port}"
+        channel = grpc.insecure_channel(self.host)
         self.addCleanup(channel.close)
         self.stub = rw_control_pb2_grpc.RWControlServiceStub(channel)
 
@@ -177,6 +181,30 @@ class TestFaults(RWNodeTestBase):
 
     def test_tilt_past_the_limit(self):
         self.assert_fault_stops(lambda: self.vn.angles.__setitem__(1, math.radians(31)), "tilt")
+
+    def test_frozen_client_stops_the_wheels(self):
+        """A client that stops answering without closing, like a lost WiFi
+        link: SIGSTOP freezes it, the kernel still keeps its TCP connection"""
+        client = subprocess.Popen([sys.executable, "-c", f"""
+import grpc
+from hil_interface.grpc_gen import rw_control_pb2, rw_control_pb2_grpc
+stub = rw_control_pb2_grpc.RWControlServiceStub(grpc.insecure_channel("{self.host}"))
+for status in stub.Execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER)):
+    pass
+"""], env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+        self.addCleanup(client.wait)
+        self.addCleanup(client.kill)
+        deadline = time.time() + 5.0
+        while self.node.state != rw_control_pb2.RW_HOVER:
+            self.assertLess(time.time(), deadline, "the client did not start its goal")
+            time.sleep(0.05)
+        os.kill(client.pid, signal.SIGSTOP)
+        frozen = time.time()
+        while self.node.state != rw_control_pb2.RW_STOP:
+            self.assertLess(time.time() - frozen, 4.0, "the goal kept running for a frozen client")
+            time.sleep(0.05)
+        self.assertEqual(self.node.reason, "goal stream closed")
+        self.assertEqual(self.rw.torques[-1], (0.0, 0.0, 0.0, 0.0))
 
     def test_goal_refused_while_a_fault_is_there(self):
         self.vn.angles[0] = math.radians(40)

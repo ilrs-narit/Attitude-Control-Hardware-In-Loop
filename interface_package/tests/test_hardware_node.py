@@ -44,20 +44,14 @@ it is sent again at 20 Hz until Ctrl+C, then 0. 0 0 0 0 stops:
     python tests/test_hardware_node.py --rw-torque 0.01 0 0 -0.01
     python tests/test_hardware_node.py --rw-torque 0 0 0 0
 
-Window with every topic live, the mass commands (Go to, Move, Stop, Home all,
-STOP ALL) and the wheel torques (Set torque, Zero torque),
-needs python3-tk. THE BUTTONS MOVE THE SERVOS:
-    python tests/test_hardware_node.py --ui
-The same window on the real node and gRPC server in this process, running on
-the fake drivers of the unit tests, no hardware and no running node needed:
-    python tests/test_hardware_node.py --ui --mock
+The window with every topic and the mass commands is the UI node, see
+hil_interface/ui_node.py, and tests/test_ui_node.py --mock without hardware.
 
 Another address than localhost:50051:
     python tests/test_hardware_node.py --echo --host 192.168.1.10:50051
 """
 
 import math
-import queue
 import sys
 import threading
 import time
@@ -76,8 +70,6 @@ MASS_REL_MODE = "--mass-rel" in sys.argv
 MASS_HOME_MODE = "--mass-home" in sys.argv
 MASS_STOP_MODE = "--mass-stop" in sys.argv
 RW_TORQUE_MODE = "--rw-torque" in sys.argv
-UI_MODE = "--ui" in sys.argv
-MOCK_MODE = "--mock" in sys.argv
 HOST = sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else "localhost:50051"
 
 # hardware_node imports every driver, fake the hardware libraries that are not
@@ -1261,304 +1253,9 @@ def _mass_args(flag, count):
     return args[:count] + ["0"]  # speed 0: the node's default
 
 
-class NodeUI:
-    """Tkinter window for the node: every topic live and the mass commands.
-
-    One thread per stream keeps the newest message, the window shows it every
-    PERIOD_MS. A stream that drops (node stopped) retries once a second. The
-    mass commands run in their own thread, so a slow reply never freezes the
-    window. The node checks the values, a refused command shows its reason.
-    """
-
-    PERIOD_MS = 50  # window refresh, 20 Hz
-
-    def __init__(self, host, title="Hardware node"):
-        import tkinter as tk
-        from tkinter import messagebox, ttk
-
-        self.messagebox = messagebox
-        self.host = host
-        self.channel = grpc.insecure_channel(host)
-        self.stub = hardware_pb2_grpc.HardwareServiceStub(self.channel)
-        self.running = True
-        self.lock = threading.Lock()
-        self.latest = {topic: None for topic in TOPICS}  # (arrival ns, message)
-        self.counts = {topic: 0 for topic in TOPICS}
-        self.errors = {topic: "connecting" for topic in TOPICS}  # None: streaming
-        self.streams = {}
-        self.rates = {topic: 0.0 for topic in TOPICS}
-        self.rate_counts = dict(self.counts)
-        self.rate_time = time.monotonic()
-        self.results = queue.Queue()  # command results for the Tk thread
-        self.torque_command = None  # sent again every tick, the node holds a torque only 0.2 s
-
-        self.root = tk.Tk()
-        self.root.title(f"{title} - {host}")
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-        bold = ("TkDefaultFont", 9, "bold")
-        mono = ("TkFixedFont", 10)
-
-        def value_label(parent, row, column, width=10):
-            var = tk.StringVar(value="---")
-            ttk.Label(parent, textvariable=var, font=mono, width=width, anchor="e").grid(
-                row=row, column=column, padx=6, pady=2)
-            return var
-
-        def stream_label(frame, row, columnspan):
-            var = tk.StringVar(value="connecting")
-            ttk.Label(frame, textvariable=var, foreground="gray").grid(
-                row=row, column=0, columnspan=columnspan, sticky="w", padx=6, pady=(4, 0))
-            return var
-
-        # attitude
-        att = ttk.LabelFrame(self.root, text="Attitude (SubscribeAttitude)", padding=6)
-        att.grid(row=0, column=0, sticky="nsew", padx=8, pady=4)
-        self.att_vars = {}
-        for row, (name, field, unit) in enumerate((
-            ("Roll", "roll", "deg"), ("Pitch", "pitch", "deg"), ("Yaw", "yaw", "deg"),
-            ("X rate", "x_rate", "deg/s"), ("Y rate", "y_rate", "deg/s"), ("Z rate", "z_rate", "deg/s"),
-        )):
-            ttk.Label(att, text=name, font=bold).grid(row=row, column=0, sticky="w", padx=6)
-            self.att_vars[field] = value_label(att, row, 1)
-            ttk.Label(att, text=unit).grid(row=row, column=2, sticky="w")
-        self.att_stream = stream_label(att, 6, 3)
-
-        # reaction wheels
-        rw = ttk.LabelFrame(self.root, text="Reaction wheels (SubscribeRWTele, SetRWTorque)", padding=6)
-        rw.grid(row=0, column=1, sticky="nsew", padx=8, pady=4)
-        for column, head in enumerate(("Motor", "RPM", "Power (W)", "Vin (V)", f"Torque (Nm, +-{MAX_TORQUE_NM})")):
-            ttk.Label(rw, text=head, font=bold).grid(row=0, column=column, padx=6)
-        self.rw_vars, self.torque_vars = [], []
-        for k in range(4):
-            ttk.Label(rw, text=f"RW{k + 1}").grid(row=k + 1, column=0, padx=6)
-            self.rw_vars.append([value_label(rw, k + 1, column) for column in (1, 2, 3)])
-            torque = tk.StringVar(value="0.0")
-            ttk.Entry(rw, textvariable=torque, width=8).grid(row=k + 1, column=4, padx=4, pady=2)
-            self.torque_vars.append(torque)
-        torque_buttons = ttk.Frame(rw)
-        torque_buttons.grid(row=5, column=0, columnspan=5, sticky="e", pady=(4, 0))
-        ttk.Button(torque_buttons, text="Set torque", command=self.on_set_torque).pack(side="left", padx=2)
-        ttk.Button(torque_buttons, text="Zero torque", command=self.on_zero_torque).pack(side="left", padx=2)
-        self.rw_stream = stream_label(rw, 6, 5)
-
-        # masses: positions and the commands
-        mass = ttk.LabelFrame(self.root, text="Masses (SubscribeMassDist, SetMassPosition, SetMassRelative, MassGoHome)",
-                              padding=6)
-        mass.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=8, pady=4)
-        heads = ("Servo", "Position (m)", "Speed (RPM)", "Acc", "Absolute (m)", "", "Relative (m)", "", "")
-        for column, head in enumerate(heads):
-            ttk.Label(mass, text=head, font=bold).grid(row=0, column=column, padx=6)
-        self.mass_vars, self.speed_vars, self.acc_vars, self.abs_vars, self.rel_vars = [], [], [], [], []
-        for k in range(4):
-            row = k + 1
-            ttk.Label(mass, text=f"M{k + 1}").grid(row=row, column=0, padx=6)
-            self.mass_vars.append(value_label(mass, row, 1))
-            entries = [tk.StringVar(value=v) for v in (str(DEFAULT_SPEED), "255", "0.0", "0.01")]
-            for column, var in zip((2, 3, 4, 6), entries):
-                ttk.Entry(mass, textvariable=var, width=8).grid(row=row, column=column, padx=4, pady=2)
-            ttk.Button(mass, text="Go to", command=lambda i=k: self.on_abs(i)).grid(row=row, column=5, padx=2)
-            ttk.Button(mass, text="Move", command=lambda i=k: self.on_rel(i)).grid(row=row, column=7, padx=2)
-            ttk.Button(mass, text="Stop", command=lambda i=k: self.on_stop(i)).grid(row=row, column=8, padx=2)
-            for store, var in zip((self.speed_vars, self.acc_vars, self.abs_vars, self.rel_vars), entries):
-                store.append(var)
-        bottom = ttk.Frame(mass)
-        bottom.grid(row=5, column=0, columnspan=len(heads), sticky="ew", pady=(6, 0))
-        tk.Button(bottom, text="STOP ALL (Esc)", bg="#c62828", fg="white", activebackground="#b71c1c",
-                  activeforeground="white", command=self.on_stop_all).pack(side="left", padx=6)
-        ttk.Button(bottom, text="Home all", command=self.on_home_all).pack(side="left", padx=6)
-        self.root.bind("<Escape>", lambda event: self.on_stop_all())
-        self.mass_stream = tk.StringVar(value="connecting")
-        ttk.Label(bottom, textvariable=self.mass_stream, foreground="gray").pack(side="left", padx=6)
-
-        self.status = tk.StringVar(value=f"Node at {host}")
-        ttk.Label(self.root, textvariable=self.status, padding=8).grid(row=2, column=0, columnspan=2, sticky="w")
-
-        for topic in TOPICS:
-            threading.Thread(target=self._listen, args=(topic,), daemon=True).start()
-        self.root.after(self.PERIOD_MS, self.tick)
-
-    # streams, one thread each
-
-    def _listen(self, topic):
-        method, request = TOPICS[topic]
-        while self.running:
-            stream = getattr(self.stub, method)(request())
-            self.streams[topic] = stream
-            try:
-                for msg in stream:
-                    with self.lock:
-                        self.latest[topic] = (time.time_ns(), msg)
-                        self.counts[topic] += 1
-                        self.errors[topic] = None
-            except grpc.RpcError as error:
-                if not self.running:
-                    return
-                with self.lock:
-                    self.errors[topic] = error.code().name
-            time.sleep(1.0)  # the node is gone or restarting, try again
-
-    # commands, one thread each
-
-    def _command(self, text, method, request):
-        def run():
-            try:
-                getattr(self.stub, method)(request, timeout=2.0)
-            except grpc.RpcError as error:
-                self.results.put(f"{text}: refused, {error.code().name}: {error.details()}")
-            else:
-                self.results.put(f"{text}: sent")
-
-        self.status.set(f"{text} ...")
-        threading.Thread(target=run, daemon=True).start()
-
-    def _move_values(self, k, dist_var, what):
-        """(dist, speed, acc) from row k, None and a status message if one is not a number"""
-        try:
-            dist = float(dist_var.get())
-            speed = int(self.speed_vars[k].get())
-            acc = int(self.acc_vars[k].get())
-        except ValueError:
-            self.status.set(f"M{k + 1}: {what}, speed and acc must be numbers (speed and acc whole)")
-            return None
-        if speed < 0 or acc < 0:
-            self.status.set(f"M{k + 1}: speed and acc must not be negative")
-            return None
-        return dist, speed, acc
-
-    def on_abs(self, k):
-        values = self._move_values(k, self.abs_vars[k], "absolute position")
-        if values:
-            dist, speed, acc = values
-            self._command(f"M{k + 1} go to {dist:g} m at {speed} RPM", "SetMassPosition",
-                          hardware_pb2.MassPositionCommand(motor_id=k + 1, position=dist, speed=speed, acc=acc))
-
-    def on_rel(self, k):
-        values = self._move_values(k, self.rel_vars[k], "relative distance")
-        if values:
-            dist, speed, acc = values
-            self._command(f"M{k + 1} move {dist:+g} m at {speed} RPM", "SetMassRelative",
-                          hardware_pb2.MassRelativeCommand(motor_id=k + 1, distance=dist, speed=speed, acc=acc))
-
-    def on_stop(self, k):
-        try:
-            acc = int(self.acc_vars[k].get())
-        except ValueError:
-            acc = 0  # a stop is never refused for a bad entry, 0 stops at once
-        acc = acc if 0 <= acc <= 255 else 0
-        self._command(f"M{k + 1} stop (acc {acc})", "MassStop",
-                      hardware_pb2.MassStopCommand(motor_id=k + 1, acc=acc))
-
-    def on_stop_all(self):
-        """No question first, all 4 stop at once"""
-        self._command("STOP ALL", "MassStop", hardware_pb2.MassStopCommand())
-
-    def on_set_torque(self):
-        try:
-            torques = [float(var.get()) for var in self.torque_vars]
-        except ValueError:
-            self.status.set("Torques must be numbers (Nm)")
-            return
-        fields = {f"torque_motor{i}": t for i, t in enumerate(torques, 1)}
-        command = hardware_pb2.RWTorqueCommand(**fields)
-        self.torque_command = command if any(torques) else None
-        self._command("Torque " + " ".join(f"{t:+g}" for t in torques) + " Nm", "SetRWTorque", command)
-
-    def on_zero_torque(self):
-        for var in self.torque_vars:
-            var.set("0.0")
-        # ponytail: a resend already on the way can land after this 0, the
-        # node's watchdog zeroes it 0.2 s later
-        self.torque_command = None
-        self._command("Zero torque", "SetRWTorque", hardware_pb2.RWTorqueCommand())
-
-    def _resend_torque(self):
-        """The torque of Set torque again, once per tick, stops at the first refusal"""
-        command = self.torque_command
-        if command is None:
-            return
-
-        def done(future):
-            if future.exception() is not None and self.torque_command is command:
-                self.torque_command = None
-                self.results.put(f"Torque not sent again, {future.exception().code().name}: "
-                                 "the node sets 0 Nm after 0.2 s")
-
-        self.stub.SetRWTorque.future(command, timeout=1.0).add_done_callback(done)
-
-    def on_home_all(self):
-        if self.messagebox.askyesno("Home all", "Send all 4 masses home?", parent=self.root):
-            self._command("Home all", "MassGoHome", hardware_pb2.MassGoHomeCommand())
-
-    # window
-
-    @staticmethod
-    def _fmt(value, spec):
-        return "---" if math.isnan(value) else format(value, spec)
-
-    def _stream_text(self, topic, entry, error, age_name):
-        if error is not None:
-            return f"{error}, retrying" if error != "connecting" else "connecting"
-        arrival_ns, msg = entry
-        age_ms = (arrival_ns - msg.header.stamp.ToNanoseconds()) / 1e6
-        return f"{self.rates[topic]:5.0f} Hz   seq {msg.header.seq}   {age_name} {age_ms:6.1f} ms"
-
-    def tick(self):
-        self._resend_torque()
-        with self.lock:
-            latest, counts, errors = dict(self.latest), dict(self.counts), dict(self.errors)
-        now = time.monotonic()
-        if now - self.rate_time >= 1.0:
-            for topic in TOPICS:
-                self.rates[topic] = (counts[topic] - self.rate_counts[topic]) / (now - self.rate_time)
-            self.rate_counts, self.rate_time = counts, now
-
-        if latest["attitude"] is not None:
-            msg = latest["attitude"][1]
-            for field, var in self.att_vars.items():
-                var.set(self._fmt(math.degrees(getattr(msg, field)), "10.3f"))
-            self.att_stream.set(self._stream_text("attitude", latest["attitude"], errors["attitude"], "latency"))
-        else:
-            self.att_stream.set(errors["attitude"] or "connecting")
-
-        if latest["rwtele"] is not None:
-            msg = latest["rwtele"][1]
-            for motor, row in zip(msg.motors, self.rw_vars):
-                for var, value, spec in zip(row, (motor.rpm, motor.power, motor.vin), ("10.1f", "9.2f", "8.2f")):
-                    var.set(self._fmt(value, spec))
-            self.rw_stream.set(self._stream_text("rwtele", latest["rwtele"], errors["rwtele"], "age"))
-        else:
-            self.rw_stream.set(errors["rwtele"] or "connecting")
-
-        if latest["massdist"] is not None:
-            msg = latest["massdist"][1]
-            positions = (msg.dist_one, msg.dist_two, msg.dist_three, msg.dist_four)
-            for var, position in zip(self.mass_vars, positions):
-                var.set(self._fmt(position, "10.4f"))
-            self.mass_stream.set(self._stream_text("massdist", latest["massdist"], errors["massdist"], "age"))
-        else:
-            self.mass_stream.set(errors["massdist"] or "connecting")
-
-        while True:
-            try:
-                self.status.set(self.results.get_nowait())
-            except queue.Empty:
-                break
-        self.root.after(self.PERIOD_MS, self.tick)
-
-    def run(self):
-        self.root.mainloop()
-
-    def close(self):
-        self.running = False
-        for stream in list(self.streams.values()):
-            stream.cancel()
-        self.channel.close()
-        self.root.destroy()
-
-
 def start_mock_node():
     """The real InterfaceNode and gRPC server in this process, on the fake
-    drivers of the unit tests, with moving values. For --ui --mock.
+    drivers of the unit tests, with moving values. For tests/test_ui_node.py --mock.
 
     Returns:
         tuple: (node, server, host)
@@ -1583,16 +1280,7 @@ def _seconds_after(flag):
 
 
 if __name__ == "__main__":
-    if UI_MODE and MOCK_MODE:
-        mock_node, mock_server, mock_host = start_mock_node()
-        try:
-            NodeUI(mock_host, "Hardware node (mock)").run()
-        finally:
-            mock_server.stop(0.5)
-            mock_node.close()
-    elif UI_MODE:
-        NodeUI(HOST).run()
-    elif SET_MASS_MODE:
+    if SET_MASS_MODE:
         motor, position, speed = _mass_args("--set-mass", 2)
         mass_command(HOST, "SetMassPosition", hardware_pb2.MassPositionCommand(
             motor_id=int(motor), position=float(position), speed=int(speed)))

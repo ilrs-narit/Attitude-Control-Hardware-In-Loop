@@ -17,14 +17,18 @@ publishes it over gRPC at 200 Hz, like a ROS 2 node, see [Hardware node](#hardwa
 interface_package/
 ├── pyproject.toml              # pip install -e makes hil_interface importable
 ├── requirements.txt
-├── proto/hardware.proto        # gRPC messages and service of the node
+├── proto/hardware.proto        # gRPC messages and service of the hardware node
+├── proto/rw_control.proto      # gRPC messages and service of the RW control node
 ├── src/hil_interface/
 │   ├── drivers/                # one module per device, no app logic
 │   ├── grpc_gen/               # generated from proto/, do not edit
 │   ├── node.py                 # Timer and Topic, shared by every node of the rig
-│   └── hardware_node.py        # the gRPC hardware node, uses the drivers
+│   ├── hardware_node.py        # the gRPC hardware node, uses the drivers
+│   ├── reaction_wheel_control.py  # ReactionWheelControl: PD, LQR, MPC, wheel allocation
+│   ├── rw_control_node.py      # the RW control node, a client of the hardware node
+│   └── ui_node.py              # the UI node window, a client of both nodes
 ├── tools/                      # bench_timing.py, driver timing benchmark
-└── tests/                      # one test file per driver + test_node.py + test_hardware_node.py
+└── tests/                      # one test file per driver and per node
 ```
 
 The drivers never import the node, only the node imports the drivers.
@@ -39,7 +43,7 @@ Tested on Ubuntu 24.04 with Python 3.12.
 sudo apt install python3-venv python3-tk git
 ```
 
-`python3-tk` is only needed for the test UIs (`--ui`).
+`python3-tk` is only needed for the UI node and the test UIs (`--ui`).
 
 ### Python packages
 
@@ -314,23 +318,40 @@ python tests/test_hardware_node.py --rw-torque 0.01 0 0 -0.01   # Nm per wheel, 
 python tests/test_hardware_node.py --rw-torque 0 0 0 0          # stop
 ```
 
-### Node UI
+### UI node
+
+`ui_node.py` is the UI node of the system diagram. It runs on any machine
+that reaches the rig, needs only `python3-tk`, `grpcio` and `protobuf`, and
+connects to the hardware node (port 50051) and the RW control node (port 50052):
 
 ```bash
-python tests/test_hardware_node.py --ui          # the running node, the buttons move the servos
-python tests/test_hardware_node.py --ui --mock   # no hardware: the node runs on fake drivers in the UI process
+python -m hil_interface.ui_node                        # nodes on this machine
+python -m hil_interface.ui_node --host 192.168.68.65   # nodes on the rig
+python tests/test_ui_node.py --mock                    # no hardware: both nodes on fake drivers in the UI process
 ```
 
-One window with everything the node publishes, refreshed at 20 Hz: attitude
-(deg, deg/s), reaction wheel rpm, power and voltage, and the 4 mass positions,
-each with its rate, `seq` and latency or age. Each mass row has speed and acc,
-**Go to** (`SetMassPosition`), **Move** (`SetMassRelative`) and **Stop**
-(`MassStop`, with the row's acc). **STOP ALL** or the Esc key stops all 4 at
-once without asking, **Home all** (`MassGoHome`) asks first. The wheel panel
-has a torque entry per wheel (Nm), **Set torque** sends all 4 (`SetRWTorque`)
-and **Zero torque** sends 0 to all 4. The node checks the values, a refused command shows
-its reason in the status line. If the node stops, the streams retry once a
-second. `--host` works here too.
+One window, refreshed at 20 Hz:
+
+- **Telemetry (#9):** attitude (deg, deg/s), reaction wheel rpm, power and
+  voltage, the 4 mass positions, each with its rate, `seq` and latency or age.
+  From another machine the latency includes the clock offset to the rig.
+- **Masses (#10):** each row has speed and acc, **Go to** (`SetMassPosition`),
+  **Move** (`SetMassRelative`) and **Stop** (`MassStop`, with the row's acc).
+  **Home all** (`MassGoHome`) asks first.
+- **Mode:** Idle, RW or AMB (AMB waits for its node). Hover and Moveto only
+  work in RW mode, and leaving RW mode sends RW Stop first.
+- **RW control (#5, #6):** **Moveto** (roll, pitch, yaw in deg), **Hover**,
+  **RW Stop**, and the status of the running goal: state, holding, goal,
+  body torque, the reason of a Stop. **Set gains** sends the PD gains
+  (`SetPDGains`).
+
+**STOP ALL** or the Esc key stops the 4 masses and the wheels at once without
+asking. The UI never sets wheel torques itself: only the RW control node does.
+Closing the window cancels the goal stream, which stops the wheels. The RW
+control node pings the UI every second, so a UI that is gone without closing
+(WiFi lost) also stops the wheels, within about 2 s. The nodes check the
+values, a refused command shows its reason in the status line. If the
+hardware node stops, its streams retry once a second.
 
 ### Changing the proto
 
@@ -366,7 +387,7 @@ hardware, nothing moves. `test_hardware_node.py` runs the real node and gRPC
 server on fake drivers:
 
 ```bash
-python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_modbus.py tests/test_node.py tests/test_hardware_node.py
+python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_modbus.py tests/test_node.py tests/test_hardware_node.py tests/test_rw_control_node.py tests/test_ui_node.py
 ```
 
 Tests and UIs on the real hardware (the `test_hardware_node.py` ones need the
@@ -391,8 +412,8 @@ node running, see [Hardware node](#hardware-node)):
 | `python tests/test_hardware_node.py --mass-home` | sends all 4 servos home through the node (unary `MassGoHome`) |
 | `python tests/test_hardware_node.py --rw-torque 0.01 0 0 0` | sets the 4 wheel torques in Nm through the node (unary `SetRWTorque`, max 0.05) until Ctrl+C, `0 0 0 0` stops |
 | `python tests/test_hardware_node.py --mass-stop` | stops all 4 servos at once through the node (unary `MassStop`, `--mass-stop 2` for one) |
-| `python tests/test_hardware_node.py --ui` | window with every topic live and buttons for the mass commands (**moves the servos**) |
-| `python tests/test_hardware_node.py --ui --mock` | the same window on the node running on fake drivers, no hardware |
+| `python -m hil_interface.ui_node` | the UI node: every topic live, the mass commands and the RW goals (**moves the servos and the wheels**) |
+| `python tests/test_ui_node.py --mock` | the same window on both nodes running on fake drivers, no hardware |
 | `python tests/test_hardware_node.py --hz` | prints the publish rate of both topics once a second, like `ros2 topic hz` |
 
 ## Timing benchmark
@@ -649,7 +670,7 @@ finally:
         stream.cancel()
 ```
 
-To try a client without the hardware, `python tests/test_hardware_node.py --ui --mock`
-runs the node on fake drivers. For a script, start the same mock node in your
+To try a client without the hardware, `python tests/test_ui_node.py --mock`
+runs the nodes on fake drivers. For a script, start the same mock node in your
 script with `start_mock_node()` from `tests/test_hardware_node.py`: it returns
 `(node, server, host)`, use `host` in place of `"localhost:50051"`.

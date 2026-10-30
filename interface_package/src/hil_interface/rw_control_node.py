@@ -47,6 +47,16 @@ RECONNECT_PERIOD = 1.0  # s between tries when the hardware node is not there
 SETTLE_ANGLE = math.radians(1.0)  # rad, attitude error under it counts as settled
 SETTLE_RATE = math.radians(0.5)  # rad/s, body rate under it counts as settled
 SETTLE_TIME = 1.0  # s settled before Holding
+# the server pings every client each second and drops one that does not answer
+# within 1 s: a UI that is gone without closing (WiFi lost, frozen) ends its
+# goal stream, which stops the wheels. Without these the goal keeps running.
+# ping_timeout_ms is the one that closes the connection in grpcio 1.84
+SERVER_OPTIONS = [
+    ("grpc.keepalive_time_ms", 1000),
+    ("grpc.keepalive_timeout_ms", 1000),
+    ("grpc.http2.ping_timeout_ms", 1000),
+    ("grpc.http2.max_pings_without_data", 0),
+]
 
 STOP, HOVER, MOVETO = rw_control_pb2.RW_STOP, rw_control_pb2.RW_HOVER, rw_control_pb2.RW_MOVETO
 
@@ -364,7 +374,7 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
 def main():
     """Runs the node and its gRPC server until Ctrl+C"""
     node = RWControlNode()
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8), options=SERVER_OPTIONS)
     rw_control_pb2_grpc.add_RWControlServiceServicer_to_server(RWControlServicer(node), server)
     server.add_insecure_port(f"[::]:{GRPC_PORT}")
     server.start()
