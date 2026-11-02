@@ -3,6 +3,7 @@ import time
 
 from pyvesc import VESC as _PyVESC
 
+
 class VESC(_PyVESC):
     """pyvesc VESC with a reliable reply read
 
@@ -83,19 +84,21 @@ class VESC(_PyVESC):
                     return response
             return None
 
-class VESCInterface:
 
+class VESCInterface:
     def __init__(self):
         """Reaction wheel interface for the 4 VESCs. Does not touch the
         hardware, call RW_motor_init to open the ports.
         """
         self.Km = 0.00925
-        self.pole_pairs = 7  # motor pole pairs, the VESC reports electrical rpm = rpm * pole_pairs
+        self.pole_pairs = (
+            7  # motor pole pairs, the VESC reports electrical rpm = rpm * pole_pairs
+        )
         self.vesc_one_port = "/dev/vesc_motor1"
         self.vesc_two_port = "/dev/vesc_motor2"
         self.vesc_three_port = "/dev/vesc_motor3"
         self.vesc_four_port = "/dev/vesc_motor4"
-        
+
     def RW_motor_init(self, enabled=(True, True, True, True)):
         """Reaction wheel motor init function, opens the VESC ports.
         If one fails, the ones already opened are closed again.
@@ -192,7 +195,12 @@ class VESCInterface:
             tau_four (float): motor 4 torque command (Nm)
         """
         # torque = Km * I
-        self.current_control(tau_one/self.Km, tau_two/self.Km, tau_three/self.Km, tau_four/self.Km)
+        self.current_control(
+            tau_one / self.Km,
+            tau_two / self.Km,
+            tau_three / self.Km,
+            tau_four / self.Km,
+        )
 
     def feedback(self):
         """Reaction wheel feedback reader function
@@ -215,8 +223,8 @@ class VESCInterface:
                     "rpm": measurements.rpm / self.pole_pairs,
                     "watt": v_in * current_in,
                     "v_in": v_in,
+                    "I_in": current_in,
                 }
             )
 
         return feedback
-    
