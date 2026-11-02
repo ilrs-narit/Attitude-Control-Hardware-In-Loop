@@ -94,6 +94,14 @@ u = rwc.MPC_controller(q_c, w_c, q_d, w_d)               # every step
 wheel torques). Each `MPC_controller` call only changes `g = F' x`, solves with
 ProxQP and returns the first 4 torques. A solve takes about 0.4-1.2 ms at N = 20.
 
+To change one wheel's limit later without reformulating (wheel index 0-3, the
+other wheels keep their limits):
+
+```python
+rwc.set_MPC_wheel_limit(1, 0.02, -0.02)   # wheel 1 limited to +-0.02 Nm
+rwc.set_MPC_wheel_limit(3, 0.0, 0.0)      # wheel 3 locked at 0
+```
+
 ### Explicit MPC
 
 ```python
@@ -135,6 +143,7 @@ state up in the tree, so no solver runs on the rig.
 | `LQR_controller(q_c, w_c, q_d, w_d, K)` | 4 wheel torques [Nm] |
 | `MPC_formulation(Q, R, N, u_max=0.05, u_min=-0.05)` | nothing, sets up the QP |
 | `MPC_controller(q_c, w_c, q_d, w_d)` | 4 wheel torques [Nm] |
+| `set_MPC_wheel_limit(wheel, u_max, u_min)` | nothing, changes one wheel's QP bounds |
 | `exMPC_formulation(Q, R, state_max, N=3, u_max=0.05, u_min=-0.05)` | nothing, solves the explicit MPC |
 | `exMPC_controller(q_c, w_c, q_d, w_d)` | 4 wheel torques [Nm] |
 

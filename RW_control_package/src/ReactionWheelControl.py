@@ -1,10 +1,13 @@
 """Attitude control for the reaction wheel rig: PD, LQR, online MPC and explicit MPC."""
+
 import math
-import proxsuite
+
 import control as ct
 import numpy as np
+import proxsuite
 import quaternion
 from pdaqp import MPQP
+
 
 class ReactionWheelControl:
     """Attitude controllers for the 4 reaction wheel pyramid.
@@ -15,7 +18,8 @@ class ReactionWheelControl:
     The body gets the opposite of the motor torque, and the signs in the
     controllers already account for it.
     """
-    def __init__(self, sf = 100):
+
+    def __init__(self, sf=100):
         """Set the rig constants, build the torque mapping and set the default PD gains.
 
         Args:
@@ -26,7 +30,7 @@ class ReactionWheelControl:
         self._Iyy = 2.8885735238
         self._Izz = 4.6605057746
         self._nx = 6
-        self._nu = 4 
+        self._nu = 4
         self.sampling_frequency = sf
         self._map_matrix = self._torque_mapping_cal()
         self._pinv_map_matrix = np.linalg.pinv(self._map_matrix)
@@ -68,7 +72,7 @@ class ReactionWheelControl:
         torque_axis = np.array([T_x, T_y, T_z])
 
         return self._pinv_map_matrix @ torque_axis
-    
+
     def _error_calculation(self, q_c, w_c, q_d, w_d):
         """Attitude and rate error from the current state to the desired state.
 
@@ -85,10 +89,12 @@ class ReactionWheelControl:
         q_e = (q_c.conjugate() * q_d).normalized()
         if q_e.w < 0:
             q_e = -q_e  # q and -q are the same attitude, take the short way
-        w_e = quaternion.rotate_vectors(q_e, np.asarray(w_d, float)) - np.asarray(w_c, float)
+        w_e = quaternion.rotate_vectors(q_e, np.asarray(w_d, float)) - np.asarray(
+            w_c, float
+        )
         return q_e, w_e
-    
-    # === Control system === 
+
+    # === Control system ===
     def PD_gain_setter(self, omega_x, omega_y, omega_z, zeta_x, zeta_y, zeta_z):
         """Set the PD gains from the natural frequency and damping of each axis.
 
@@ -102,14 +108,14 @@ class ReactionWheelControl:
             zeta_x, zeta_y, zeta_z: damping ratio (1 = critically damped).
         """
         self._kp_x = (omega_x**2) * self._Ixx
-        self._kd_x = 2 * zeta_x * omega_x * self._Ixx 
-        
+        self._kd_x = 2 * zeta_x * omega_x * self._Ixx
+
         self._kp_y = (omega_y**2) * self._Iyy
-        self._kd_y = 2 * zeta_y * omega_y * self._Iyy 
+        self._kd_y = 2 * zeta_y * omega_y * self._Iyy
 
         self._kp_z = (omega_z**2) * self._Izz
-        self._kd_z = 2 * zeta_z * omega_z * self._Izz 
-    
+        self._kd_z = 2 * zeta_z * omega_z * self._Izz
+
     def PD_controller(self, q_c, w_c, q_d, w_d):
         """Quaternion PD controller, with the gains from PD_gain_setter.
 
@@ -120,15 +126,15 @@ class ReactionWheelControl:
             The 4 wheel torques [Nm], not limited (the low-level limits them).
         """
         q_e, w_e = self._error_calculation(q_c, w_c, q_d, w_d)
-        
+
         # the motor torque reacts opposite on the body, so both terms are negative
         t_x = -2.0 * (q_e.w * q_e.x * self._kp_x) - (w_e[0] * self._kd_x)
         t_y = -2.0 * (q_e.w * q_e.y * self._kp_y) - (w_e[1] * self._kd_y)
         t_z = -2.0 * (q_e.w * q_e.z * self._kp_z) - (w_e[2] * self._kd_z)
-        
+
         torque_axis = self._inverse_torque_map(t_x, t_y, t_z)
         return torque_axis
-        
+
     def LQR_gain_calculation(self, Q_matrix, R_matrix):
         """Discretize the model and solve the discrete LQR.
 
@@ -150,26 +156,26 @@ class ReactionWheelControl:
         A[2, 5] = 0.5
 
         B = np.zeros([6, 4])
-        B[3, 0] = -np.cos(self._beta)/self._Ixx
-        B[3, 2] = np.cos(self._beta)/self._Ixx
+        B[3, 0] = -np.cos(self._beta) / self._Ixx
+        B[3, 2] = np.cos(self._beta) / self._Ixx
 
-        B[4, 1] = -np.cos(self._beta)/self._Iyy
-        B[4, 3] = np.cos(self._beta)/self._Iyy
+        B[4, 1] = -np.cos(self._beta) / self._Iyy
+        B[4, 3] = np.cos(self._beta) / self._Iyy
 
-        B[5, 0] = np.sin(self._beta)/self._Izz
-        B[5, 1] = np.sin(self._beta)/self._Izz
-        B[5, 2] = np.sin(self._beta)/self._Izz
-        B[5, 3] = np.sin(self._beta)/self._Izz
+        B[5, 0] = np.sin(self._beta) / self._Izz
+        B[5, 1] = np.sin(self._beta) / self._Izz
+        B[5, 2] = np.sin(self._beta) / self._Izz
+        B[5, 3] = np.sin(self._beta) / self._Izz
 
-        sys_c = ct.ss(A, B, np.eye(6), np.zeros((6,4)))
-        sys_d = ct.c2d(sys_c, 1/self.sampling_frequency, method="zoh")
-        
+        sys_c = ct.ss(A, B, np.eye(6), np.zeros((6, 4)))
+        sys_d = ct.c2d(sys_c, 1 / self.sampling_frequency, method="zoh")
+
         Ad = sys_d.A
         Bd = sys_d.B
-        K, P, _ = ct.dlqr(Ad, Bd, Q_matrix, R_matrix)   # P is also the MPC terminal cost
+        K, P, _ = ct.dlqr(Ad, Bd, Q_matrix, R_matrix)  # P is also the MPC terminal cost
 
         return K, P, Ad, Bd
-    
+
     def LQR_controller(self, q_c, w_c, q_d, w_d, lqr_gain):
         """LQR state feedback u = -K x.
 
@@ -183,7 +189,7 @@ class ReactionWheelControl:
         q_e, w_e = self._error_calculation(q_c, w_c, q_d, w_d)
         state = np.concatenate([[q_e.x, q_e.y, q_e.z], w_e])
         return -lqr_gain @ state
-    
+
     def _condensed_matrices(self, Ad, Bd, Q_matrix, R_matrix, P, N):
         """Build the condensed MPC cost over N steps.
 
@@ -201,31 +207,38 @@ class ReactionWheelControl:
             F: 2 * phi' Q_bar gamma, so the linear cost is g = F' x0.
         """
         phi = np.zeros(((N + 1) * self._nx, self._nx))
-        phi[0:self._nx, :] = np.eye(self._nx)
+        phi[0 : self._nx, :] = np.eye(self._nx)
         Apow = np.eye(self._nx)
         for k in range(1, N + 1):
             Apow = Ad @ Apow
-            phi[k * self._nx:(k + 1) * self._nx, :] = Apow
-         
+            phi[k * self._nx : (k + 1) * self._nx, :] = Apow
+
         gamma = np.zeros(((N + 1) * self._nx, N * self._nu))
         for k in range(1, N + 1):
             Ap = np.eye(self._nx)
             for j in range(k):
                 col = k - 1 - j
-                gamma[k * self._nx:(k + 1) * self._nx, col * self._nu:(col + 1) * self._nu] = Ap @ Bd
+                gamma[
+                    k * self._nx : (k + 1) * self._nx,
+                    col * self._nu : (col + 1) * self._nu,
+                ] = Ap @ Bd
                 Ap = Ap @ Ad
 
         Q_bar = np.zeros(((N + 1) * self._nx, (N + 1) * self._nx))
         for k in range(N):
-            Q_bar[k * self._nx:(k + 1) * self._nx, k * self._nx:(k + 1) * self._nx] = Q_matrix
-        Q_bar[N * self._nx:(N + 1) * self._nx, N * self._nx:(N + 1) * self._nx] = P
+            Q_bar[
+                k * self._nx : (k + 1) * self._nx, k * self._nx : (k + 1) * self._nx
+            ] = Q_matrix
+        Q_bar[N * self._nx : (N + 1) * self._nx, N * self._nx : (N + 1) * self._nx] = P
 
         R_bar = np.zeros((N * self._nu, N * self._nu))
         for k in range(N):
-            R_bar[k * self._nu:(k + 1) * self._nu, k * self._nu:(k + 1) * self._nu] = R_matrix
-            
-        H = 2*(np.transpose(gamma) @ Q_bar @ gamma + R_bar)
-        F = 2*np.transpose(phi) @ Q_bar @ gamma
+            R_bar[
+                k * self._nu : (k + 1) * self._nu, k * self._nu : (k + 1) * self._nu
+            ] = R_matrix
+
+        H = 2 * (np.transpose(gamma) @ Q_bar @ gamma + R_bar)
+        F = 2 * np.transpose(phi) @ Q_bar @ gamma
         return H, F
 
     def MPC_formulation(self, Q_matrix, R_matrix, N, u_max=0.05, u_min=-0.05):
@@ -247,11 +260,49 @@ class ReactionWheelControl:
         # ==== QP Formulation ====
         n = N * self._nu
         self._F = F
-        self.QP = proxsuite.proxqp.dense.QP(n, 0, n)    # n variables, 0 equality, n inequality constraints
-        self.QP.init(H, np.zeros(n), None, None,          # H, g (set at each step), no A, b
-                     np.eye(n), u_min * np.ones(n), u_max * np.ones(n))   # u_min <= U <= u_max
+        self._U_min = u_min * np.ones(
+            n
+        )  # current bounds, changed by set_MPC_wheel_limit
+        self._U_max = u_max * np.ones(n)
+        self.QP = proxsuite.proxqp.dense.QP(
+            n, 0, n
+        )  # n variables, 0 equality, n inequality constraints
+        self.QP.init(
+            H,
+            np.zeros(n),
+            None,
+            None,  # H, g (set at each step), no A, b
+            np.eye(n),
+            self._U_min,
+            self._U_max,
+        )  # u_min <= U <= u_max
 
-    def exMPC_formulation(self, Q_matrix, R_matrix, state_max=[], N=3, u_max=0.05, u_min=-0.05):
+    def set_MPC_wheel_limit(self, wheel, u_max, u_min):
+        """Change the torque limit of one wheel without reformulating the MPC.
+
+        The other wheels keep their limits. H and F don't depend on the limits,
+        so only the QP bounds change. Call it after MPC_formulation, between
+        MPC_controller steps.
+
+        Args:
+            wheel: wheel index, 0-3.
+            u_max, u_min: torque limits for that wheel [Nm].
+        """
+        if not hasattr(self, "QP"):
+            raise AttributeError("call MPC_formulation before set_MPC_wheel_limit")
+        if wheel not in range(self._nu):
+            raise ValueError(f"wheel must be 0-{self._nu - 1}")
+        if u_min > u_max:
+            raise ValueError("u_min must be <= u_max")
+
+        # U = [u0_w0..u0_w3, u1_w0..u1_w3, ...], so wheel i sits at i, i+4, i+8, ...
+        self._U_min[wheel :: self._nu] = u_min
+        self._U_max[wheel :: self._nu] = u_max
+        self.QP.update(l=self._U_min, u=self._U_max)
+
+    def exMPC_formulation(
+        self, Q_matrix, R_matrix, state_max=[], N=3, u_max=0.05, u_min=-0.05
+    ):
         """Solve the explicit MPC offline with pdaqp.
 
         Solves the same QP as MPC_formulation for every state in
@@ -274,11 +325,19 @@ class ReactionWheelControl:
         # min 0.5 U'HU + (f + F'theta)'U  s.t.  A U <= b + B theta,  theta = state
         # keep N small (about 1-3), the number of regions grows fast with N
         n = N * self._nu
-        A_in = np.vstack([np.eye(n), -np.eye(n)])                       # U <= u_max, -U <= -u_min
+        A_in = np.vstack([np.eye(n), -np.eye(n)])  # U <= u_max, -U <= -u_min
         b_in = np.concatenate([u_max * np.ones(n), -u_min * np.ones(n)])
-        B_in = np.zeros((2 * n, self._nx))                              # limits don't depend on the state
-        self.mpQP = MPQP(H, np.zeros(n), F.T, A_in, b_in, B_in,
-                         -np.asarray(state_max, float), np.asarray(state_max, float))
+        B_in = np.zeros((2 * n, self._nx))  # limits don't depend on the state
+        self.mpQP = MPQP(
+            H,
+            np.zeros(n),
+            F.T,
+            A_in,
+            b_in,
+            B_in,
+            -np.asarray(state_max, float),
+            np.asarray(state_max, float),
+        )
         self.mpQP.solve()
         self.mpQP_tree = self.mpQP.build_tree()
         self._state_max = np.asarray(state_max, float)
@@ -296,7 +355,7 @@ class ReactionWheelControl:
         state = np.concatenate([[q_e.x, q_e.y, q_e.z], w_e])
         self.QP.update(g=self._F.T @ state)
         self.QP.solve()
-        return self.QP.results.x[:self._nu]    # apply only u0, the first 4 wheel torques
+        return self.QP.results.x[: self._nu]  # apply only u0, the first 4 wheel torques
 
     def exMPC_controller(self, q_c, w_c, q_d, w_d):
         """Look up the explicit MPC for the current state.
@@ -313,6 +372,9 @@ class ReactionWheelControl:
         state = np.concatenate([[q_e.x, q_e.y, q_e.z], w_e])
         # the explicit solution only covers -state_max <= state <= state_max
         state = np.clip(state, -self._state_max, self._state_max)
-        return self.mpQP_tree.evaluate(state)[:self._nu]    # apply only u0, the first 4 wheel torques
-    
+        return self.mpQP_tree.evaluate(state)[
+            : self._nu
+        ]  # apply only u0, the first 4 wheel torques
+
+
 # EOF
