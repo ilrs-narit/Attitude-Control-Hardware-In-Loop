@@ -5,6 +5,7 @@ publishes them at 200 Hz as server streams, and takes unary commands for the
 masses and the wheel torques. Run it from interface_package/:
 
     python -m hil_interface.hardware_node
+    python -m hil_interface.hardware_node --no-rs485   # no RS485 bus: VN-100 yaw, no masses
 
 Threads:
     bus thread (bus_callback)        the RS485 bus: HWT101 + servos, as fast as the bus allows
@@ -17,6 +18,7 @@ it queues the driver call, the owner thread runs it on its next turn, and the
 gRPC worker waits for the result (see InterfaceNode.wait_command).
 """
 
+import argparse
 import math
 import queue
 import time
@@ -57,22 +59,32 @@ class InterfaceNode:
         command queue   the queue both device threads run, see wait_command
     """
 
-    def __init__(self):
+    def __init__(self, rs485=True):
         """Opens the devices and starts the bus thread, the VESC thread and the
         publish timer
+
+        Args:
+            rs485 (bool): False runs without the RS485 bus, to test the wheels
+                before it is there: yaw and z rate come from the VN-100 (yaw 0
+                where the rig points at start), the mass positions are NaN, the mass commands are
+                refused, and there is no bus thread
 
         Raises:
             Exception: a device did not open or the HWT101 did not answer, the
                 devices already opened are closed again
         """
         self.vn = VNInterface()
-        self.rs = RSInterface()
+        self.rs = RSInterface() if rs485 else None
         self.rw = VESCInterface()
 
         self.vn.vn_init()
         self.rw.RW_motor_init()
         try:
-            self.imu = self._read_imu()  # first reading now, so timer_callback always has one
+            # first reading now, so timer_callback always has one
+            self.imu = self._read_imu() if rs485 else None
+            # the VN-100 yaw is a compass heading, Hover would turn the rig to
+            # north: its yaw at start is 0, like the HWT101
+            self.vn_yaw_zero = None if rs485 else self.vn.vn_read()[2]
         except Exception:
             # the VESC heartbeat threads are not daemon threads: left open,
             # python never exits after this error
@@ -100,28 +112,29 @@ class InterfaceNode:
 
         # one thread per bus: the RS485 bus (HWT101 + servos) and the 4 VESC
         # USB ports each have their own reader, the publish timer never waits for them
-        self.bus_timer = Timer(0.0, self.bus_callback)
         self.rw_timer = Timer(PUBLISH_PERIOD, self.rw_callback)  # 4 VESCs in about 3 ms
         self.timer = Timer(PUBLISH_PERIOD, self.timer_callback)
-        self.bus_timer.start()
-        self.rw_timer.start()
-        self.timer.start()
+        self.timers = [self.rw_timer, self.timer]
+        if rs485:
+            self.bus_timer = Timer(0.0, self.bus_callback)
+            self.timers.append(self.bus_timer)
+        for timer in self.timers:
+            timer.start()
 
     # ---- life cycle ----
 
     def is_alive(self):
         """
         Returns:
-            bool: all 3 threads run, False once one stopped on an error
+            bool: all threads run, False once one stopped on an error
         """
-        return self.timer.is_alive() and self.bus_timer.is_alive() and self.rw_timer.is_alive()
+        return all(timer.is_alive() for timer in self.timers)
 
     def close(self):
-        """Stops the 3 threads, sets the wheels to 0 A and closes the devices"""
-        timers = (self.timer, self.bus_timer, self.rw_timer)
-        for timer in timers:
+        """Stops the threads, sets the wheels to 0 A and closes the devices"""
+        for timer in self.timers:
             timer.cancel()
-        for timer in timers:
+        for timer in self.timers:
             timer.thread.join(timeout=1.0)
         self.rw.motor_close()  # 0 A, closes the ports and stops the heartbeat threads
         self.vn.vn_close()
@@ -215,11 +228,15 @@ class InterfaceNode:
                 instead of publishing old yaw
         """
         stamp_ns = time.time_ns()
-        roll, pitch, _ = self.vn.vn_read()  # rad, yaw comes from the HWT101
-        x_rate, y_rate, _ = self.vn.vn_read_rate()  # rad/s
-        z_rate, yaw, imu_time = self.imu
-        if time.monotonic() - imu_time > IMU_TIMEOUT:
-            raise TimeoutError(f"no HWT101 reading for {IMU_TIMEOUT} s, check the RS485 bus")
+        roll, pitch, vn_yaw = self.vn.vn_read()  # rad, yaw comes from the HWT101
+        x_rate, y_rate, vn_z_rate = self.vn.vn_read_rate()  # rad/s
+        if self.rs is None:
+            # no RS485 bus, see __init__, yaw within +-pi from the start heading
+            yaw, z_rate = math.remainder(vn_yaw - self.vn_yaw_zero, math.tau), vn_z_rate
+        else:
+            z_rate, yaw, imu_time = self.imu
+            if time.monotonic() - imu_time > IMU_TIMEOUT:
+                raise TimeoutError(f"no HWT101 reading for {IMU_TIMEOUT} s, check the RS485 bus")
         positions, mass_stamp_ns = self.mass
         rw_feedback, rw_stamp_ns = self.rw_tele
         self.seq += 1
@@ -478,6 +495,8 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
         Returns:
             hardware_pb2.MassCommandReply: stamped when the last command was taken
         """
+        if self.node.rs is None:
+            context.abort(grpc.StatusCode.UNAVAILABLE, "the node runs without the RS485 bus (--no-rs485)")
         pending = [(call[1], self.node.queue_mass_command(*call)) for call in calls]
         failed = []
         for motor_id, future in pending:
@@ -528,7 +547,13 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
 
 def main():
     """Runs the node and the gRPC server until Ctrl+C or a thread stops"""
-    node = InterfaceNode()
+    parser = argparse.ArgumentParser(description="hardware node of the HIL rig")
+    parser.add_argument("--no-rs485", action="store_true",
+                        help="run without the RS485 bus: VN-100 yaw, no mass positions or commands")
+    args = parser.parse_args()
+    node = InterfaceNode(rs485=not args.no_rs485)
+    if args.no_rs485:
+        print("no RS485 bus: yaw and z rate from the VN-100, mass commands refused")
 
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=GRPC_WORKERS))
     hardware_pb2_grpc.add_HardwareServiceServicer_to_server(HardwareServicer(node), server)

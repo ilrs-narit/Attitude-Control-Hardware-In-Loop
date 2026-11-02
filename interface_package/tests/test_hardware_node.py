@@ -572,6 +572,43 @@ class TestStream(ServerTestBase):
             self.assertGreater(len(subscribe(self.host, 0.05)), 0)
 
 
+class TestNoRS485(ServerTestBase):
+    """--no-rs485: the VN-100 and the wheels, no RS485 bus"""
+
+    def start_node(self):
+        node = InterfaceNode(rs485=False)
+        self.addCleanup(node.close)
+        return node
+
+    def test_runs_without_the_bus_on_the_vn100_yaw(self):
+        time.sleep(hardware_node.IMU_TIMEOUT * 2)  # with the bus, no HWT101 for this long stops the node
+        self.assertTrue(self.node.is_alive())
+        hardware_node.RSInterface.assert_not_called()
+        _, msg = subscribe(self.host, 0.1, "attitude")[-1]
+        self.assertEqual((msg.roll, msg.pitch, msg.yaw), (0.1, 0.2, 0.0))  # VN yaw 9.9 at start is 0
+        self.assertEqual((msg.x_rate, msg.y_rate, msg.z_rate), (0.3, 0.4, 9.9))
+
+    def test_yaw_counts_from_the_start_heading_within_pi(self):
+        self.vn.angles[2] = 9.9 + 0.5
+        _, msg = subscribe(self.host, 0.1, "attitude")[-1]
+        self.assertAlmostEqual(msg.yaw, 0.5)
+        self.vn.angles[2] = 9.9 - 4.0  # 4 rad back is 2.28 rad ahead
+        _, msg = subscribe(self.host, 0.1, "attitude")[-1]
+        self.assertAlmostEqual(msg.yaw, math.tau - 4.0)
+
+    def test_masses_are_nan_and_their_commands_refused(self):
+        _, msg = subscribe(self.host, 0.1, "massdist")[-1]
+        self.assertTrue(math.isnan(msg.dist_one))
+        with grpc.insecure_channel(self.host) as channel:
+            stub = hardware_pb2_grpc.HardwareServiceStub(channel)
+            with self.assertRaises(grpc.RpcError) as caught:
+                stub.MassStop(hardware_pb2.MassStopCommand(), timeout=1.0)
+            self.assertEqual(caught.exception.code(), grpc.StatusCode.UNAVAILABLE)
+            self.assertIn("--no-rs485", caught.exception.details())
+            stub.SetRWTorque(hardware_pb2.RWTorqueCommand(torque_motor1=0.01), timeout=1.0)
+        self.assertEqual(self.rw.torques, [(0.01, 0.0, 0.0, 0.0)])
+
+
 class TestMassCommands(ServerTestBase):
     """The unary SetMassPosition, SetMassRelative and MassGoHome over the real gRPC server"""
 
