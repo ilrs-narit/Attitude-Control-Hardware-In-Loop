@@ -83,17 +83,9 @@ try:
 except Exception:
     sys.modules["pyvesc"] = types.SimpleNamespace(VESC=type("VESC", (), {}))
 try:
-    import minimalmodbus  # noqa: F401
     import serial  # noqa: F401
 except ImportError:
-    sys.modules["minimalmodbus"] = types.SimpleNamespace(
-        MODE_RTU="rtu",
-        NoResponseError=type("NoResponseError", (IOError,), {}),
-        InvalidResponseError=type("InvalidResponseError", (IOError,), {}),
-        Instrument=mock.MagicMock(),
-        _latest_read_times={},
-    )
-    sys.modules["serial"] = types.SimpleNamespace(PARITY_NONE="N")
+    sys.modules["serial"] = types.SimpleNamespace(Serial=mock.MagicMock())
 
 from concurrent import futures  # noqa: E402
 
@@ -106,7 +98,7 @@ from hil_interface.hardware_node import (  # noqa: E402
     HardwareServicer,
     InterfaceNode,
 )
-from hil_interface.drivers.rs_interface import MAX_DIST_M, MODBUS_ERRORS  # noqa: E402
+from hil_interface.drivers.rs_interface import MAX_DIST_M, BUS_ERRORS  # noqa: E402
 from hil_interface.grpc_gen import hardware_pb2, hardware_pb2_grpc  # noqa: E402
 
 # per topic: the stub method name and its request message
@@ -215,7 +207,7 @@ class FakeRS:
         self._transaction("imu")
         if self.imu_dead or self.imu_fails > 0:
             self.imu_fails = max(0, self.imu_fails - 1)
-            raise MODBUS_ERRORS[0]("no answer from the IMU")
+            raise BUS_ERRORS[0]("no answer from the IMU")
         self.yaw_deg += self.yaw_step
         return [self.yaw_rate_deg, self.yaw_deg]
 
@@ -227,7 +219,7 @@ class FakeRS:
         self._transaction(("move", move[1]))
         if self.move_fails > 0:
             self.move_fails -= 1
-            raise MODBUS_ERRORS[0]("no answer from the servo")
+            raise BUS_ERRORS[0]("no answer from the servo")
         self.moves.append(move)
         kind, index = move[0], move[1] - 1  # the mass gets there at once
         if kind == "abs":
@@ -422,13 +414,13 @@ class TestInterfaceNode(NodeTestBase):
 
     def test_dead_bus_at_start_fails_at_once(self):
         self.rs.imu_dead = True
-        with self.assertRaises(MODBUS_ERRORS):
+        with self.assertRaises(BUS_ERRORS):
             InterfaceNode()
 
     def test_dead_bus_at_start_closes_the_vescs(self):
         # the VESC heartbeat threads are not daemon threads, left open python never exits
         self.rs.imu_dead = True
-        with self.assertRaises(MODBUS_ERRORS):
+        with self.assertRaises(BUS_ERRORS):
             InterfaceNode()
         self.assertTrue(self.rw.closed)
         self.assertTrue(self.vn.closed)
@@ -690,14 +682,14 @@ class TestMassCommands(ServerTestBase):
         with self.assertRaises(grpc.RpcError) as caught:
             self.mass_stop()
         self.assertEqual(caught.exception.code(), grpc.StatusCode.UNAVAILABLE)
-        self.assertEqual(caught.exception.details(), "servo [1] did not answer, the others stopped")
+        self.assertEqual(caught.exception.details(), "servo [1] failed (no answer from the servo), the others stopped")
         self.assertEqual([move[1] for move in self.rs.moves], [2, 2, 3, 3, 4, 4])
 
     def test_stop_one_servo_without_answer_names_only_it(self):
         self.rs.move_fails = 1
         with self.assertRaises(grpc.RpcError) as caught:
             self.mass_stop(motor_id=2)
-        self.assertEqual(caught.exception.details(), "servo [2] did not answer")
+        self.assertEqual(caught.exception.details(), "servo [2] failed (no answer from the servo)")
 
     def test_stop_does_not_move_the_mass(self):
         self.set_mass(motor_id=1, position=0.2)
@@ -1303,7 +1295,7 @@ def start_mock_node():
     rs.yaw_step = 0.05  # deg per HWT101 read
     for name, fake in (("VNInterface", vn), ("RSInterface", rs), ("VESCInterface", rw)):
         mock.patch.object(hardware_node, name, return_value=fake).start()
-    # starting Tk in this process holds the GIL about 110 ms, the fake bus
+    # starting the UI window in this process holds the GIL over 100 ms, the fake bus
     # thread misses the 0.1 s HWT101 timeout and the node stops
     mock.patch.object(hardware_node, "IMU_TIMEOUT", 1.0).start()
     node = InterfaceNode()

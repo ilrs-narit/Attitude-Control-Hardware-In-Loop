@@ -1,0 +1,46 @@
+syntax = "proto3";
+package hil.amb_control.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message Header {
+    google.protobuf.Timestamp stamp = 1;   // when the status was made
+    uint64 seq = 2;                        // +1 per status, 10 per s
+}
+
+enum AMBState {
+    AMB_STOP = 0;      // masses stopped, nothing is sent to them
+    AMB_BALANCE = 1;   // the LQI moves the masses to hold the roll, pitch setpoint
+}
+
+message AMBGoal {
+    double roll = 1;    // rad, the roll to hold, 0 for level
+    double pitch = 2;   // rad, the pitch to hold
+}
+
+message AMBStatus {
+    Header header = 1;
+    AMBState state = 2;
+    string reason = 3;           // why the state is AMB_STOP: "Stop command", "goal stream closed" or the fault
+    uint64 goal = 4;             // +1 per Execute, the goal this status belongs to
+    uint64 cycle = 5;            // LQI steps of this goal, one per 3.25 s
+    bool tracking = 6;           // false: a mass was too far from its target, the last step held the targets
+    double roll_est = 7;         // rad, Kalman estimate of the last step
+    double pitch_est = 8;        // rad
+    repeated double targets = 9; // m, the 4 mass targets of the last step, empty before the first
+    bool centering = 10;         // true: the masses go to 0.20 m first, the LQI starts when they are there
+}
+
+message AMBStopRequest {}
+
+service AMBControlService {
+    // runs one goal and streams its status at 10 Hz. With a mass under 0.05 m
+    // from its zero, all 4 go to 0.20 m first (centering). The stream ends after
+    // the status that went to AMB_STOP (Stop, a fault), or when a new Execute
+    // replaces it. Cancelling the stream stops the masses. Refused with
+    // FAILED_PRECONDITION when a fault is already there
+    rpc Execute(AMBGoal) returns (stream AMBStatus);
+
+    // stops the masses once, then nothing more is sent until the next goal
+    rpc Stop(AMBStopRequest) returns (AMBStatus);
+}

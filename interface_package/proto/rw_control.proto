@@ -12,13 +12,18 @@ enum RWState {
     RW_STOP = 0;     // wheel torques 0, the wheels coast
     RW_HOVER = 1;    // drives to roll, pitch, yaw 0 and keeps it
     RW_MOVETO = 2;   // drives to the goal setpoint and keeps it
+    RW_MANUAL = 3;   // the 4 goal wheel torques, sent as they are, no controller
 }
 
 message RWGoal {
-    RWState state = 1;   // RW_HOVER or RW_MOVETO, RW_STOP is refused: use Stop
+    RWState state = 1;   // RW_HOVER, RW_MOVETO or RW_MANUAL, RW_STOP is refused: use Stop
     double roll = 2;     // rad, RW_MOVETO only
     double pitch = 3;    // rad, RW_MOVETO only
     double yaw = 4;      // rad, RW_MOVETO only
+    double torque_motor1 = 5;   // Nm, RW_MANUAL only, reaction wheel 1, within +-0.05
+    double torque_motor2 = 6;   // Nm, RW_MANUAL only, reaction wheel 2, within +-0.05
+    double torque_motor3 = 7;   // Nm, RW_MANUAL only, reaction wheel 3, within +-0.05
+    double torque_motor4 = 8;   // Nm, RW_MANUAL only, reaction wheel 4, within +-0.05
 }
 
 message RWStatus {

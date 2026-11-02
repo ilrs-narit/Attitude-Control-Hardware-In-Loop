@@ -1,0 +1,7 @@
+# the UI node only (hil-ui, or python -m hil_interface.ui_node): a machine
+# that only shows the GUI needs none of the hardware or control libraries
+grpcio==1.84.0
+protobuf==7.36.2
+PySide6==6.12.0
+pyqtgraph==0.14.0
+numpy==2.5.4

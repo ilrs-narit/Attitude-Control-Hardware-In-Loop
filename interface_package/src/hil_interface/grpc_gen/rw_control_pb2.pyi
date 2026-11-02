@@ -14,9 +14,11 @@ class RWState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     RW_STOP: _ClassVar[RWState]
     RW_HOVER: _ClassVar[RWState]
     RW_MOVETO: _ClassVar[RWState]
+    RW_MANUAL: _ClassVar[RWState]
 RW_STOP: RWState
 RW_HOVER: RWState
 RW_MOVETO: RWState
+RW_MANUAL: RWState
 
 class Header(_message.Message):
     __slots__ = ("stamp", "seq")
@@ -27,16 +29,24 @@ class Header(_message.Message):
     def __init__(self, stamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., seq: _Optional[int] = ...) -> None: ...
 
 class RWGoal(_message.Message):
-    __slots__ = ("state", "roll", "pitch", "yaw")
+    __slots__ = ("state", "roll", "pitch", "yaw", "torque_motor1", "torque_motor2", "torque_motor3", "torque_motor4")
     STATE_FIELD_NUMBER: _ClassVar[int]
     ROLL_FIELD_NUMBER: _ClassVar[int]
     PITCH_FIELD_NUMBER: _ClassVar[int]
     YAW_FIELD_NUMBER: _ClassVar[int]
+    TORQUE_MOTOR1_FIELD_NUMBER: _ClassVar[int]
+    TORQUE_MOTOR2_FIELD_NUMBER: _ClassVar[int]
+    TORQUE_MOTOR3_FIELD_NUMBER: _ClassVar[int]
+    TORQUE_MOTOR4_FIELD_NUMBER: _ClassVar[int]
     state: RWState
     roll: float
     pitch: float
     yaw: float
-    def __init__(self, state: _Optional[_Union[RWState, str]] = ..., roll: _Optional[float] = ..., pitch: _Optional[float] = ..., yaw: _Optional[float] = ...) -> None: ...
+    torque_motor1: float
+    torque_motor2: float
+    torque_motor3: float
+    torque_motor4: float
+    def __init__(self, state: _Optional[_Union[RWState, str]] = ..., roll: _Optional[float] = ..., pitch: _Optional[float] = ..., yaw: _Optional[float] = ..., torque_motor1: _Optional[float] = ..., torque_motor2: _Optional[float] = ..., torque_motor3: _Optional[float] = ..., torque_motor4: _Optional[float] = ...) -> None: ...
 
 class RWStatus(_message.Message):
     __slots__ = ("header", "state", "holding", "torque_x", "torque_y", "torque_z", "reason", "goal")

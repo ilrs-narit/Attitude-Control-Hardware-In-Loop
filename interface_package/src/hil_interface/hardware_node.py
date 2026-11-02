@@ -26,7 +26,7 @@ from concurrent import futures
 
 import grpc
 
-from .drivers.rs_interface import MAX_ACC, MAX_DIST_M, MAX_SPEED, MODBUS_ERRORS, RSInterface
+from .drivers.rs_interface import MAX_ACC, MAX_DIST_M, MAX_SPEED, BUS_ERRORS, RSInterface
 from .drivers.vesc_interface import VESCInterface
 from .drivers.vn_interface import VNInterface
 from .grpc_gen import hardware_pb2, hardware_pb2_grpc
@@ -144,10 +144,10 @@ class InterfaceNode:
     def bus_callback(self):
         """One turn on the RS485 bus: the queued mass commands, the HWT101,
         then the next servo. The only place that uses self.rs."""
-        self._send_commands(self.mass_commands, self.rs, MODBUS_ERRORS)
+        self._send_commands(self.mass_commands, self.rs, BUS_ERRORS)
         try:
             self.imu = self._read_imu()
-        except MODBUS_ERRORS:
+        except BUS_ERRORS:
             pass  # one bad reply, timer_callback stops the node if it lasts IMU_TIMEOUT
 
         position = self.rs.servo_position_read_axis(self.next_servo)  # None: no answer
@@ -316,8 +316,8 @@ class InterfaceNode:
 
         Raises:
             TimeoutError: its thread did not take it within timeout s, nothing was sent
-            minimalmodbus.NoResponseError: the servo did not answer
-            minimalmodbus.InvalidResponseError: the reply is short or broken
+            NoResponseError: the servo did not answer
+            InvalidResponseError: the reply is short or broken, or the servo refused
             Exception: the VESC error, that also stopped the VESC thread
         """
         try:
@@ -506,12 +506,13 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
                 for _, other in pending:
                     other.cancel()  # the bus thread is stuck, none of them may go late
                 context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
-            except MODBUS_ERRORS:
+            except BUS_ERRORS as error:
+                last_error = error
                 if motor_id not in failed:
                     failed.append(motor_id)
         if failed:
             others = "" if len({call[1] for call in calls}) == 1 else f", the others {done}"
-            context.abort(grpc.StatusCode.UNAVAILABLE, f"servo {failed} did not answer{others}")
+            context.abort(grpc.StatusCode.UNAVAILABLE, f"servo {failed} failed ({last_error}){others}")
 
         reply = hardware_pb2.MassCommandReply()
         reply.stamp.FromNanoseconds(stamp_ns)

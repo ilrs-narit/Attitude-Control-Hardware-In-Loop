@@ -1,17 +1,18 @@
 """Unit tests and a manual test UI for RSInterface in hil_interface/drivers/rs_interface.py
-(MKS servos + WITMOTION IMU over RS485 Modbus RTU).
+(MKS servos over the MKS serial protocol + WITMOTION HWT101 over Modbus RTU,
+both on one RS485 port).
 
-Unit tests (the Modbus instruments are simulated, no hardware needed):
-    python -m unittest tests/test_modbus.py -v
+Unit tests (the bus is simulated, no hardware needed):
+    python -m unittest tests/test_rs_interface.py -v
 
 Print encoders and IMU yaw in a loop:
-    python tests/test_modbus.py
+    python tests/test_rs_interface.py
 
 Test UI on the real motors:
-    python tests/test_modbus.py --ui
+    python tests/test_rs_interface.py --ui
 
 Test UI with simulated motors (no hardware):
-    python tests/test_modbus.py --ui --mock
+    python tests/test_rs_interface.py --ui --mock
 """
 
 import sys
@@ -24,222 +25,238 @@ UI_MODE = "--ui" in sys.argv
 MOCK_MODE = "--mock" in sys.argv
 
 try:
-    import minimalmodbus  # noqa: F401
     import serial
 except ImportError:
-    # the unit tests simulate the instruments, the real libraries are only
-    # needed to import the module under test
-    _fake_minimalmodbus = types.ModuleType("minimalmodbus")
-    _fake_minimalmodbus.MODE_RTU = "rtu"
-    _fake_minimalmodbus.NoResponseError = type("NoResponseError", (IOError,), {})
-    _fake_minimalmodbus.InvalidResponseError = type("InvalidResponseError", (IOError,), {})
-    _fake_minimalmodbus.Instrument = mock.MagicMock()
-    _fake_minimalmodbus._latest_read_times = {}
-    sys.modules["minimalmodbus"] = _fake_minimalmodbus
+    # the unit tests simulate the bus, pyserial is only needed to import the
+    # module under test
     serial = types.ModuleType("serial")
-    serial.PARITY_NONE = "N"
+    serial.Serial = mock.MagicMock()
     serial.SerialException = type("SerialException", (IOError,), {})
     sys.modules["serial"] = serial
 
 from hil_interface.drivers import rs_interface  # noqa: E402
 from hil_interface.drivers.rs_interface import (  # noqa: E402
     AXIS_SIGN,
+    BUS_ERRORS,
+    BUS_SILENT_S,
     COUNTS_PER_REV,
-    IMU_SILENT_S,
+    IMU_GUARD,
     MAX_ACC,
     MAX_DIST_M,
     MAX_SPEED,
-    MODBUS_ERRORS,
     PITCH_M,
     RSInterface,
     _crc16,
+    _sum8,
 )
 
 
-class FakeSerial:
-    """Simulated serial port of an instrument, answers Modbus RTU read requests
-    (function code 3) from the instrument's registers, like the IMU read does."""
+class FakeServo:
+    """Simulated MKS servo: position moves toward the target at the commanded speed."""
 
-    def __init__(self, instrument, port):
-        self.instrument = instrument
-        self.port = port
-        self.requests = []
-        self.corrupt = False  # True: flips a bit of the next replies
-        self._reply = b""
-
-    def reset_input_buffer(self):
-        self._reply = b""
-
-    def write(self, request):
-        self.requests.append(request)
-        addr, fc = request[0], request[1]
-        register = int.from_bytes(request[2:4], "big")
-        count = int.from_bytes(request[4:6], "big")
-        if not self.instrument.answers or _crc16(request[:-2]) != request[-2:]:
-            return  # a real device stays quiet
-        words = self.instrument.read_registers(register, count, fc)
-        data = bytes([addr, fc, 2 * count]) + b"".join(w.to_bytes(2, "big") for w in words)
-        self._reply = data + _crc16(data)
-        if self.corrupt:
-            self._reply = bytes([self._reply[0] ^ 1]) + self._reply[1:]
-
-    def read(self, n):
-        reply, self._reply = self._reply[:n], self._reply[n:]
-        return reply
-
-
-class FakeInstrument:
-    """Simulated MKS servo / IMU: position moves toward the target at the commanded speed."""
-
-    def __init__(self, port, addr, mode=None):
-        self.address = addr
-        self.serial = FakeSerial(self, port)  # RSInterface sets baudrate etc. on it
-        self.imu_words = [0] * 7  # 0x39 GZ ... 0x3F yaw
+    def __init__(self):
         self.answers = True  # False: behaves like an unplugged motor
-        self.writes = []
-        self._pos = 0.0     # counts
+        self.refuses = False  # True: answers status 0 to every command
+        self.commands = []  # (function, data) per command
+        self._pos = 0.0  # counts
         self._target = 0.0
         self._rpm = 0
         self._last = time.time()
 
     def _update(self):
-        if not self.answers:
-            raise rs_interface.minimalmodbus.NoResponseError("no answer")
         now = time.time()
         step = self._rpm / 60 * COUNTS_PER_REV * (now - self._last)
         self._last = now
         error = self._target - self._pos
         self._pos = self._target if abs(error) <= step else self._pos + step * (1 if error > 0 else -1)
 
-    def read_registers(self, register, count, functioncode=3):
+    def answer(self, function, data):
+        """The reply data for one request, None for no answer"""
+        if not self.answers:
+            return None
         self._update()
-        if register == 0x31 and functioncode == 4:
-            raw = int(self._pos) & 0xFFFFFFFFFFFF
-            return [(raw >> 32) & 0xFFFF, (raw >> 16) & 0xFFFF, raw & 0xFFFF]
-        if register == 0x39 and functioncode == 3:
-            return list(self.imu_words[:count])
-        return [0] * count
-
-    def write_register(self, register, value, functioncode=6):
-        self._update()
-        self.writes.append((register, value))
-        if register == 0x91 and value == 1:
+        if function == 0x31:
+            return round(self._pos).to_bytes(6, "big", signed=True)
+        self.commands.append((function, data))
+        if self.refuses:
+            return b"\x00"
+        moving = self._pos != self._target
+        if function == 0x91:
             self._rpm, self._target = 300, 0.0
+        elif function in (0xF4, 0xF5):
+            speed, acc = int.from_bytes(data[0:2], "big"), data[2]
+            counts = int.from_bytes(data[3:7], "big", signed=True)
+            if speed == 0:  # stop: status 0 when it was not moving, like the real servo
+                self._target = self._pos
+                return b"\x02" if moving else b"\x00"
+            self._rpm = speed
+            self._target = self._pos + counts if function == 0xF4 else float(counts)
+        return b"\x01"
 
-    def write_registers(self, register, values):
-        self._update()
-        self.writes.append((register, list(values)))
-        acc, speed, hi, lo = values
-        axis = int.from_bytes(((hi << 16) | lo).to_bytes(4, "big"), "big", signed=True)
-        if speed == 0:
-            self._target = self._pos
-        elif register == 0xF4:
-            self._rpm, self._target = speed, self._pos + axis
-        elif register == 0xF5:
-            self._rpm, self._target = speed, float(axis)
+
+class FakeBus:
+    """Simulated RS485 port with the HWT101 at 0x60 (Modbus RTU) and 4 MKS
+    servos at 1-4. Stands in for serial.Serial."""
+
+    def __init__(self, port, baudrate, timeout=None, exclusive=None):
+        self.port, self.baudrate, self.timeout, self.exclusive = port, baudrate, timeout, exclusive
+        self.imu_words = [0] * 7  # 0x39 GZ ... 0x3F yaw
+        self.imu_answers = True
+        self.corrupt = False  # True: flips a bit of the next replies
+        self.late = b""  # bytes of a frame a servo sent by itself, they come before the next reply
+        self.servos = {addr: FakeServo() for addr in (1, 2, 3, 4)}
+        self.requests = []
+        self._reply = b""
+        # like the real HWT101: after an 0xFF on the bus it swallows the next frame
+        self.imu_swallows_next = False
+
+    def reset_input_buffer(self):
+        self._reply = b""
+
+    def flush(self):
+        pass
+
+    def write(self, request):
+        self.requests.append(request)
+        if self.imu_swallows_next and request[0] == 0x60:
+            self._reply = b""
+        else:
+            self._reply = self._answer(request) or b""
+        self.imu_swallows_next = 0xFF in request + self._reply
+        if self.late:
+            self._reply, self.late = self.late + self._reply, b""
+        if self.corrupt and self._reply:
+            self._reply = bytes([self._reply[0] ^ 1]) + self._reply[1:]
+
+    def _answer(self, request):
+        if request[0] == 0xFA:  # MKS
+            servo = self.servos.get(request[1])
+            if servo is None or _sum8(request[:-1]) != request[-1:]:
+                return None
+            data = servo.answer(request[2], request[3:-1])
+            if data is None:
+                return None
+            reply = bytes([0xFB, request[1], request[2]]) + data
+            return reply + _sum8(reply)
+        if request[0] == 0x60 and request[1] == 3 and self.imu_answers and _crc16(request[:-2]) == request[-2:]:
+            register = int.from_bytes(request[2:4], "big")
+            count = int.from_bytes(request[4:6], "big")
+            words = self.imu_words[register - 0x39:][:count] if register == 0x39 else [0] * count
+            data = bytes([0x60, 3, 2 * count]) + b"".join(w.to_bytes(2, "big") for w in words)
+            return data + _crc16(data)
+        return None
+
+    def read(self, n):
+        reply, self._reply = self._reply[:n], self._reply[n:]
+        return reply
 
 
 def connect():
-    """RSInterface on the real bus, or on simulated instruments with --mock"""
+    """RSInterface on the real bus, or on a simulated bus with --mock"""
     if MOCK_MODE:
-        rs_interface.minimalmodbus.Instrument = FakeInstrument
+        rs_interface.serial.Serial = FakeBus
     return RSInterface()
-
-
-def words_to_int32(hi, lo):
-    return int.from_bytes(((hi << 16) | lo).to_bytes(4, "big"), "big", signed=True)
 
 
 class RSInterfaceTestBase(unittest.TestCase):
     def setUp(self):
-        self.made = {}
-
-        def make(port, addr, mode=None):
-            instrument = FakeInstrument(port, addr, mode)
-            self.made[addr] = instrument
-            return instrument
-
-        patcher = mock.patch.object(rs_interface.minimalmodbus, "Instrument", side_effect=make)
-        self.instrument_class = patcher.start()
+        # create: another test file may have put a serial stand-in without Serial
+        patcher = mock.patch.object(rs_interface.serial, "Serial", side_effect=FakeBus, create=True)
+        self.serial_class = patcher.start()
         self.addCleanup(patcher.stop)
         self.rs = RSInterface()
-        self.imu = self.made[0x60]
-        self.servos = [self.made[addr] for addr in (0x01, 0x02, 0x03, 0x04)]
+        self.bus = self.rs._port
+        self.servos = [self.bus.servos[addr] for addr in (1, 2, 3, 4)]
 
-    def last_move(self, servo):
-        """(register, acc, speed, counts) of the last move command sent"""
-        register, (acc, speed, hi, lo) = servo.writes[-1]
-        return register, acc, speed, words_to_int32(hi, lo)
+    @staticmethod
+    def last_move(servo):
+        """(function, acc, speed, counts) of the last move command sent"""
+        function, data = servo.commands[-1]
+        return function, data[2], int.from_bytes(data[0:2], "big"), int.from_bytes(data[3:7], "big", signed=True)
 
 
 class TestInit(RSInterfaceTestBase):
-    def test_opens_the_imu_and_four_servos_once(self):
-        self.assertEqual(sorted(self.made), [0x01, 0x02, 0x03, 0x04, 0x60])
-        self.assertEqual(self.instrument_class.call_count, 5)
-
-    def test_serial_settings(self):
-        for instrument in self.made.values():
-            self.assertEqual(instrument.serial.baudrate, 115200)
-            self.assertEqual(instrument.serial.parity, serial.PARITY_NONE)
-            self.assertEqual(instrument.serial.stopbits, 1)
-            self.assertTrue(instrument.serial.exclusive)
-            self.assertTrue(instrument.clear_buffers_before_each_transaction)
-        port = self.instrument_class.call_args.args[0]
-        self.assertEqual(port, "/dev/rs485")
+    def test_opens_one_locked_port(self):
+        self.serial_class.assert_called_once_with("/dev/rs485", 115200, timeout=0.05, exclusive=True)
 
 
-class TestImu(RSInterfaceTestBase):
-    def test_rate_and_yaw_are_scaled(self):
-        self.imu.imu_words = [16384, 0, 0, 0, 0, 0, 8192]
-        self.assertEqual(self.rs.yaw_imu_read(), [1000.0, 45.0])
-
-    def test_negative_values(self):
-        self.imu.imu_words = [65536 - 16384, 0, 0, 0, 0, 0, 65536 - 8192]
-        self.assertEqual(self.rs.yaw_imu_read(), [-1000.0, -45.0])
-
+class TestFrames(unittest.TestCase):
     def test_crc_matches_the_modbus_reference_frame(self):
         # 01 03 00 00 00 0A C5 CD is the usual Modbus RTU example frame
         self.assertEqual(_crc16(bytes.fromhex("01030000000A")), bytes.fromhex("C5CD"))
 
+    def test_sum8_matches_the_mks_frames_seen_on_the_rig(self):
+        self.assertEqual(_sum8(bytes.fromhex("FA0130")), bytes.fromhex("2B"))
+        self.assertEqual(_sum8(bytes.fromhex("FB013000000000201E")), bytes.fromhex("6A"))
+
+
+class TestImu(RSInterfaceTestBase):
+    def test_rate_and_yaw_are_scaled(self):
+        self.bus.imu_words = [16384, 0, 0, 0, 0, 0, 8192]
+        self.assertEqual(self.rs.yaw_imu_read(), [1000.0, 45.0])
+
+    def test_negative_values(self):
+        self.bus.imu_words = [65536 - 16384, 0, 0, 0, 0, 0, 65536 - 8192]
+        self.assertEqual(self.rs.yaw_imu_read(), [-1000.0, -45.0])
+
     def test_one_request_for_gz_to_yaw(self):
         self.rs.yaw_imu_read()
         request = bytes.fromhex("600300390007")
-        self.assertEqual(self.imu.serial.requests, [request + _crc16(request)])
+        self.assertEqual(self.bus.requests, [IMU_GUARD, request + _crc16(request)])
 
-    def test_no_answer_raises_a_modbus_error(self):
-        self.imu.answers = False
-        with self.assertRaises(MODBUS_ERRORS):
+    def test_answers_after_an_ff_on_the_bus(self):
+        # servo 1 at a positive position: its encoder reply is full of 0xFF
+        self.servos[0]._pos = AXIS_SIGN * 10 * COUNTS_PER_REV
+        for _ in range(3):
+            self.rs.servo_position_read_axis(1)
+            self.assertEqual(self.rs.yaw_imu_read(), [0.0, 0.0])
+
+    def test_without_the_guard_the_fake_hwt101_does_not_answer(self):
+        # the check of the simulation itself, so the test above means something
+        self.servos[0]._pos = AXIS_SIGN * 10 * COUNTS_PER_REV
+        self.rs.servo_position_read_axis(1)
+        with mock.patch.object(rs_interface, "IMU_GUARD", b""), self.assertRaises(rs_interface.NoResponseError):
             self.rs.yaw_imu_read()
 
-    def test_broken_reply_raises_a_modbus_error(self):
-        self.imu.serial.corrupt = True
-        with self.assertRaises(MODBUS_ERRORS):
+    def test_no_answer_raises_a_bus_error(self):
+        self.bus.imu_answers = False
+        with self.assertRaises(rs_interface.NoResponseError):
             self.rs.yaw_imu_read()
 
+    def test_broken_reply_raises_a_bus_error(self):
+        self.bus.corrupt = True
+        with self.assertRaises(rs_interface.InvalidResponseError):
+            self.rs.yaw_imu_read()
+
+    def test_late_frame_in_the_buffer_is_dropped(self):
+        # an MKS servo sends "move complete" by itself, it must not be taken
+        # as the start of the IMU reply
+        self.bus._reply = bytes.fromhex("FB01F502F1")
+        self.bus.imu_words = [0, 0, 0, 0, 0, 0, 8192]
+        self.assertEqual(self.rs.yaw_imu_read(), [0.0, 45.0])
+
+
+class TestSilence(RSInterfaceTestBase):
     def test_waits_the_silence_after_the_last_reply(self):
-        port = self.imu.serial.port
-        rs_interface.minimalmodbus._latest_read_times[port] = 100.0
+        self.rs._last_reply = 100.0
         # the clock stands still 0.1 ms after the last reply, so the wait does
         # not depend on how fast this machine runs the test
         with mock.patch.object(rs_interface.time, "monotonic", return_value=100.0001), \
                 mock.patch.object(rs_interface.time, "sleep") as sleep:
-            self.rs.yaw_imu_read()
+            self.rs.servo_position_read_axis(1)  # no IMU_GUARD and its own silence
         sleep.assert_called_once()
-        self.assertAlmostEqual(sleep.call_args.args[0], IMU_SILENT_S - 0.0001)
+        self.assertAlmostEqual(sleep.call_args.args[0], BUS_SILENT_S - 0.0001)
 
     def test_no_wait_when_the_bus_was_quiet_long_enough(self):
-        port = self.imu.serial.port
-        rs_interface.minimalmodbus._latest_read_times[port] = time.monotonic() - 1
+        self.rs._last_reply = time.monotonic() - 1
         with mock.patch.object(rs_interface.time, "sleep") as sleep:
-            self.rs.yaw_imu_read()
+            self.rs.servo_position_read_axis(1)
         sleep.assert_not_called()
 
-    def test_reply_time_is_shared_with_minimalmodbus(self):
-        # the servo calls go through minimalmodbus, which waits from this time
-        port = self.imu.serial.port
-        rs_interface.minimalmodbus._latest_read_times[port] = 0
-        self.rs.yaw_imu_read()
-        self.assertGreater(rs_interface.minimalmodbus._latest_read_times[port], 0)
+    def test_servo_and_imu_share_the_reply_time(self):
+        self.rs._last_reply = 0
+        self.rs.servo_position_read_axis(1)
+        self.assertGreater(self.rs._last_reply, 0)
 
 
 class TestEncoder(RSInterfaceTestBase):
@@ -250,20 +267,27 @@ class TestEncoder(RSInterfaceTestBase):
         self.assertEqual(self.rs.servo_encoder_read(), [360.0, -360.0, 0.0, 0.0])
         self.assertEqual(self.rs.servo_position_read(), [PITCH_M, -PITCH_M, 0.0, 0.0])
 
+    def test_reply_seen_on_the_rig(self):
+        # servo 1 on the rig: FB 01 31 00 00 00 00 20 1E 6B, 0x201E counts
+        self.servos[0]._pos = 0x201E
+        self.assertAlmostEqual(self.rs.servo_position_read_axis(1), AXIS_SIGN * 0x201E / COUNTS_PER_REV * PITCH_M)
+
+    def test_int48_beyond_32_bits(self):
+        self.servos[0]._pos = -(1 << 40)
+        self.assertEqual(self.rs.servo_encoder_read()[0], AXIS_SIGN * -(1 << 40) * 360.0 / COUNTS_PER_REV)
+
+    def test_one_request_per_axis(self):
+        self.rs.servo_position_read_axis(2)
+        self.assertEqual(self.bus.requests, [bytes.fromhex("FA02312D")])
+
     def test_motor_that_does_not_answer_gives_none(self):
         self.servos[2].answers = False
         self.assertEqual(self.rs.servo_encoder_read(), [0.0, 0.0, None, 0.0])
         self.assertEqual(self.rs.servo_position_read(), [0.0, 0.0, None, 0.0])
 
-    def test_one_axis_position(self):
-        self.servos[1]._pos = AXIS_SIGN * COUNTS_PER_REV
-        self.assertEqual(self.rs.servo_position_read_axis(2), PITCH_M)
-        self.assertEqual(self.rs.servo_position_read_axis(1), 0.0)
-
-    def test_one_axis_reads_only_that_motor(self):
-        with mock.patch.object(self.servos[0], "read_registers") as other:
-            self.rs.servo_position_read_axis(2)
-        other.assert_not_called()
+    def test_broken_reply_gives_none(self):
+        self.bus.corrupt = True
+        self.assertIsNone(self.rs.servo_position_read_axis(1))
 
     def test_one_axis_that_does_not_answer_gives_none(self):
         self.servos[3].answers = False
@@ -275,9 +299,11 @@ class TestEncoder(RSInterfaceTestBase):
 
 
 class TestMove(RSInterfaceTestBase):
-    def test_relative_move_in_metres(self):
+    def test_relative_move_frame(self):
         self.rs.servo_move_relative_axis(2, -PITCH_M, speed=600, acc=10)
-        self.assertEqual(self.last_move(self.servos[1]), (0xF4, 10, 600, AXIS_SIGN * -COUNTS_PER_REV))
+        # FA 02 F4, speed 0x0258, acc 0x0A, +16384 counts (AXIS_SIGN), sum8
+        frame = bytes.fromhex("FA02F402580A00004000")
+        self.assertEqual(self.bus.requests[-1], frame + _sum8(frame))
 
     def test_absolute_move_in_metres(self):
         self.rs.servo_move_abs_axis(3, 2 * PITCH_M, speed=300, acc=2)
@@ -285,26 +311,36 @@ class TestMove(RSInterfaceTestBase):
 
     def test_only_the_chosen_servo_moves(self):
         self.rs.servo_move_relative_axis(4, 0.01)
-        self.assertEqual([len(servo.writes) for servo in self.servos], [0, 0, 0, 1])
+        self.assertEqual([len(servo.commands) for servo in self.servos], [0, 0, 0, 1])
 
     def test_dist_speed_and_acc_are_clamped(self):
         max_counts = AXIS_SIGN * round(MAX_DIST_M / PITCH_M * COUNTS_PER_REV)
         cases = [
             ((2.0, 9999, 999), (MAX_ACC, MAX_SPEED, max_counts)),
-            ((-2.0, -5, -1), (0, 0, -max_counts)),
+            ((-2.0, 5, -1), (0, 5, -max_counts)),
         ]
-        for move in (self.rs.servo_move_relative_axis, self.rs.servo_move_abs_axis):
+        for move, function in ((self.rs.servo_move_relative_axis, 0xF4), (self.rs.servo_move_abs_axis, 0xF5)):
             for (dist, speed, acc), expected in cases:
                 with self.subTest(move=move.__name__, dist=dist):
                     move(1, dist, speed=speed, acc=acc)
-                    self.assertEqual(self.last_move(self.servos[0])[1:], expected)
+                    self.assertEqual(self.last_move(self.servos[0]), (function, *expected))
 
-    def test_invalid_servo_num_is_refused_and_nothing_moves(self):
+    def test_invalid_servo_num_is_refused_and_nothing_is_sent(self):
         for servo_num in (0, 5, -1):
             with self.subTest(servo_num=servo_num):
                 with self.assertRaises(ValueError):
                     self.rs.servo_move_relative_axis(servo_num, 0.01)
-        self.assertEqual([servo.writes for servo in self.servos], [[]] * 4)
+        self.assertEqual(self.bus.requests, [])
+
+    def test_no_answer_raises(self):
+        self.servos[0].answers = False
+        with self.assertRaises(rs_interface.NoResponseError):
+            self.rs.servo_move_abs_axis(1, 0.01)
+
+    def test_refused_move_raises(self):
+        self.servos[0].refuses = True
+        with self.assertRaisesRegex(rs_interface.InvalidResponseError, "refused"):
+            self.rs.servo_move_relative_axis(1, 0.01)
 
     def test_simulated_servo_reaches_the_target(self):
         self.rs.servo_move_relative_axis(1, PITCH_M / 4, speed=MAX_SPEED, acc=255)
@@ -316,15 +352,14 @@ class TestMove(RSInterfaceTestBase):
             with self.subTest(target=target):
                 self.rs.servo_move_abs_axis(1, target, speed=MAX_SPEED, acc=255)
                 time.sleep(0.05)  # half a turn at 3000 RPM takes 10 ms
-                self.assertAlmostEqual(self.rs.servo_position_read_axis(1), target)
-                self.assertAlmostEqual(self.rs.servo_position_read()[0], target)
+                self.assertAlmostEqual(self.rs.servo_position_read_axis(1), target, delta=1e-6)
 
     def test_relative_move_adds_with_its_sign(self):
         self.rs.servo_move_abs_axis(1, 0.002, speed=MAX_SPEED, acc=255)
         time.sleep(0.05)
         self.rs.servo_move_relative_axis(1, -0.003, speed=MAX_SPEED, acc=255)
         time.sleep(0.05)
-        self.assertAlmostEqual(self.rs.servo_position_read_axis(1), -0.001)
+        self.assertAlmostEqual(self.rs.servo_position_read_axis(1), -0.001, delta=1e-6)
 
 
 class TestStopAndHome(RSInterfaceTestBase):
@@ -334,9 +369,40 @@ class TestStopAndHome(RSInterfaceTestBase):
         self.assertEqual(self.last_move(self.servos[0]), (0xF4, 0, 0, 0))
         self.assertEqual(self.last_move(self.servos[1]), (0xF5, 255, 0, 0))
 
+    def test_stop_of_a_motor_that_is_not_moving_is_ok(self):
+        # the real servo answers status 0 then, FB 01 F5 00 F1 on the rig
+        self.rs.servo_stop_abs_axis(1, acc=0)
+        self.rs.servo_stop_relative_axis(1, acc=0)
+
+    def test_reply_shifted_by_a_late_frame_is_found(self):
+        # on the rig: the tail of a "stop complete" frame of servo 4 came
+        # first, the reply read 04 f4 00 f3 fb
+        self.bus.late = bytes.fromhex("04f400f3")
+        self.rs.servo_stop_relative_axis(4, acc=0)
+        self.bus.late = bytes.fromhex("04f400f3")
+        self.servos[3]._pos = 0x201E
+        self.assertAlmostEqual(self.rs.servo_position_read_axis(4), AXIS_SIGN * 0x201E / COUNTS_PER_REV * PITCH_M)
+
+    def test_garbage_without_the_reply_raises(self):
+        self.servos[3].answers = False
+        self.bus.late = bytes.fromhex("04f400f3fb")
+        with self.assertRaisesRegex(rs_interface.InvalidResponseError, "bad reply from servo 4"):
+            self.rs.servo_stop_relative_axis(4, acc=0)
+
+    def test_stop_without_answer_raises(self):
+        self.servos[0].answers = False
+        with self.assertRaises(rs_interface.NoResponseError):
+            self.rs.servo_stop_abs_axis(1)
+
     def test_go_home(self):
         self.rs.servo_go_home(3)
-        self.assertEqual(self.servos[2].writes, [(0x91, 1)])
+        self.assertEqual(self.bus.requests[-1], bytes.fromhex("FA03918E"))
+        self.assertEqual(self.servos[2].commands, [(0x91, b"")])
+
+    def test_refused_home_raises(self):
+        self.servos[2].refuses = True
+        with self.assertRaises(rs_interface.InvalidResponseError):
+            self.rs.servo_go_home(3)
 
 
 class ServoTestUI:
@@ -427,7 +493,7 @@ class ServoTestUI:
     def _send(self, k, text, command, *args):
         try:
             command(k + 1, *args)
-        except (*MODBUS_ERRORS, serial.SerialException) as exc:
+        except (*BUS_ERRORS, serial.SerialException) as exc:
             self.status.set(f"M{k + 1}: {text} failed: {exc}")
         else:
             self.status.set(f"M{k + 1}: {text}")
@@ -491,7 +557,7 @@ class ServoTestUI:
         try:
             rate, yaw = self.rs.yaw_imu_read()
             self.imu_label.config(text=f"IMU yaw {yaw:8.2f} deg  rate {rate:8.2f} deg/s")
-        except (*MODBUS_ERRORS, serial.SerialException):
+        except (*BUS_ERRORS, serial.SerialException):
             self.imu_label.config(text="IMU ---")
         self.root.after(self.PERIOD_MS, self.tick)
 

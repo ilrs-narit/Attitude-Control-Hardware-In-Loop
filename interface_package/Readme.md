@@ -6,7 +6,7 @@ Python interface for the hardware-in-the-loop rig, installed as `hil_interface`:
 | --- | --- | --- | --- |
 | `hil_interface/drivers/vesc_interface.py` | `VESCInterface` | 4 reaction wheels on VESC motor controllers (USB) | `/dev/vesc_motor1` … `/dev/vesc_motor4` |
 | `hil_interface/drivers/vn_interface.py` | `VNInterface` | VectorNav VN-100 IMU (USB) | `/dev/vn100` |
-| `hil_interface/drivers/rs_interface.py` | `RSInterface` | 4 MKS servo lead-screw axes + WITMOTION HWT101CT IMU on one RS485 Modbus RTU bus | `/dev/rs485` |
+| `hil_interface/drivers/rs_interface.py` | `RSInterface` | 4 MKS servo lead-screw axes (MKS serial protocol) + WITMOTION HWT101CT IMU (Modbus RTU) on one RS485 bus | `/dev/rs485` |
 
 On top of the drivers, `hil_interface/hardware_node.py` reads the hardware and
 publishes it over gRPC at 200 Hz, like a ROS 2 node, see [Hardware node](#hardware-node).
@@ -19,6 +19,7 @@ interface_package/
 ├── requirements.txt
 ├── proto/hardware.proto        # gRPC messages and service of the hardware node
 ├── proto/rw_control.proto      # gRPC messages and service of the RW control node
+├── proto/amb_control.proto     # gRPC messages and service of the AMB control node
 ├── src/hil_interface/
 │   ├── drivers/                # one module per device, no app logic
 │   ├── grpc_gen/               # generated from proto/, do not edit
@@ -26,7 +27,9 @@ interface_package/
 │   ├── hardware_node.py        # the gRPC hardware node, uses the drivers
 │   ├── reaction_wheel_control.py  # ReactionWheelControl: PD, LQR, MPC, wheel allocation
 │   ├── rw_control_node.py      # the RW control node, a client of the hardware node
-│   └── ui_node.py              # the UI node window, a client of both nodes
+│   ├── mass_balance_control.py # MassBalanceLQI: the LQI of the mass-balance app, no I/O
+│   ├── amb_control_node.py     # the AMB control node, a client of the hardware node
+│   └── ui_node.py              # the UI node window, a client of every node
 ├── systemd/                    # services that start the nodes at boot on the rig
 ├── tools/                      # bench_timing.py, driver timing benchmark
 └── tests/                      # one test file per driver and per node
@@ -44,13 +47,12 @@ Tested on Ubuntu 24.04 with Python 3.12.
 sudo apt install python3-venv python3-tk git
 ```
 
-`python3-tk` is only needed for the UI node and the test UIs (`--ui`).
+`python3-tk` is only needed for the test UIs of the drivers (`--ui`).
 
 ### Python packages
 
 | Package | Version | Used by | Install from |
 | --- | --- | --- | --- |
-| `minimalmodbus` | 2.1.1 | `rs_interface` | PyPI |
 | `pyserial` | 3.5 | `rs_interface`, `vesc_interface` | PyPI |
 | `crccheck` | 1.3.1 | `pyvesc` | PyPI |
 | `pyvesc` | 1.0.5, GitHub commit `d2f2076` | `vesc_interface` | GitHub, **not PyPI**: the PyPI 1.0.5 has no `VESC` class |
@@ -86,7 +88,7 @@ sudo apt install python3-venv python3-tk git
 3. Check that everything imports:
 
    ```bash
-   python -c "import minimalmodbus, serial, vectornav; from pyvesc import VESC; print('ok')"
+   python -c "import serial, vectornav; from pyvesc import VESC; print('ok')"
    ```
 
 ## Device names (udev rules)
@@ -153,9 +155,13 @@ opens it (the node, a test, the benchmark) fails at start with
 `Could not exclusively lock port`. Two programs on one bus would mix their
 frames and both time out. Close the other one first.
 
-`yaw_imu_read` talks to the port directly instead of through minimalmodbus,
-which waits 1.75 ms before every request and caps the HWT101 at about 165 Hz.
-With 0.5 ms (`IMU_SILENT_S`) it reaches about 245 reads/s.
+The servos use the MKS serial protocol (`FA addr func data sum8`, reply
+`FB ...`), not Modbus, and the HWT101 Modbus RTU, both on one port. Every
+request waits 0.5 ms of bus silence (`BUS_SILENT_S`) after the last reply.
+One HWT101 read plus one servo position takes about 7.7 ms on the rig.
+After a move a servo sends a "move complete" frame by itself, later.
+The next request drops it from the input buffer; if it lands during a reply,
+that one read fails and the next is fine.
 
 ## Hardware node
 
@@ -321,73 +327,121 @@ python tests/test_hardware_node.py --rw-torque 0 0 0 0          # stop
 
 ### UI node
 
-`ui_node.py` is the UI node of the system diagram. It runs on any machine
-that reaches the rig, needs only `python3-tk`, `grpcio` and `protobuf`, and
-connects to the hardware node (port 50051) and the RW control node (port 50052):
+`ui_node.py` is the UI node of the system diagram, a Qt window (PySide6,
+graphs by pyqtgraph). It runs on any machine that reaches the rig, needs only
+`requirements-ui.txt` (none of the hardware or control libraries), and
+connects to the hardware node (port 50051), the RW control node (port 50052)
+and the AMB control node (port 50053).
+On a machine that only shows the GUI (a laptop), from `interface_package/`:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-ui.txt
+.venv/bin/pip install -e .
+.venv/bin/hil-ui --host 192.168.68.65                  # the nodes on the rig computer
+```
+
+`hil-ui` is the same as `python -m hil_interface.ui_node`, it takes the same
+options:
 
 ```bash
 python -m hil_interface.ui_node                        # nodes on this machine
 python -m hil_interface.ui_node --host 192.168.68.65   # nodes on the rig
-python -m hil_interface.ui_node --host 192.168.68.65 --hw-port 50051 --rw-port 50052
-python tests/test_ui_node.py --mock                    # no hardware: both nodes on fake drivers in the UI process
+python -m hil_interface.ui_node --host 192.168.68.65 --hw-port 50051 --rw-port 50052 --amb-port 50053
+python tests/test_ui_node.py --mock                    # no hardware: every node on fake drivers in the UI process
 ```
 
-If the rig IP or a port changes, type it in the **Connection** bar on top of
-the window and press **Connect** (or Enter): the window switches to the new
-address without a restart. A goal running on the old RW control node stops.
+If the rig IP or a port changes, type it in the bar on top of the window and press **Connect** (or Enter): the window switches to the new
+address without a restart. A goal running on an old control node stops.
 
-One window, refreshed at 20 Hz:
+One window, dark theme, refreshed at 20 Hz:
 
-- **Telemetry (#9):** attitude (deg, deg/s), reaction wheel rpm, power and
-  voltage, the 4 mass positions, each with its rate, `seq` and latency or age.
-  From another machine the latency includes the clock offset to the rig.
-- **Masses (#10):** each row has speed and acc, **Go to** (`SetMassPosition`),
-  **Move** (`SetMassRelative`) and **Stop** (`MassStop`, with the row's acc).
-  **Home all** (`MassGoHome`) asks first.
-- **Mode:** Idle, RW or AMB (AMB waits for its node). Hover and Moveto only
-  work in RW mode, and leaving RW mode sends RW Stop first.
-- **RW control (#5, #6):** **Moveto** (roll, pitch, yaw in deg), **Hover**,
-  **RW Stop**, and the status of the running goal: state, holding, goal,
-  body torque, the reason of a Stop. **Set gains** sends the PD gains
-  (`SetPDGains`).
+- **Top bar:** rig IP, the 3 ports, **Connect**, a light per node (green
+  connected, orange connecting, red no answer) and **STOP ALL**.
+- **Left, mode:** Idle, RW or AMB. Leaving RW or AMB mode sends its Stop first.
+- **Left in Idle and RW mode, RW control (#5, #6):** **Hover** and **Moveto**
+  (roll, pitch, yaw in deg) only work in RW mode. **RW Stop**, the status of
+  the running goal (state in color, holding, goal, body torque, the reason of
+  a Stop, red for a fault) and **Set gains** for the PD gains (`SetPDGains`).
+- **Left in AMB mode, mass balancing:** **Balance** with the roll and pitch to
+  hold (deg), **AMB Stop**, and the status: centering or the LQI step, tracking, the Kalman
+  estimate, the 4 mass targets and the reason of a Stop.
+- **Center, graphs of the last 10 s:** attitude with the goal setpoint
+  dashed, wheel rpm, the body torque of the RW control node, and the mass
+  positions with the AMB targets dashed.
+- **Right, Telemetry tab (#9):** attitude (deg, deg/s), wheel rpm, power and
+  voltage, each with its rate, `seq` and age. From another machine the age
+  includes the clock offset to the rig.
+- **Right, Masses tab (#10):** the 4 positions, speed and acc, **Go to**
+  (`SetMassPosition`), **Move** (`SetMassRelative`) and **Stop** (`MassStop`,
+  with the acc) per mass. **Home all** (`MassGoHome`) asks first.
 
-**STOP ALL** or the Esc key stops the 4 masses and the wheels at once without
-asking. The UI never sets wheel torques itself: only the RW control node does.
-Closing the window cancels the goal stream, which stops the wheels. The RW
-control node pings the UI every second, so a UI that is gone without closing
-(WiFi lost) also stops the wheels, within about 2 s. The nodes check the
-values, a refused command shows its reason in the status line. If the
+**STOP ALL** or the Esc key stops AMB, the 4 masses and the wheels at once
+without asking. The UI never sets wheel torques itself: only the RW control
+node does. Closing the window cancels the goal streams, which stops the wheels
+and the masses. The control nodes ping the UI every second, so a UI that is
+gone without closing (WiFi lost) also stops them, within about 2 s. The nodes check the
+values, a refused command shows its reason in the status bar. If the
 hardware node stops, its streams retry once a second.
+
+### AMB control node
+
+`amb_control_node.py` (port 50053, `proto/amb_control.proto`) balances the
+platform with the 4 masses: the LQI run mode of the
+[mass-balance](https://github.com/ratchanonth60/mass-balance) app, ported to
+`mass_balance_control.py` with its weights, quirks included (gains from the
+Ts = 1 s model, the error integrated over the real 3.25 s, the Pinv mass
+solver only). Every 3.25 s it reads roll, pitch and the body rates from the
+attitude stream (the VN-100) and the 4 positions, runs one step and sends the
+4 targets as `SetMassPosition` at the app's speed (2880, about 12 mm/s) and acc 64.
+
+- Zero is where the servo encoders were at power on, like in the app: start
+  the rig with the masses at that end of the rails.
+- With a mass under 0.05 m, **Balance** first moves all 4 together to
+  0.20 m (centering, about 17 s from 0, a fault after 60 s), then starts the
+  LQI. The targets stay within 0.001-0.495 m and move at most 0.010 m per step. A mass more than 0.030 m behind its target holds
+  the targets (tracking no).
+- The masses have no watchdog in the hardware node (a move runs to its
+  target), so every way out of Balance sends `MassStop`: AMB Stop, the goal
+  stream closed, and a fault. Faults: no attitude or mass position for 0.5 s,
+  a servo that does not answer, a mass off the rail, a tilt past 10 deg
+  (`MAX_TILT`, tight until the signs of the VN-100 against the MATLAB IMU are
+  checked on the rig), a mass command refused.
+
+```bash
+python -m hil_interface.amb_control_node    # from interface_package/, the hardware node running
+```
 
 ### Start at boot (systemd)
 
-On the rig computer (LattePanda) the hardware node and the RW control node run
+On the rig computer (LattePanda) the hardware node and the control nodes run
 as systemd services: they start at boot and start again 3 s after they stop.
 The unit files are in `systemd/`, they expect the repo at
 `~/HIL_Interface` and the venv at `~/HardwareInLoop/HIL_venv` of user
 `lunarteam`. Install once:
 
 ```bash
-sudo cp systemd/hil-hardware.service systemd/hil-rw-control.service /etc/systemd/system/
+sudo cp systemd/hil-hardware.service systemd/hil-rw-control.service systemd/hil-amb-control.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now hil-hardware hil-rw-control
+sudo systemctl enable --now hil-hardware hil-rw-control hil-amb-control
 ```
 
 ```bash
-systemctl status hil-hardware hil-rw-control          # running?
-journalctl -u hil-hardware -u hil-rw-control -f       # their output, live
+systemctl status hil-hardware hil-rw-control hil-amb-control   # running?
+journalctl -u hil-hardware -u hil-rw-control -u hil-amb-control -f
 sudo systemctl restart hil-hardware                   # after a code update
-sudo systemctl stop hil-rw-control hil-hardware       # to run a node by hand
+sudo systemctl stop hil-amb-control hil-rw-control hil-hardware   # to run a node by hand
 ```
 
-The hardware node starts with `--no-rs485` while the RS485 bus is not there.
-Once it is plugged in: `sudo systemctl edit hil-hardware`, add
-`[Service]` and `Environment=HW_ARGS=`, then restart it. systemd stops the
-nodes with SIGINT, the Ctrl+C path that sets the wheels to 0 A.
+To run the hardware node without the RS485 bus: `sudo systemctl edit
+hil-hardware`, add `[Service]` and `Environment=HW_ARGS=--no-rs485`, then
+restart it. systemd stops the
+nodes with SIGINT, the Ctrl+C path that sets the wheels to 0 A and stops the masses.
 
 ### Changing the proto
 
-After editing `proto/hardware.proto`, regenerate `grpc_gen/` from `interface_package/`:
+After editing a proto, regenerate `grpc_gen/` from `interface_package/`
+(`proto/hardware.proto` here, the same for the others):
 
 ```bash
 python -m grpc_tools.protoc -Ihil_interface/grpc_gen=proto \
@@ -419,7 +473,7 @@ hardware, nothing moves. `test_hardware_node.py` runs the real node and gRPC
 server on fake drivers:
 
 ```bash
-python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_modbus.py tests/test_node.py tests/test_hardware_node.py tests/test_rw_control_node.py tests/test_ui_node.py
+python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs_interface.py tests/test_node.py tests/test_hardware_node.py tests/test_rw_control_node.py tests/test_amb_control_node.py tests/test_ui_node.py
 ```
 
 Tests and UIs on the real hardware (the `test_hardware_node.py` ones need the
@@ -432,8 +486,8 @@ node running, see [Hardware node](#hardware-node)):
 | `python tests/test_vesc.py --stream` | prints rpm, power and voltage of each wheel live, read only (`--wheels 1,3` for some, `--mock` for no hardware) |
 | `python tests/test_vn100.py --hardware` | checks the VN-100 stream, keep it still |
 | `python tests/test_vn100.py --stream` | prints the VN-100 angles live |
-| `python tests/test_modbus.py` | prints the encoders and IMU yaw live |
-| `python tests/test_modbus.py --ui` | UI to move each servo axis (`--mock` for no hardware) |
+| `python tests/test_rs_interface.py` | prints the encoders and IMU yaw live |
+| `python tests/test_rs_interface.py --ui` | UI to move each servo axis (`--mock` for no hardware) |
 | `python tests/test_hardware_node.py --node` | checks the running node, both topics: 200 Hz, no lost samples, angles, rates, positions, latency |
 | `python tests/test_hardware_node.py --echo` | prints the node's attitude stream live with its rate and latency |
 | `python tests/test_hardware_node.py --echo-mass` | prints the node's mass distance stream live |
@@ -470,7 +524,7 @@ part is skipped.
 
 The VN-100 and the RS485 adapter are FTDI chips. By default the Linux driver
 holds received bytes up to 16 ms before passing them on, which slows every
-Modbus reply. The benchmark prints the value for each port. Set it to 1 ms:
+reply on the bus. The benchmark prints the value for each port. Set it to 1 ms:
 
 ```bash
 echo 1 | sudo tee /sys/bus/usb-serial/devices/ttyUSB0/latency_timer   # until reboot

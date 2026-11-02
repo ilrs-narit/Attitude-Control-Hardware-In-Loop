@@ -10,5 +10,8 @@ requires-python = ">=3.12"
 # dependencies are in requirements.txt: pyvesc comes from GitHub and the
 # VectorNav SDK is not on PyPI, so pip cannot resolve them from here
 
+[project.scripts]
+hil-ui = "hil_interface.ui_node:main"   # the GUI, see requirements-ui.txt
+
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -25,25 +25,25 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\'hil_interface/grpc_gen/rw_control.proto\x12\x11hil.rw_control.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"]\n\x06RWGoal\x12)\n\x05state\x18\x01 \x01(\x0e\x32\x1a.hil.rw_control.v1.RWState\x12\x0c\n\x04roll\x18\x02 \x01(\x01\x12\r\n\x05pitch\x18\x03 \x01(\x01\x12\x0b\n\x03yaw\x18\x04 \x01(\x01\"\xc5\x01\n\x08RWStatus\x12)\n\x06header\x18\x01 \x01(\x0b\x32\x19.hil.rw_control.v1.Header\x12)\n\x05state\x18\x02 \x01(\x0e\x32\x1a.hil.rw_control.v1.RWState\x12\x0f\n\x07holding\x18\x03 \x01(\x08\x12\x10\n\x08torque_x\x18\x04 \x01(\x01\x12\x10\n\x08torque_y\x18\x05 \x01(\x01\x12\x10\n\x08torque_z\x18\x06 \x01(\x01\x12\x0e\n\x06reason\x18\x07 \x01(\t\x12\x0c\n\x04goal\x18\x08 \x01(\x04\"\x0f\n\rRWStopRequest\"c\n\x07PDGains\x12\x0c\n\x04wn_x\x18\x01 \x01(\x01\x12\x0c\n\x04wn_y\x18\x02 \x01(\x01\x12\x0c\n\x04wn_z\x18\x03 \x01(\x01\x12\x0e\n\x06zeta_x\x18\x04 \x01(\x01\x12\x0e\n\x06zeta_y\x18\x05 \x01(\x01\x12\x0e\n\x06zeta_z\x18\x06 \x01(\x01*3\n\x07RWState\x12\x0b\n\x07RW_STOP\x10\x00\x12\x0c\n\x08RW_HOVER\x10\x01\x12\r\n\tRW_MOVETO\x10\x02\x32\xe4\x01\n\x10RWControlService\x12\x43\n\x07\x45xecute\x12\x19.hil.rw_control.v1.RWGoal\x1a\x1b.hil.rw_control.v1.RWStatus0\x01\x12\x45\n\x04Stop\x12 .hil.rw_control.v1.RWStopRequest\x1a\x1b.hil.rw_control.v1.RWStatus\x12\x44\n\nSetPDGains\x12\x1a.hil.rw_control.v1.PDGains\x1a\x1a.hil.rw_control.v1.PDGainsb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\'hil_interface/grpc_gen/rw_control.proto\x12\x11hil.rw_control.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"\xb9\x01\n\x06RWGoal\x12)\n\x05state\x18\x01 \x01(\x0e\x32\x1a.hil.rw_control.v1.RWState\x12\x0c\n\x04roll\x18\x02 \x01(\x01\x12\r\n\x05pitch\x18\x03 \x01(\x01\x12\x0b\n\x03yaw\x18\x04 \x01(\x01\x12\x15\n\rtorque_motor1\x18\x05 \x01(\x01\x12\x15\n\rtorque_motor2\x18\x06 \x01(\x01\x12\x15\n\rtorque_motor3\x18\x07 \x01(\x01\x12\x15\n\rtorque_motor4\x18\x08 \x01(\x01\"\xc5\x01\n\x08RWStatus\x12)\n\x06header\x18\x01 \x01(\x0b\x32\x19.hil.rw_control.v1.Header\x12)\n\x05state\x18\x02 \x01(\x0e\x32\x1a.hil.rw_control.v1.RWState\x12\x0f\n\x07holding\x18\x03 \x01(\x08\x12\x10\n\x08torque_x\x18\x04 \x01(\x01\x12\x10\n\x08torque_y\x18\x05 \x01(\x01\x12\x10\n\x08torque_z\x18\x06 \x01(\x01\x12\x0e\n\x06reason\x18\x07 \x01(\t\x12\x0c\n\x04goal\x18\x08 \x01(\x04\"\x0f\n\rRWStopRequest\"c\n\x07PDGains\x12\x0c\n\x04wn_x\x18\x01 \x01(\x01\x12\x0c\n\x04wn_y\x18\x02 \x01(\x01\x12\x0c\n\x04wn_z\x18\x03 \x01(\x01\x12\x0e\n\x06zeta_x\x18\x04 \x01(\x01\x12\x0e\n\x06zeta_y\x18\x05 \x01(\x01\x12\x0e\n\x06zeta_z\x18\x06 \x01(\x01*B\n\x07RWState\x12\x0b\n\x07RW_STOP\x10\x00\x12\x0c\n\x08RW_HOVER\x10\x01\x12\r\n\tRW_MOVETO\x10\x02\x12\r\n\tRW_MANUAL\x10\x03\x32\xe4\x01\n\x10RWControlService\x12\x43\n\x07\x45xecute\x12\x19.hil.rw_control.v1.RWGoal\x1a\x1b.hil.rw_control.v1.RWStatus0\x01\x12\x45\n\x04Stop\x12 .hil.rw_control.v1.RWStopRequest\x1a\x1b.hil.rw_control.v1.RWStatus\x12\x44\n\nSetPDGains\x12\x1a.hil.rw_control.v1.PDGains\x1a\x1a.hil.rw_control.v1.PDGainsb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'hil_interface.grpc_gen.rw_control_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_RWSTATE']._serialized_start=574
-  _globals['_RWSTATE']._serialized_end=625
+  _globals['_RWSTATE']._serialized_start=667
+  _globals['_RWSTATE']._serialized_end=733
   _globals['_HEADER']._serialized_start=95
   _globals['_HEADER']._serialized_end=159
-  _globals['_RWGOAL']._serialized_start=161
-  _globals['_RWGOAL']._serialized_end=254
-  _globals['_RWSTATUS']._serialized_start=257
-  _globals['_RWSTATUS']._serialized_end=454
-  _globals['_RWSTOPREQUEST']._serialized_start=456
-  _globals['_RWSTOPREQUEST']._serialized_end=471
-  _globals['_PDGAINS']._serialized_start=473
-  _globals['_PDGAINS']._serialized_end=572
-  _globals['_RWCONTROLSERVICE']._serialized_start=628
-  _globals['_RWCONTROLSERVICE']._serialized_end=856
+  _globals['_RWGOAL']._serialized_start=162
+  _globals['_RWGOAL']._serialized_end=347
+  _globals['_RWSTATUS']._serialized_start=350
+  _globals['_RWSTATUS']._serialized_end=547
+  _globals['_RWSTOPREQUEST']._serialized_start=549
+  _globals['_RWSTOPREQUEST']._serialized_end=564
+  _globals['_PDGAINS']._serialized_start=566
+  _globals['_PDGAINS']._serialized_end=665
+  _globals['_RWCONTROLSERVICE']._serialized_start=736
+  _globals['_RWCONTROLSERVICE']._serialized_end=964
 # @@protoc_insertion_point(module_scope)

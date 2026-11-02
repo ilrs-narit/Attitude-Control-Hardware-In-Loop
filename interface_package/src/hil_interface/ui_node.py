@@ -1,24 +1,29 @@
-"""UI node of the hardware-in-the-loop rig: one Tkinter window, runs on any
-machine that reaches the rig over the network. Needs python3-tk, grpcio and
-protobuf only, none of the hardware libraries. From interface_package/:
+"""UI node of the hardware-in-the-loop rig: one Qt window (PySide6, graphs by
+pyqtgraph), runs on any machine that reaches the rig over the network. Needs
+requirements-ui.txt only, none of the hardware libraries. From interface_package/:
+
+    hil-ui --host 192.168.68.65                            # after pip install -e .
 
     python -m hil_interface.ui_node                        # nodes on this machine
     python -m hil_interface.ui_node --host 192.168.68.65   # nodes on the rig
-    python -m hil_interface.ui_node --host 192.168.68.65 --hw-port 50051 --rw-port 50052
+    python -m hil_interface.ui_node --host 192.168.68.65 --hw-port 50051 --rw-port 50052 --amb-port 50053
 
-The Connection bar on top of the window changes the rig IP and the ports
-without restarting: Connect (or Enter) switches to the new address.
+The bar on top of the window changes the rig IP and the ports without
+restarting: Connect (or Enter) switches to the new address.
 
 The lines of the system diagram:
     #9  Telemetry              SubscribeAttitude, SubscribeRWTele, SubscribeMassDist (hardware node)
     #10 Manual mass position   SetMassPosition, SetMassRelative, MassGoHome, MassStop (hardware node)
     #5  RW config              SetPDGains (RW control node)
     #6  RW status              the Execute stream of the running goal, Stop (RW control node)
+        Manual torque          an RW_MANUAL goal, the 4 wheel torques (RW control node)
+        AMB status             the Execute stream of the Balance goal, Stop (AMB control node)
 
-The UI owns Idle and the mode selection (state machine slide). Leaving RW mode
-sends Stop first. AMB mode waits for the AMB node. Only the RW control node
-sets wheel torques, the UI never does. STOP ALL (Esc) stops the masses and the
-wheels. Closing the window cancels the goal stream, which stops the wheels.
+The UI owns Idle and the mode selection (state machine slide). Leaving RW or
+AMB mode sends its Stop first. Only the RW control node sets wheel torques and
+only the AMB node moves the masses on its own, the UI never does. STOP ALL
+(Esc) stops the masses, the wheels and AMB. Closing the window cancels the
+goal streams, which stops the wheels and the masses.
 """
 
 import argparse
@@ -30,15 +35,25 @@ import time
 
 import grpc
 
-from .grpc_gen import hardware_pb2, hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
+from .grpc_gen import (
+    amb_control_pb2,
+    amb_control_pb2_grpc,
+    hardware_pb2,
+    hardware_pb2_grpc,
+    rw_control_pb2,
+    rw_control_pb2_grpc,
+)
 
 # the node ports and limits, not imported: hardware_node imports the hardware
 # libraries and rw_control_node the control libraries, this machine has neither
 HW_PORT = 50051  # hardware_node.GRPC_PORT
 RW_PORT = 50052  # rw_control_node.GRPC_PORT
+AMB_PORT = 50053  # amb_control_node.GRPC_PORT
 DEFAULT_SPEED = 3000  # mass rpm, hardware_node.DEFAULT_SPEED
+MAX_TORQUE_NM = 0.05  # per wheel, rw_control_node.MAX_TORQUE_NM
+MANUAL_TORQUE_NM = 0.05  # default of each wheel in the Manual torque box
 COMMAND_TIMEOUT = 2.0  # s for one unary command
-STATUS_STALE = 0.5  # s without an RW status while a goal runs before the window says so
+STATUS_STALE = 0.5  # s without a goal status while a goal runs before the window says so
 
 # per topic: the stub method name and its request message
 TOPICS = {
@@ -48,21 +63,27 @@ TOPICS = {
 }
 
 
-class RWClient:
-    """The UI side of the RW control node, no Tkinter: one goal stream at a
-    time, its newest status. The window reads snapshot() every refresh.
+class GoalClient:
+    """The UI side of a control node (RW or AMB), no Qt: one goal stream at
+    a time, its newest status. The window reads snapshot() every refresh.
     """
 
-    def __init__(self, host):
+    NAME = ""  # for the status line
+    STOPPED = ""  # what Stop did, for the status line
+
+    def __init__(self, host, stub_class, stop_request):
         """
         Args:
-            host (str): address of the RW control node
+            host (str): address of the control node
+            stub_class: its gRPC stub class
+            stop_request: its Stop request message
         """
         self.channel = grpc.insecure_channel(host)
-        self.stub = rw_control_pb2_grpc.RWControlServiceStub(self.channel)
+        self.stub = stub_class(self.channel)
+        self.stop_request = stop_request
         self.lock = threading.Lock()
         self.stream = None  # the goal stream the window follows
-        self.status = None  # newest RWStatus
+        self.status = None  # newest status
         self.arrival = None  # time.monotonic of self.status
         self.error = None  # why the last goal was refused or its stream broke
 
@@ -71,7 +92,7 @@ class RWClient:
         statuses and a refusal come in snapshot()
 
         Args:
-            goal (rw_control_pb2.RWGoal): Hover or Moveto
+            goal: the goal message of the node
         """
         # the old stream is not cancelled: the node ends it when the new goal
         # takes over, cancelling it first would stop the wheels in between
@@ -100,13 +121,46 @@ class RWClient:
             str: what happened, for the status line
         """
         try:
-            status = self.stub.Stop(rw_control_pb2.RWStopRequest(), timeout=COMMAND_TIMEOUT)
+            status = self.stub.Stop(self.stop_request, timeout=COMMAND_TIMEOUT)
         except grpc.RpcError as error:
             self.cancel()
-            return f"RW Stop: {error.code().name}, goal stream cancelled"
+            return f"{self.NAME} Stop: {error.code().name}, goal stream cancelled"
         with self.lock:
             self.status, self.arrival = status, time.monotonic()
-        return "RW Stop: wheel torques 0"
+        return f"{self.NAME} Stop: {self.STOPPED}"
+
+    def snapshot(self):
+        """
+        Returns:
+            tuple: (newest status or None, s since it came or None, error or None)
+        """
+        with self.lock:
+            age = None if self.arrival is None else time.monotonic() - self.arrival
+            return self.status, age, self.error
+
+    def cancel(self):
+        """Cancels the goal stream, the node stops"""
+        with self.lock:
+            stream, self.stream = self.stream, None
+        if stream is not None:
+            stream.cancel()
+
+    def close(self):
+        self.cancel()
+        self.channel.close()
+
+
+class RWClient(GoalClient):
+    """The UI side of the RW control node"""
+
+    NAME, STOPPED = "RW", "wheel torques 0"
+
+    def __init__(self, host):
+        """
+        Args:
+            host (str): address of the RW control node
+        """
+        super().__init__(host, rw_control_pb2_grpc.RWControlServiceStub, rw_control_pb2.RWStopRequest())
 
     def set_gains(self, gains):
         """SetPDGains, blocks up to COMMAND_TIMEOUT
@@ -123,51 +177,95 @@ class RWClient:
             return f"PD gains refused, {error.code().name}: {error.details()}"
         return "PD gains set"
 
-    def snapshot(self):
-        """
-        Returns:
-            tuple: (newest RWStatus or None, s since it came or None, error or None)
-        """
-        with self.lock:
-            age = None if self.arrival is None else time.monotonic() - self.arrival
-            return self.status, age, self.error
 
-    def cancel(self):
-        """Cancels the goal stream, the node stops the wheels"""
-        with self.lock:
-            stream, self.stream = self.stream, None
-        if stream is not None:
-            stream.cancel()
+class AMBClient(GoalClient):
+    """The UI side of the AMB control node"""
 
-    def close(self):
-        self.cancel()
-        self.channel.close()
+    NAME, STOPPED = "AMB", "masses stopped"
+
+    def __init__(self, host):
+        """
+        Args:
+            host (str): address of the AMB control node
+        """
+        super().__init__(host, amb_control_pb2_grpc.AMBControlServiceStub, amb_control_pb2.AMBStopRequest())
+
+
+# window colors, dark theme
+BG, PANEL, FIELD, BORDER = "#15191f", "#1f242c", "#11151a", "#30363d"
+TEXT, MUTED, ACCENT = "#e6edf3", "#8b949e", "#4c9aff"
+GREEN, RED, ORANGE, GRAY = "#3fb950", "#f85149", "#d29922", "#6e7681"
+SERIES = (RED, GREEN, ACCENT, ORANGE)  # x/roll/RW1, y/pitch/RW2, z/yaw/RW3, RW4
+STATE_COLORS = {"STOP": GRAY, "HOVER": GREEN, "MOVETO": ACCENT, "MANUAL": ORANGE, "BALANCE": GREEN}
+
+STYLE = f"""
+QWidget {{ font-size: 13px; }}
+QMainWindow, QWidget#central {{ background: {BG}; }}
+QFrame#topbar {{ background: {PANEL}; border-bottom: 1px solid {BORDER}; }}
+QLabel#appTitle {{ font-size: 17px; font-weight: 700; }}
+QGroupBox {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 10px;
+            margin-top: 16px; padding: 14px 10px 10px 10px; font-weight: 600; }}
+QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 4px; color: {MUTED}; }}
+QPushButton {{ background: #2a3038; border: 1px solid {BORDER}; border-radius: 7px; padding: 7px 14px; }}
+QPushButton:hover {{ background: #343b45; }}
+QPushButton:pressed {{ background: #3d4550; }}
+QPushButton:disabled {{ color: #4d5560; background: #1b2026; border-color: #262b32; }}
+QPushButton:checked {{ background: {ACCENT}; border-color: {ACCENT}; color: white; }}
+QPushButton#primary {{ background: {ACCENT}; border: none; color: white; font-weight: 600; }}
+QPushButton#primary:hover {{ background: #6aabff; }}
+QPushButton#primary:disabled {{ background: #22303f; color: #56647a; }}
+QPushButton#danger {{ background: transparent; border: 1px solid {RED}; color: {RED}; font-weight: 600; }}
+QPushButton#danger:hover {{ background: #3a1d1d; }}
+QPushButton#stopAll {{ background: {RED}; border: none; color: white; font-size: 15px; font-weight: 800;
+                      padding: 10px 26px; border-radius: 8px; }}
+QPushButton#stopAll:hover {{ background: #ff6b64; }}
+QLineEdit, QSpinBox, QDoubleSpinBox {{ background: {FIELD}; color: {TEXT}; border: 1px solid {BORDER};
+                                       border-radius: 6px; padding: 4px 6px; selection-background-color: {ACCENT}; }}
+QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{ width: 0; border: none; }}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {ACCENT}; }}
+QLabel#muted {{ color: {MUTED}; }}
+QLabel#value {{ font-family: monospace; font-size: 15px; }}
+QLabel#bigValue {{ font-family: monospace; font-size: 20px; font-weight: 600; }}
+QLabel#chip {{ border-radius: 8px; padding: 8px; font-size: 18px; font-weight: 800; color: white; }}
+QTabWidget::pane {{ border: 1px solid {BORDER}; border-radius: 10px; background: {BG}; top: -1px; }}
+QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 8px 18px; font-weight: 600; }}
+QTabBar::tab:selected {{ color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
+QStatusBar {{ background: {PANEL}; color: {MUTED}; border-top: 1px solid {BORDER}; }}
+QScrollArea {{ border: none; background: transparent; }}
+"""
 
 
 class Plot:
-    """Rolling time plot on a Tk canvas: the last WINDOW s of a few series,
-    the y axis fits the data but never spans less than min_span"""
+    """Rolling time plot on a pyqtgraph PlotItem: the last WINDOW s of a few
+    series, the y axis fits the data but never spans less than min_span"""
 
     WINDOW = 10.0  # s shown
-    COLORS = ("#d62728", "#2ca02c", "#1f77b4", "#ff7f0e")
-    WIDTH, HEIGHT = 400, 190
 
-    def __init__(self, parent, title, names, min_span):
+    def __init__(self, pg, item, title, names, unit, min_span, setpoints=False):
         """
         Args:
-            parent: Tk widget the canvas goes in, grid it with self.canvas
-            title (str): above the plot, with the unit
+            pg: the pyqtgraph module
+            item (pyqtgraph.PlotItem): where to draw
+            title (str): above the plot
             names (tuple): one per series, for the legend
+            unit (str): of the y axis
             min_span (float): smallest y range, so sensor noise stays flat
-
-        add() takes one value per name, and may add a setpoint per name after
-        them: drawn dashed in the color of its series
+            setpoints (bool): add() also gets one setpoint per name after
+                them, drawn dashed in the color of its series
         """
-        import tkinter as tk
-
-        self.canvas = tk.Canvas(parent, width=self.WIDTH, height=self.HEIGHT, bg="white", highlightthickness=0)
-        self.title, self.names, self.min_span = title, names, min_span
+        self.item, self.min_span = item, min_span
         self.samples = collections.deque()  # (time.monotonic, values)
+        item.setTitle(title, color=TEXT, size="11pt")
+        item.setLabel("left", unit)
+        item.showGrid(x=True, y=True, alpha=0.12)
+        item.setXRange(-self.WINDOW, 0, padding=0)
+        item.setMouseEnabled(x=False, y=False)
+        item.hideButtons()
+        item.addLegend(offset=(-8, 4), labelTextColor=MUTED, brush=pg.mkBrush(PANEL + "cc"))
+        self.curves = [item.plot(name=name, pen=pg.mkPen(color, width=2)) for name, color in zip(names, SERIES)]
+        if setpoints:
+            dash = pg.QtCore.Qt.PenStyle.DashLine
+            self.curves += [item.plot(pen=pg.mkPen(color, width=1.5, style=dash)) for color in SERIES[:len(names)]]
 
     def add(self, values):
         """One sample of every series, NaN leaves a gap"""
@@ -176,73 +274,55 @@ class Plot:
         while now - self.samples[0][0] > self.WINDOW:
             self.samples.popleft()
 
+    def clear(self):
+        self.samples.clear()
+        for curve in self.curves:
+            curve.setData([], [])
+
     def draw(self):
-        c = self.canvas
-        c.delete("all")
-        left, top, right, bottom = 50, 22, self.WIDTH - 6, self.HEIGHT - 16
-        c.create_text(4, 3, anchor="nw", text=self.title, font=("TkDefaultFont", 9, "bold"))
-        for k, name in enumerate(self.names):
-            c.create_text(right - 48 * (len(self.names) - 1 - k), 3, anchor="ne", text=name, fill=self.COLORS[k])
-        c.create_rectangle(left, top, right, bottom, outline="#bbb")
-        c.create_text(left, bottom + 2, anchor="nw", text=f"-{self.WINDOW:g} s", fill="gray")
-        c.create_text(right, bottom + 2, anchor="ne", text="now", fill="gray")
-        finite = [v for _, values in self.samples for v in values if math.isfinite(v)]
-        if not finite:
+        import numpy as np
+
+        if not self.samples:
             return
-        lo, hi = min(finite), max(finite)
-        middle, half = (lo + hi) / 2, max(hi - lo, self.min_span) * 0.55
-        lo, hi = middle - half, middle + half
         now = self.samples[-1][0]
-
-        def x(t):
-            return right - (now - t) / self.WINDOW * (right - left)
-
-        def y(v):
-            return bottom - (v - lo) / (hi - lo) * (bottom - top)
-
-        if lo < 0 < hi:
-            c.create_line(left, y(0), right, y(0), fill="#ddd")
-        c.create_text(left - 3, top, anchor="ne", text=f"{hi:.4g}", fill="gray")
-        c.create_text(left - 3, bottom, anchor="se", text=f"{lo:.4g}", fill="gray")
-        n = len(self.names)
-        for k in range(len(self.samples[-1][1])):
-            style = {"fill": self.COLORS[k % n], **({"dash": (4, 3)} if k >= n else {})}  # dashed: a setpoint
-            segment = []  # a NaN ends the line, the next value starts a new one
-            for t, values in [*self.samples, (None, (math.nan,) * (k + 1))]:
-                if math.isfinite(values[k]):
-                    segment += (x(t), y(values[k]))
-                    continue
-                if len(segment) >= 4:
-                    c.create_line(*segment, **style)
-                segment = []
+        t = np.array([s[0] - now for s in self.samples])
+        v = np.array([s[1] for s in self.samples], dtype=float)
+        for k, curve in enumerate(self.curves):
+            curve.setData(t, v[:, k], connect="finite")  # a NaN breaks the line
+        finite = v[np.isfinite(v)]
+        if finite.size:
+            middle = (finite.min() + finite.max()) / 2
+            half = max(finite.max() - finite.min(), self.min_span) * 0.55
+            self.item.setYRange(middle - half, middle + half, padding=0)
 
 
 class UINode:
-    """Tkinter window: every topic live, the mass commands, the mode and the
-    RW goals.
+    """Qt window: every topic live, the graphs, the mass commands, the mode
+    and the RW goals.
 
-    One thread per hardware stream keeps the newest message, the window shows
-    it every PERIOD_MS. A stream that drops (node stopped) retries once a
-    second. The commands run in their own thread, so a slow reply never
-    freezes the window. The nodes check the values, a refused command shows
-    its reason in the status line.
+    One thread per hardware stream keeps the newest message, a QTimer shows it
+    every PERIOD_MS on the Qt thread. A stream that drops (node stopped)
+    retries once a second. The commands run in their own thread, so a slow
+    reply never freezes the window. The nodes check the values, a refused
+    command shows its reason in the status bar.
     """
 
     PERIOD_MS = 50  # window refresh, 20 Hz
 
-    def __init__(self, hw_host, rw_host, title="HIL rig"):
+    def __init__(self, hw_host, rw_host, amb_host, title="HIL rig"):
         """
         Args:
-            hw_host (str): address of the hardware node
-            rw_host (str): address of the RW control node
+            hw_host (str): address of the hardware node, host:port
+            rw_host (str): address of the RW control node, host:port
+            amb_host (str): address of the AMB control node, host:port
             title (str): window title
         """
-        import tkinter as tk
-        from tkinter import messagebox, ttk
+        import pyqtgraph as pg
+        from PySide6 import QtCore, QtGui, QtWidgets
 
-        self.messagebox = messagebox
         self.title = title
-        self.channel = self.stub = self.rw = None  # set by connect
+        self.channel = self.stub = self.rw = self.amb = None  # set by connect
+        self.links = {"hw": "IDLE", "rw": "IDLE", "amb": "IDLE"}  # channel connectivity, from the gRPC threads
         self.running = True
         self.lock = threading.Lock()
         self.latest = {topic: None for topic in TOPICS}  # (arrival ns, message)
@@ -252,213 +332,371 @@ class UINode:
         self.rates = {topic: 0.0 for topic in TOPICS}
         self.rate_counts = dict(self.counts)
         self.rate_time = time.monotonic()
-        self.results = queue.Queue()  # command results for the Tk thread
+        self.results = queue.Queue()  # command results for the Qt thread
         self.active_mode = "Idle"
         self.setpoint_deg = (math.nan,) * 3  # the goal this UI sent last, for the attitude graph
+        self.shown_state = {"rw": None, "amb": None}
 
-        self.root = tk.Tk()
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-        bold = ("TkDefaultFont", 9, "bold")
-        mono = ("TkFixedFont", 10)
+        self.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        self.app.setStyle("Fusion")
+        palette = QtGui.QPalette()
+        for role, color in (("Window", BG), ("WindowText", TEXT), ("Base", FIELD), ("AlternateBase", PANEL),
+                            ("Text", TEXT), ("Button", "#2a3038"), ("ButtonText", TEXT), ("Highlight", ACCENT),
+                            ("HighlightedText", "#ffffff"), ("ToolTipBase", PANEL), ("ToolTipText", TEXT),
+                            ("PlaceholderText", MUTED)):
+            palette.setColor(getattr(QtGui.QPalette.ColorRole, role), QtGui.QColor(color))
+        self.app.setPalette(palette)
+        self.app.setStyleSheet(STYLE)
+        pg.setConfigOptions(antialias=True, background=PANEL, foreground=MUTED)
+        self.app.aboutToQuit.connect(self._shutdown)
 
-        def value_label(parent, row, column, width=10):
-            var = tk.StringVar(value="---")
-            ttk.Label(parent, textvariable=var, font=mono, width=width, anchor="e").grid(
-                row=row, column=column, padx=6, pady=2)
-            return var
+        self.window = QtWidgets.QMainWindow()
+        self.window.resize(1560, 940)
+        central = QtWidgets.QWidget(objectName="central")
+        self.window.setCentralWidget(central)
+        root = QtWidgets.QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        W = QtWidgets
 
-        def stream_label(frame, row, columnspan):
-            var = tk.StringVar(value="connecting")
-            ttk.Label(frame, textvariable=var, foreground="gray").grid(
-                row=row, column=0, columnspan=columnspan, sticky="w", padx=6, pady=(4, 0))
-            return var
+        def label(text="", name=None, align=None):
+            widget = W.QLabel(text)
+            if name:
+                widget.setObjectName(name)
+            if align:
+                widget.setAlignment(align)
+            return widget
 
-        def entries(parent, row, values, width=7):
-            out = []
-            for column, value in enumerate(values, 1):
-                var = tk.StringVar(value=value)
-                ttk.Entry(parent, textvariable=var, width=width).grid(row=row, column=column, padx=3, pady=2)
-                out.append(var)
-            return out
+        def button(text, slot, name=None):
+            widget = W.QPushButton(text)
+            if name:
+                widget.setObjectName(name)
+            widget.clicked.connect(slot)
+            widget.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            return widget
 
-        # connection: where the nodes run, Connect (or Enter) switches to it
-        conn = ttk.LabelFrame(self.root, text="Connection", padding=6)
-        conn.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
+        def spin(low, high, value, decimals=None, step=1, width=80, suffix=""):
+            widget = W.QSpinBox() if decimals is None else W.QDoubleSpinBox()
+            if decimals is not None:
+                widget.setDecimals(decimals)
+            widget.setRange(low, high)
+            widget.setSingleStep(step)
+            widget.setValue(value)
+            widget.setSuffix(suffix)
+            widget.setMinimumWidth(width)
+            # arrows hidden by STYLE: NoButtons with a style sheet draws no text (Qt 6.12)
+            widget.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+            return widget
+
+        right = QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+
+        # top bar: name, connection, link lights, STOP ALL
+        top = W.QFrame(objectName="topbar")
+        bar = W.QHBoxLayout(top)
+        bar.setContentsMargins(16, 10, 16, 10)
+        bar.setSpacing(10)
+        bar.addWidget(label("HIL Attitude Rig", "appTitle"))
+        bar.addSpacing(24)
         hw_ip, hw_port = hw_host.rsplit(":", 1)
-        rw_port = rw_host.rsplit(":", 1)[1]
-        self.conn_vars = []
-        for text, value, width in (("Rig IP", hw_ip, 16), ("Hardware node port", hw_port, 7),
-                                   ("RW control node port", rw_port, 7)):
-            ttk.Label(conn, text=text, font=bold).pack(side="left", padx=(6, 2))
-            var = tk.StringVar(value=value)
-            entry = ttk.Entry(conn, textvariable=var, width=width)
-            entry.pack(side="left", padx=(0, 8))
-            entry.bind("<Return>", lambda event: self.on_connect())
-            self.conn_vars.append(var)
-        ttk.Button(conn, text="Connect", command=self.on_connect).pack(side="left", padx=6)
+        rw_port, amb_port = rw_host.rsplit(":", 1)[1], amb_host.rsplit(":", 1)[1]
+        self.ip_edit = W.QLineEdit(hw_ip)
+        self.ip_edit.setFixedWidth(150)
+        self.ip_edit.returnPressed.connect(self.on_connect)
+        self.hw_port_spin = spin(1, 65535, int(hw_port), width=70)
+        self.rw_port_spin = spin(1, 65535, int(rw_port), width=70)
+        self.amb_port_spin = spin(1, 65535, int(amb_port), width=70)
+        for text, widget in (("Rig IP", self.ip_edit), ("HW port", self.hw_port_spin),
+                             ("RW port", self.rw_port_spin), ("AMB port", self.amb_port_spin)):
+            bar.addWidget(label(text, "muted"))
+            bar.addWidget(widget)
+        bar.addWidget(button("Connect", self.on_connect, "primary"))
+        bar.addSpacing(18)
+        self.link_labels = {"hw": label(), "rw": label(), "amb": label()}
+        for widget in self.link_labels.values():
+            bar.addWidget(widget)
+        bar.addStretch(1)
+        bar.addWidget(button("STOP ALL   Esc", self.on_stop_all, "stopAll"))
+        root.addWidget(top)
 
-        # attitude
-        att = ttk.LabelFrame(self.root, text="Attitude (#9 SubscribeAttitude)", padding=6)
-        att.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
-        self.att_vars = {}
-        for row, (name, field, unit) in enumerate((
+        body = W.QHBoxLayout()
+        body.setContentsMargins(14, 8, 14, 8)
+        body.setSpacing(14)
+        root.addLayout(body, 1)
+
+        # left: mode, then RW goal, RW status, PD gains or AMB goal, AMB status
+        left = W.QVBoxLayout()
+        left.setSpacing(4)
+        left_widget = W.QWidget()
+        left_widget.setLayout(left)
+        left_widget.setFixedWidth(360)
+        body.addWidget(left_widget)
+
+        mode_box = W.QGroupBox("Mode")
+        mode_row = W.QHBoxLayout(mode_box)
+        self.mode_group = W.QButtonGroup(mode_box)
+        self.mode_buttons = {}
+        for mode in ("Idle", "RW", "AMB"):
+            widget = W.QPushButton(mode)
+            widget.setCheckable(True)
+            widget.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            self.mode_group.addButton(widget)
+            mode_row.addWidget(widget)
+            self.mode_buttons[mode] = widget
+        self.mode_buttons["Idle"].setChecked(True)
+        self.mode_group.buttonClicked.connect(lambda widget: self.on_mode(widget.text()))
+        left.addWidget(mode_box)
+
+        goal_box = W.QGroupBox("Reaction wheel goal")
+        goal = W.QGridLayout(goal_box)
+        goal.setVerticalSpacing(8)
+        self.hover_button = button("Hover   (0, 0, 0)", self.on_hover, "primary")
+        goal.addWidget(self.hover_button, 0, 0, 1, 3)
+        self.setpoint_spins = []
+        for column, name in enumerate(("Roll", "Pitch", "Yaw")):
+            goal.addWidget(label(f"{name} (deg)", "muted"), 1, column)
+            widget = spin(-180.0, 180.0, 0.0, decimals=1, width=70)
+            goal.addWidget(widget, 2, column)
+            self.setpoint_spins.append(widget)
+        self.moveto_button = button("Moveto", self.on_moveto, "primary")
+        goal.addWidget(self.moveto_button, 3, 0, 1, 3)
+        goal.addWidget(button("RW Stop", self.on_rw_stop, "danger"), 4, 0, 1, 3)
+        left.addWidget(goal_box)
+
+        def status_box(title, rows):
+            """A goal status box: the state chip, then one label per (name, key)
+
+            Returns:
+                tuple: (box, chip, labels by key)
+            """
+            box = W.QGroupBox(title)
+            grid = W.QGridLayout(box)
+            chip = label("---", "chip", QtCore.Qt.AlignmentFlag.AlignCenter)
+            grid.addWidget(chip, 0, 0, 1, 2)
+            labels = {}
+            for row, (name, key) in enumerate(rows, 1):
+                grid.addWidget(label(name, "muted"), row, 0)
+                widget = label("---", "value")
+                widget.setWordWrap(True)
+                grid.addWidget(widget, row, 1)
+                labels[key] = widget
+            grid.setColumnStretch(1, 1)
+            return box, chip, labels
+
+        manual_box = W.QGroupBox("Manual torque")
+        manual = W.QGridLayout(manual_box)
+        self.manual_spins = []
+        for column in range(4):
+            manual.addWidget(label(f"RW{column + 1} (Nm)", "muted"), 0, column)
+            widget = spin(-MAX_TORQUE_NM, MAX_TORQUE_NM, MANUAL_TORQUE_NM, decimals=3, step=0.005, width=60)
+            manual.addWidget(widget, 1, column)
+            self.manual_spins.append(widget)
+        self.manual_button = button("Manual", self.on_manual, "primary")
+        manual.addWidget(self.manual_button, 2, 0, 1, 4)
+        manual.addWidget(label("sent as they are until RW Stop or a fault,\n"
+                               "press again to change them", "muted"), 3, 0, 1, 4)
+        left.addWidget(manual_box)
+
+        rw_status_box, rw_chip, self.rw_status_labels = status_box("RW status", (
+            ("Holding", "holding"), ("Goal", "goal"), ("Torque mNm", "torque"), ("Reason", "reason"),
+            ("Stream", "stream")))
+        left.addWidget(rw_status_box)
+
+        gains_box = W.QGroupBox("PD gains (#5)")
+        gains = W.QGridLayout(gains_box)
+        for column, axis in enumerate(("x", "y", "z"), 1):
+            gains.addWidget(label(axis, "muted", QtCore.Qt.AlignmentFlag.AlignCenter), 0, column)
+        gains.addWidget(label("wn (rad/s)", "muted"), 1, 0)
+        gains.addWidget(label("zeta", "muted"), 2, 0)
+        # ReactionWheelControl starts at wn 0.5, zeta 1 on every axis
+        self.wn_spins = [spin(0.01, 20.0, 0.5, decimals=2, step=0.1, width=60) for _ in range(3)]
+        self.zeta_spins = [spin(0.01, 5.0, 1.0, decimals=2, step=0.1, width=60) for _ in range(3)]
+        for column, (wn, zeta) in enumerate(zip(self.wn_spins, self.zeta_spins), 1):
+            gains.addWidget(wn, 1, column)
+            gains.addWidget(zeta, 2, column)
+        gains.addWidget(button("Set gains", self.on_set_gains), 3, 0, 1, 4)
+        left.addWidget(gains_box)
+
+        amb_box = W.QGroupBox("Mass balancing goal")
+        amb_goal = W.QGridLayout(amb_box)
+        self.amb_spins = []
+        for column, name in enumerate(("Roll", "Pitch")):
+            amb_goal.addWidget(label(f"{name} (deg)", "muted"), 0, column)
+            widget = spin(-5.0, 5.0, 0.0, decimals=1, width=70)
+            amb_goal.addWidget(widget, 1, column)
+            self.amb_spins.append(widget)
+        self.balance_button = button("Balance", self.on_balance, "primary")
+        amb_goal.addWidget(self.balance_button, 2, 0, 1, 2)
+        amb_goal.addWidget(button("AMB Stop", self.on_amb_stop, "danger"), 3, 0, 1, 2)
+        amb_goal.addWidget(label("a mass under 0.05 m: all 4 go to 0.20 m first,\n"
+                                 "then one LQI step per 3.25 s", "muted"), 4, 0, 1, 2)
+        left.addWidget(amb_box)
+        amb_status_box, amb_chip, self.amb_status_labels = status_box("AMB status", (
+            ("Step", "cycle"), ("Tracking", "tracking"), ("Estimate deg", "estimate"), ("Targets m", "targets"),
+            ("Reason", "reason"), ("Stream", "stream")))
+        left.addWidget(amb_status_box)
+        left.addStretch(1)
+        self.chips = {"rw": rw_chip, "amb": amb_chip}
+        self.mode_panels = {"RW": (goal_box, manual_box, rw_status_box, gains_box), "AMB": (amb_box, amb_status_box)}
+
+        # center: the graphs
+        graphs = pg.GraphicsLayoutWidget()
+        graphs.ci.setSpacing(10)
+        self.plots = {
+            "attitude": Plot(pg, graphs.addPlot(row=0, col=0), "Attitude  (dashed: setpoint)",
+                             ("roll", "pitch", "yaw"), "deg", min_span=2.0, setpoints=True),
+            "rpm": Plot(pg, graphs.addPlot(row=1, col=0), "Wheel speed",
+                        ("RW1", "RW2", "RW3", "RW4"), "rpm", min_span=100.0),
+            "torque": Plot(pg, graphs.addPlot(row=2, col=0), "Body torque, RW control",
+                           ("x", "y", "z"), "mNm", min_span=2.0),
+            "masses": Plot(pg, graphs.addPlot(row=3, col=0), "Mass position  (dashed: AMB target)",
+                           ("M1", "M2", "M3", "M4"), "m", min_span=0.01, setpoints=True),
+        }
+        self.plots["masses"].item.setLabel("bottom", "s")
+        graph_box = W.QGroupBox("Graphs, last 10 s")
+        W.QVBoxLayout(graph_box).addWidget(graphs)
+        body.addWidget(graph_box, 1)
+
+        # right: telemetry numbers and the masses
+        tabs = W.QTabWidget()
+        tabs.setFixedWidth(410)
+        body.addWidget(tabs)
+
+        tele = W.QWidget()
+        tele_layout = W.QVBoxLayout(tele)
+        att_box = W.QGroupBox("Attitude (#9)")
+        att = W.QGridLayout(att_box)
+        self.att_labels = {}
+        for k, (name, field, unit) in enumerate((
             ("Roll", "roll", "deg"), ("Pitch", "pitch", "deg"), ("Yaw", "yaw", "deg"),
             ("X rate", "x_rate", "deg/s"), ("Y rate", "y_rate", "deg/s"), ("Z rate", "z_rate", "deg/s"),
         )):
-            ttk.Label(att, text=name, font=bold).grid(row=row, column=0, sticky="w", padx=6)
-            self.att_vars[field] = value_label(att, row, 1)
-            ttk.Label(att, text=unit).grid(row=row, column=2, sticky="w")
-        self.att_stream = stream_label(att, 6, 3)
+            row, column = (k % 3) * 2, (k // 3)
+            att.addWidget(label(f"{name}  {unit}", "muted"), row, column)
+            widget = label("---", "bigValue" if k < 3 else "value")
+            att.addWidget(widget, row + 1, column)
+            self.att_labels[field] = widget
+        self.att_stream = label("connecting", "muted")
+        att.addWidget(self.att_stream, 6, 0, 1, 2)
+        tele_layout.addWidget(att_box)
 
-        # reaction wheels, telemetry only: the RW control node sets the torques
-        wheels = ttk.LabelFrame(self.root, text="Reaction wheels (#9 SubscribeRWTele)", padding=6)
-        wheels.grid(row=1, column=1, sticky="nsew", padx=8, pady=4)
-        for column, head in enumerate(("Motor", "RPM", "Power (W)", "Vin (V)")):
-            ttk.Label(wheels, text=head, font=bold).grid(row=0, column=column, padx=6)
-        self.rw_vars = []
+        wheels_box = W.QGroupBox("Reaction wheels (#9)")
+        wheels = W.QGridLayout(wheels_box)
+        for column, head in enumerate(("", "rpm", "W", "V")):
+            wheels.addWidget(label(head, "muted", right), 0, column)
+        self.wheel_labels = []
         for k in range(4):
-            ttk.Label(wheels, text=f"RW{k + 1}").grid(row=k + 1, column=0, padx=6)
-            self.rw_vars.append([value_label(wheels, k + 1, column) for column in (1, 2, 3)])
-        self.rw_stream = stream_label(wheels, 5, 4)
+            dot = label(f"● RW{k + 1}")
+            dot.setStyleSheet(f"color: {SERIES[k]}; font-weight: 600;")
+            wheels.addWidget(dot, k + 1, 0)
+            row = [label("---", "value", right) for _ in range(3)]
+            for column, widget in enumerate(row, 1):
+                wheels.addWidget(widget, k + 1, column)
+            self.wheel_labels.append(row)
+        self.rw_stream = label("connecting", "muted")
+        wheels.addWidget(self.rw_stream, 5, 0, 1, 4)
+        tele_layout.addWidget(wheels_box)
+        tele_layout.addStretch(1)
+        tabs.addTab(tele, "Telemetry")
 
-        # mode and RW control
-        control = ttk.LabelFrame(self.root, text="Mode and RW control (#5 SetPDGains, #6 Execute, Stop)",
-                                 padding=6)
-        control.grid(row=1, column=2, rowspan=2, sticky="nsew", padx=8, pady=4)
-        modes = ttk.Frame(control)
-        modes.grid(row=0, column=0, columnspan=4, sticky="w")
-        ttk.Label(modes, text="Mode", font=bold).pack(side="left", padx=6)
-        self.mode = tk.StringVar(value="Idle")
-        for mode in ("Idle", "RW", "AMB"):
-            ttk.Radiobutton(modes, text=mode, value=mode, variable=self.mode, command=self.on_mode,
-                            state="disabled" if mode == "AMB" else "normal").pack(side="left", padx=4)
-        ttk.Label(modes, text="(AMB: no node yet)", foreground="gray").pack(side="left", padx=4)
-
-        goal = ttk.Frame(control)
-        goal.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
-        for column, head in enumerate(("", "Roll", "Pitch", "Yaw (deg)")):
-            ttk.Label(goal, text=head, font=bold).grid(row=0, column=column)
-        self.setpoint_vars = entries(goal, 1, ("0.0", "0.0", "0.0"))
-        self.rw_buttons = [
-            ttk.Button(goal, text="Moveto", command=self.on_moveto),
-            ttk.Button(goal, text="Hover", command=self.on_hover),
-        ]
-        self.rw_buttons[0].grid(row=1, column=4, padx=3)
-        self.rw_buttons[1].grid(row=1, column=5, padx=3)
-        ttk.Button(goal, text="RW Stop", command=self.on_rw_stop).grid(row=1, column=6, padx=3)
-
-        status = ttk.Frame(control)
-        status.grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
-        self.rw_status_vars = {}
-        for row, (name, key) in enumerate((
-            ("State", "state"), ("Holding", "holding"), ("Goal", "goal"),
-            ("Body torque (mNm)", "torque"), ("Reason", "reason"), ("Stream", "stream"),
-        )):
-            ttk.Label(status, text=name, font=bold).grid(row=row, column=0, sticky="w", padx=6)
-            var = tk.StringVar(value="---")
-            ttk.Label(status, textvariable=var, font=mono).grid(row=row, column=1, sticky="w", padx=6)
-            self.rw_status_vars[key] = var
-
-        gains = ttk.Frame(control)
-        gains.grid(row=3, column=0, columnspan=4, sticky="w", pady=(6, 0))
-        for column, head in enumerate(("PD", "x", "y", "z")):
-            ttk.Label(gains, text=head, font=bold).grid(row=0, column=column)
-        ttk.Label(gains, text="wn (rad/s)").grid(row=1, column=0, sticky="w")
-        ttk.Label(gains, text="zeta").grid(row=2, column=0, sticky="w")
-        # ReactionWheelControl starts at wn 0.5, zeta 1 on every axis
-        self.wn_vars = entries(gains, 1, ("0.5", "0.5", "0.5"))
-        self.zeta_vars = entries(gains, 2, ("1.0", "1.0", "1.0"))
-        ttk.Button(gains, text="Set gains", command=self.on_set_gains).grid(row=1, column=4, rowspan=2, padx=6)
-
-        # masses: positions and the commands
-        mass = ttk.LabelFrame(self.root, text="Masses (#9 SubscribeMassDist, #10 SetMassPosition, "
-                                              "SetMassRelative, MassGoHome, MassStop)", padding=6)
-        mass.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=8, pady=4)
-        heads = ("Servo", "Position (m)", "Speed (RPM)", "Acc", "Absolute (m)", "", "Relative (m)", "", "")
-        for column, head in enumerate(heads):
-            ttk.Label(mass, text=head, font=bold).grid(row=0, column=column, padx=6)
-        self.mass_vars, self.speed_vars, self.acc_vars, self.abs_vars, self.rel_vars = [], [], [], [], []
+        masses = W.QWidget()
+        mass_layout = W.QVBoxLayout(masses)
+        self.mass_labels, self.speed_spins, self.acc_spins, self.abs_spins, self.rel_spins = [], [], [], [], []
         for k in range(4):
-            row = k + 1
-            ttk.Label(mass, text=f"M{k + 1}").grid(row=row, column=0, padx=6)
-            self.mass_vars.append(value_label(mass, row, 1))
-            row_vars = [tk.StringVar(value=v) for v in (str(DEFAULT_SPEED), "255", "0.0", "0.01")]
-            for column, var in zip((2, 3, 4, 6), row_vars):
-                ttk.Entry(mass, textvariable=var, width=8).grid(row=row, column=column, padx=4, pady=2)
-            ttk.Button(mass, text="Go to", command=lambda i=k: self.on_abs(i)).grid(row=row, column=5, padx=2)
-            ttk.Button(mass, text="Move", command=lambda i=k: self.on_rel(i)).grid(row=row, column=7, padx=2)
-            ttk.Button(mass, text="Stop", command=lambda i=k: self.on_stop(i)).grid(row=row, column=8, padx=2)
-            for store, var in zip((self.speed_vars, self.acc_vars, self.abs_vars, self.rel_vars), row_vars):
-                store.append(var)
-        bottom = ttk.Frame(mass)
-        bottom.grid(row=5, column=0, columnspan=len(heads), sticky="ew", pady=(6, 0))
-        tk.Button(bottom, text="STOP ALL (Esc)", bg="#c62828", fg="white", activebackground="#b71c1c",
-                  activeforeground="white", command=self.on_stop_all).pack(side="left", padx=6)
-        ttk.Button(bottom, text="Home all", command=self.on_home_all).pack(side="left", padx=6)
-        self.root.bind("<Escape>", lambda event: self.on_stop_all())
-        self.mass_stream = tk.StringVar(value="connecting")
-        ttk.Label(bottom, textvariable=self.mass_stream, foreground="gray").pack(side="left", padx=6)
+            box = W.QGroupBox(f"Mass M{k + 1}  (#10)")
+            grid = W.QGridLayout(box)
+            position = label("---", "bigValue")
+            grid.addWidget(label("position (m)", "muted"), 0, 0)
+            grid.addWidget(position, 0, 1, 1, 2)
+            grid.addWidget(button("Stop", lambda _=False, i=k: self.on_stop(i), "danger"), 0, 3)
+            speed = spin(0, 3000, DEFAULT_SPEED, width=60)
+            acc = spin(0, 255, 255, width=50)
+            absolute = spin(-0.5, 0.5, 0.0, decimals=3, step=0.01, width=60)
+            relative = spin(-0.5, 0.5, 0.01, decimals=3, step=0.01, width=60)
+            for column, (text, widget) in enumerate((("speed rpm", speed), ("acc", acc))):
+                grid.addWidget(label(text, "muted"), 1, column * 2)
+                grid.addWidget(widget, 1, column * 2 + 1)
+            grid.addWidget(absolute, 2, 0)
+            grid.addWidget(button("Go to", lambda _=False, i=k: self.on_abs(i)), 2, 1)
+            grid.addWidget(relative, 2, 2)
+            grid.addWidget(button("Move", lambda _=False, i=k: self.on_rel(i)), 2, 3)
+            mass_layout.addWidget(box)
+            for store, widget in zip((self.mass_labels, self.speed_spins, self.acc_spins, self.abs_spins,
+                                      self.rel_spins), (position, speed, acc, absolute, relative)):
+                store.append(widget)
+        home_row = W.QHBoxLayout()
+        home_row.addWidget(button("Home all", self.on_home_all))
+        self.mass_stream = label("connecting", "muted")
+        home_row.addWidget(self.mass_stream, 1)
+        mass_layout.addLayout(home_row)
+        mass_layout.addStretch(1)
+        scroll = W.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(masses)
+        tabs.addTab(scroll, "Masses")
 
-        self.status = tk.StringVar()
-        ttk.Label(self.root, textvariable=self.status, padding=8).grid(row=4, column=0, columnspan=3, sticky="w")
+        self.status = self.window.statusBar()
+        QtGui.QShortcut(QtGui.QKeySequence("Escape"), self.window, self.on_stop_all,
+                        context=QtCore.Qt.ShortcutContext.ApplicationShortcut)
 
-        # RW graphs, sampled every refresh
-        graphs = ttk.LabelFrame(self.root, text="RW graphs", padding=6)
-        graphs.grid(row=3, column=0, columnspan=3, sticky="nsew", padx=8, pady=4)
-        self.plots = {
-            "attitude": Plot(graphs, "Attitude (deg), dashed: setpoint", ("roll", "pitch", "yaw"), min_span=2.0),
-            "rpm": Plot(graphs, "Wheel speed (rpm)", ("RW1", "RW2", "RW3", "RW4"), min_span=100.0),
-            "torque": Plot(graphs, "Body torque, RW control (mNm)", ("x", "y", "z"), min_span=2.0),
-        }
-        for column, plot in enumerate(self.plots.values()):
-            plot.canvas.grid(row=0, column=column, padx=4)
-
-        self._set_rw_buttons()
-        self.connect(hw_host, rw_host)
+        self.QtWidgets = W
+        self._show_mode()
+        self.connect(hw_host, rw_host, amb_host)
         for topic in TOPICS:
             threading.Thread(target=self._listen, args=(topic,), daemon=True).start()
-        self.root.after(self.PERIOD_MS, self.tick)
+        self.timer = QtCore.QTimer()
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(self.PERIOD_MS)
 
     # connection
 
-    def connect(self, hw_host, rw_host):
+    def connect(self, hw_host, rw_host, amb_host):
         """Connects to the nodes at these addresses and drops the old ones. A
-        goal running on the old RW control node stops: its stream is cancelled.
+        goal running on an old control node stops: its stream is cancelled.
 
         Args:
             hw_host (str): address of the hardware node, host:port
             rw_host (str): address of the RW control node, host:port
+            amb_host (str): address of the AMB control node, host:port
         """
-        old_channel, old_rw = self.channel, self.rw
-        self.rw = RWClient(rw_host)
+        old_channel, old_rw, old_amb = self.channel, self.rw, self.amb
+        self.rw, self.amb = RWClient(rw_host), AMBClient(amb_host)
         with self.lock:
             self.channel = grpc.insecure_channel(hw_host)
             self.stub = hardware_pb2_grpc.HardwareServiceStub(self.channel)
             self.latest = {topic: None for topic in TOPICS}
             self.errors = {topic: "connecting" for topic in TOPICS}
+        for key, channel in (("hw", self.channel), ("rw", self.rw.channel), ("amb", self.amb.channel)):
+            channel.subscribe(lambda state, key=key, channel=channel: self._link(key, channel, state),
+                              try_to_connect=True)
         for plot in self.plots.values():
-            plot.samples.clear()
-        for var in self.rw_status_vars.values():
-            var.set("---")
+            plot.clear()
+        for widget in (*self.rw_status_labels.values(), *self.amb_status_labels.values()):
+            widget.setText("---")
+        self.shown_state = {"rw": None, "amb": None}
         self.setpoint_deg = (math.nan,) * 3
-        self.root.title(f"{self.title} - hardware {hw_host}, RW {rw_host}")
-        self.status.set(f"Hardware node at {hw_host}, RW control node at {rw_host}")
+        self.hw_host, self.rw_host, self.amb_host = hw_host, rw_host, amb_host
+        self.window.setWindowTitle(f"{self.title} - hardware {hw_host}, RW {rw_host}, AMB {amb_host}")
+        self.status.showMessage(f"Hardware node at {hw_host}, RW control node at {rw_host}, "
+                                f"AMB control node at {amb_host}")
         if old_rw is not None:
             old_rw.close()
+            old_amb.close()
             # ends every stream on it, the listeners subscribe again on the new
             # one. Not stream.cancel(): a listener may already have a new stream there
             old_channel.close()
 
+    def _link(self, key, channel, state):
+        """Connectivity callback of a channel, from a gRPC thread"""
+        if channel in (self.channel, self.rw.channel, self.amb.channel):
+            self.links[key] = state.name if hasattr(state, "name") else str(state)
+
     def on_connect(self):
-        host = self.conn_vars[0].get().strip()
-        try:
-            ports = [int(var.get()) for var in self.conn_vars[1:]]
-        except ValueError:
-            ports = []
-        if not host or len(ports) != 2 or not all(0 < port < 65536 for port in ports):
-            self.status.set("Connect: needs the rig IP and two ports 1-65535")
+        host = self.ip_edit.text().strip()
+        if not host:
+            self.status.showMessage("Connect: needs the rig IP")
             return
-        self.connect(f"{host}:{ports[0]}", f"{host}:{ports[1]}")
+        self.connect(f"{host}:{self.hw_port_spin.value()}", f"{host}:{self.rw_port_spin.value()}",
+                     f"{host}:{self.amb_port_spin.value()}")
 
     # hardware streams, one thread each
 
@@ -488,112 +726,109 @@ class UINode:
     # commands, one thread each
 
     def _in_thread(self, text, run):
-        """Runs run() in its own thread, its returned text goes to the status line"""
-        self.status.set(f"{text} ...")
+        """Runs run() in its own thread, its returned text goes to the status bar"""
+        self.status.showMessage(f"{text} ...")
         threading.Thread(target=lambda: self.results.put(run()), daemon=True).start()
 
     def _command(self, text, method, request):
         """One unary command to the hardware node"""
+        stub = self.stub
+
         def run():
             try:
-                getattr(self.stub, method)(request, timeout=COMMAND_TIMEOUT)
+                getattr(stub, method)(request, timeout=COMMAND_TIMEOUT)
             except grpc.RpcError as error:
                 return f"{text}: refused, {error.code().name}: {error.details()}"
             return f"{text}: sent"
 
         self._in_thread(text, run)
 
-    def _move_values(self, k, dist_var, what):
-        """(dist, speed, acc) from row k, None and a status message if one is not a number"""
-        try:
-            dist = float(dist_var.get())
-            speed = int(self.speed_vars[k].get())
-            acc = int(self.acc_vars[k].get())
-        except ValueError:
-            self.status.set(f"M{k + 1}: {what}, speed and acc must be numbers (speed and acc whole)")
-            return None
-        if speed < 0 or acc < 0:
-            self.status.set(f"M{k + 1}: speed and acc must not be negative")
-            return None
-        return dist, speed, acc
-
     def on_abs(self, k):
-        values = self._move_values(k, self.abs_vars[k], "absolute position")
-        if values:
-            dist, speed, acc = values
-            self._command(f"M{k + 1} go to {dist:g} m at {speed} RPM", "SetMassPosition",
-                          hardware_pb2.MassPositionCommand(motor_id=k + 1, position=dist, speed=speed, acc=acc))
+        dist, speed, acc = self.abs_spins[k].value(), self.speed_spins[k].value(), self.acc_spins[k].value()
+        self._command(f"M{k + 1} go to {dist:g} m at {speed} RPM", "SetMassPosition",
+                      hardware_pb2.MassPositionCommand(motor_id=k + 1, position=dist, speed=speed, acc=acc))
 
     def on_rel(self, k):
-        values = self._move_values(k, self.rel_vars[k], "relative distance")
-        if values:
-            dist, speed, acc = values
-            self._command(f"M{k + 1} move {dist:+g} m at {speed} RPM", "SetMassRelative",
-                          hardware_pb2.MassRelativeCommand(motor_id=k + 1, distance=dist, speed=speed, acc=acc))
+        dist, speed, acc = self.rel_spins[k].value(), self.speed_spins[k].value(), self.acc_spins[k].value()
+        self._command(f"M{k + 1} move {dist:+g} m at {speed} RPM", "SetMassRelative",
+                      hardware_pb2.MassRelativeCommand(motor_id=k + 1, distance=dist, speed=speed, acc=acc))
 
     def on_stop(self, k):
-        try:
-            acc = int(self.acc_vars[k].get())
-        except ValueError:
-            acc = 0  # a stop is never refused for a bad entry, 0 stops at once
-        acc = acc if 0 <= acc <= 255 else 0
-        self._command(f"M{k + 1} stop (acc {acc})", "MassStop",
-                      hardware_pb2.MassStopCommand(motor_id=k + 1, acc=acc))
+        acc = self.acc_spins[k].value()
+        self._command(f"M{k + 1} stop (acc {acc})", "MassStop", hardware_pb2.MassStopCommand(motor_id=k + 1, acc=acc))
 
     def on_stop_all(self):
-        """No question first: all 4 masses and the wheels stop at once"""
+        """No question first: AMB, all 4 masses and the wheels stop at once"""
         self._command("STOP ALL masses", "MassStop", hardware_pb2.MassStopCommand())
-        threading.Thread(target=lambda: self.results.put(self.rw.stop()), daemon=True).start()
+        for client in (self.rw, self.amb):
+            threading.Thread(target=lambda c=client: self.results.put(c.stop()), daemon=True).start()
 
     def on_home_all(self):
-        if self.messagebox.askyesno("Home all", "Send all 4 masses home?", parent=self.root):
+        W = self.QtWidgets
+        answer = W.QMessageBox.question(self.window, "Home all", "Send all 4 masses home?")
+        if answer == W.QMessageBox.StandardButton.Yes:
             self._command("Home all", "MassGoHome", hardware_pb2.MassGoHomeCommand())
 
-    # mode and RW goals
+    # mode and goals
 
-    def _set_rw_buttons(self):
-        state = "normal" if self.active_mode == "RW" else "disabled"
-        for button in self.rw_buttons:
-            button.configure(state=state)
+    def _show_mode(self):
+        """The goal buttons of the active mode only, AMB mode shows its panels
+        instead of the RW ones"""
+        for widget in (self.hover_button, self.moveto_button, self.manual_button):
+            widget.setEnabled(self.active_mode == "RW")
+        self.balance_button.setEnabled(self.active_mode == "AMB")
+        for mode, boxes in self.mode_panels.items():
+            for box in boxes:
+                box.setVisible(mode == ("AMB" if self.active_mode == "AMB" else "RW"))
 
-    def on_mode(self):
+    def on_mode(self, mode):
         """Leaving a mode goes through its Stop first, then the new mode"""
-        mode = self.mode.get()
         if mode == self.active_mode:
             return
         if self.active_mode == "RW":
             self._in_thread("Leaving RW mode, RW Stop", self.rw.stop)
+        elif self.active_mode == "AMB":
+            self._in_thread("Leaving AMB mode, AMB Stop", self.amb.stop)
         self.active_mode = mode
-        self._set_rw_buttons()
+        self.mode_buttons[mode].setChecked(True)
+        self._show_mode()
+
+    def on_balance(self):
+        roll, pitch = (math.radians(widget.value()) for widget in self.amb_spins)
+        self.amb.execute(amb_control_pb2.AMBGoal(roll=roll, pitch=pitch))
+        self.status.showMessage("AMB Balance sent")
+
+    def on_amb_stop(self):
+        self._in_thread("AMB Stop", self.amb.stop)
 
     def on_hover(self):
         self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER))
         self.setpoint_deg = (0.0, 0.0, 0.0)
-        self.status.set("RW Hover sent")
+        self.status.showMessage("RW Hover sent")
 
     def on_moveto(self):
-        try:
-            roll, pitch, yaw = (math.radians(float(var.get())) for var in self.setpoint_vars)
-        except ValueError:
-            self.status.set("Moveto: roll, pitch and yaw must be numbers (deg)")
-            return
+        roll, pitch, yaw = (math.radians(widget.value()) for widget in self.setpoint_spins)
         self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MOVETO, roll=roll, pitch=pitch, yaw=yaw))
-        self.setpoint_deg = tuple(math.degrees(angle) for angle in (roll, pitch, yaw))
-        self.status.set("RW Moveto sent")
+        self.setpoint_deg = tuple(widget.value() for widget in self.setpoint_spins)
+        self.status.showMessage("RW Moveto sent")
+
+    def on_manual(self):
+        torques = [widget.value() for widget in self.manual_spins]
+        self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MANUAL, **{
+            f"torque_motor{k}": t for k, t in enumerate(torques, 1)}))
+        self.setpoint_deg = (math.nan,) * 3  # no goal attitude
+        self.status.showMessage(f"RW Manual sent, {' '.join(f'{t:+.3f}' for t in torques)} Nm")
 
     def on_rw_stop(self):
         self._in_thread("RW Stop", self.rw.stop)
 
     def on_set_gains(self):
-        try:
-            wn = [float(var.get()) for var in self.wn_vars]
-            zeta = [float(var.get()) for var in self.zeta_vars]
-        except ValueError:
-            self.status.set("PD gains must be numbers")
-            return
+        wn = [widget.value() for widget in self.wn_spins]
+        zeta = [widget.value() for widget in self.zeta_spins]
         gains = rw_control_pb2.PDGains(wn_x=wn[0], wn_y=wn[1], wn_z=wn[2],
                                        zeta_x=zeta[0], zeta_y=zeta[1], zeta_z=zeta[2])
-        self._in_thread("Set PD gains", lambda: self.rw.set_gains(gains))
+        rw = self.rw
+        self._in_thread("Set PD gains", lambda: rw.set_gains(gains))
 
     # window
 
@@ -601,37 +836,73 @@ class UINode:
     def _fmt(value, spec):
         return "---" if math.isnan(value) else format(value, spec)
 
-    def _stream_text(self, topic, entry, error, age_name):
+    def _stream_text(self, topic, entry, error):
         if error is not None:
             return f"{error}, retrying" if error != "connecting" else "connecting"
         arrival_ns, msg = entry
         # from another machine, this includes the clock offset to the rig
         age_ms = (arrival_ns - msg.header.stamp.ToNanoseconds()) / 1e6
-        return f"{self.rates[topic]:5.0f} Hz   seq {msg.header.seq}   {age_name} {age_ms:6.1f} ms"
+        return f"{self.rates[topic]:.0f} Hz   ·   seq {msg.header.seq}   ·   age {age_ms:.1f} ms"
+
+    def _show_links(self):
+        colors = {"READY": GREEN, "CONNECTING": ORANGE, "TRANSIENT_FAILURE": RED, "IDLE": GRAY, "SHUTDOWN": GRAY}
+        names = {"READY": "connected", "CONNECTING": "connecting", "TRANSIENT_FAILURE": "no answer",
+                 "IDLE": "idle", "SHUTDOWN": "closed"}
+        for key, text in (("hw", "Hardware"), ("rw", "RW control"), ("amb", "AMB")):
+            state = self.links[key]
+            self.link_labels[key].setText(
+                f"<span style='color:{colors.get(state, GRAY)}; font-size:16px'>●</span> "
+                f"{text} <span style='color:{MUTED}'>{names.get(state, state.lower())}</span>")
+
+    def _show_goal(self, key, client, state_name, labels):
+        """The parts every goal status has: state chip, reason (red on a
+        fault), stream. Returns (status, running)"""
+        status, age, error = client.snapshot()
+        if status is not None:
+            state = state_name(status.state)
+            if state != self.shown_state[key]:
+                self.chips[key].setText(state)
+                self.chips[key].setStyleSheet(f"background: {STATE_COLORS.get(state, GRAY)};")
+                self.shown_state[key] = state
+            labels["reason"].setText(status.reason or "-")
+            fault = state == "STOP" and status.reason not in ("", "Stop command", "goal stream closed")
+            labels["reason"].setStyleSheet(f"color: {RED};" if fault else "")
+        running = status is not None and state != "STOP"
+        if error is not None:
+            labels["stream"].setText(error)
+        elif running and age > STATUS_STALE:
+            labels["stream"].setText(f"no status for {age:.1f} s")
+        elif status is not None:
+            labels["stream"].setText(f"seq {status.header.seq}")
+        return status, running
+
+    def _show_amb(self):
+        labels = self.amb_status_labels
+        status, running = self._show_goal("amb", self.amb, lambda state: amb_control_pb2.AMBState.Name(
+            state).removeprefix("AMB_"), labels)
+        if status is not None:
+            labels["cycle"].setText("centering at 0.20 m" if status.centering else str(status.cycle))
+            labels["tracking"].setText("yes" if status.tracking else "no, holding targets")
+            labels["tracking"].setStyleSheet("" if status.tracking else f"color: {ORANGE};")
+            labels["estimate"].setText(f"{math.degrees(status.roll_est):+.2f} {math.degrees(status.pitch_est):+.2f}")
+            labels["targets"].setText(" ".join(f"{d:.3f}" for d in status.targets) or "-")
+        return status, running
 
     def _show_rw(self):
-        status, age, error = self.rw.snapshot()
-        v = self.rw_status_vars
+        labels = self.rw_status_labels
+        status, running = self._show_goal("rw", self.rw, lambda state: rw_control_pb2.RWState.Name(
+            state).removeprefix("RW_"), labels)
         if status is not None:
-            v["state"].set(rw_control_pb2.RWState.Name(status.state).removeprefix("RW_"))
-            v["holding"].set("yes" if status.holding else "no")
-            v["goal"].set(str(status.goal))
-            v["torque"].set(" ".join(f"{1000 * t:+7.2f}" for t in (status.torque_x, status.torque_y,
-                                                                     status.torque_z)))
-            v["reason"].set(status.reason or "-")
-        running = status is not None and status.state != rw_control_pb2.RW_STOP
-        if error is not None:
-            v["stream"].set(error)
-        elif running and age > STATUS_STALE:
-            v["stream"].set(f"no status for {age:.1f} s")
-        elif status is not None:
-            v["stream"].set(f"seq {status.header.seq}")
+            labels["holding"].setText("yes" if status.holding else "no")
+            labels["holding"].setStyleSheet(f"color: {GREEN};" if status.holding else "")
+            labels["goal"].setText(str(status.goal))
+            labels["torque"].setText(" ".join(f"{1000 * t:+.2f}" for t in (status.torque_x, status.torque_y,
+                                                                          status.torque_z)))
+        return status, running
 
-    def _plot(self, latest):
+    def _plot(self, latest, status, running, amb_status, amb_running):
         """One sample per graph from the newest messages, NaN until the first came"""
-        att, tele = latest["attitude"], latest["rwtele"]
-        status = self.rw.snapshot()[0]
-        running = status is not None and status.state != rw_control_pb2.RW_STOP
+        att, tele, masses = latest["attitude"], latest["rwtele"], latest["massdist"]
         setpoint = self.setpoint_deg if running else (math.nan,) * 3  # no goal, no setpoint line
         self.plots["attitude"].add(((math.nan,) * 3 if att is None else
                                     tuple(math.degrees(getattr(att[1], f)) for f in ("roll", "pitch", "yaw")))
@@ -639,6 +910,10 @@ class UINode:
         self.plots["rpm"].add((math.nan,) * 4 if tele is None else tuple(m.rpm for m in tele[1].motors))
         self.plots["torque"].add((math.nan,) * 3 if status is None else
                                  tuple(1000 * t for t in (status.torque_x, status.torque_y, status.torque_z)))
+        targets = tuple(amb_status.targets) if amb_running and len(amb_status.targets) == 4 else (math.nan,) * 4
+        self.plots["masses"].add(((math.nan,) * 4 if masses is None else
+                                  (masses[1].dist_one, masses[1].dist_two, masses[1].dist_three,
+                                   masses[1].dist_four)) + targets)
         for plot in self.plots.values():
             plot.draw()
 
@@ -653,50 +928,57 @@ class UINode:
 
         if latest["attitude"] is not None:
             msg = latest["attitude"][1]
-            for field, var in self.att_vars.items():
-                var.set(self._fmt(math.degrees(getattr(msg, field)), "10.3f"))
-            self.att_stream.set(self._stream_text("attitude", latest["attitude"], errors["attitude"], "latency"))
-        else:
-            self.att_stream.set(errors["attitude"] or "connecting")
+            for field, widget in self.att_labels.items():
+                widget.setText(self._fmt(math.degrees(getattr(msg, field)), "+.2f"))
+        self.att_stream.setText(self._stream_text("attitude", latest["attitude"], errors["attitude"])
+                                if latest["attitude"] else errors["attitude"] or "connecting")
 
         if latest["rwtele"] is not None:
             msg = latest["rwtele"][1]
-            for motor, row in zip(msg.motors, self.rw_vars):
-                for var, value, spec in zip(row, (motor.rpm, motor.power, motor.vin), ("10.1f", "9.2f", "8.2f")):
-                    var.set(self._fmt(value, spec))
-            self.rw_stream.set(self._stream_text("rwtele", latest["rwtele"], errors["rwtele"], "age"))
-        else:
-            self.rw_stream.set(errors["rwtele"] or "connecting")
+            for motor, row in zip(msg.motors, self.wheel_labels):
+                for widget, value, spec in zip(row, (motor.rpm, motor.power, motor.vin), (".0f", ".2f", ".2f")):
+                    widget.setText(self._fmt(value, spec))
+        self.rw_stream.setText(self._stream_text("rwtele", latest["rwtele"], errors["rwtele"])
+                               if latest["rwtele"] else errors["rwtele"] or "connecting")
 
         if latest["massdist"] is not None:
             msg = latest["massdist"][1]
-            positions = (msg.dist_one, msg.dist_two, msg.dist_three, msg.dist_four)
-            for var, position in zip(self.mass_vars, positions):
-                var.set(self._fmt(position, "10.4f"))
-            self.mass_stream.set(self._stream_text("massdist", latest["massdist"], errors["massdist"], "age"))
-        else:
-            self.mass_stream.set(errors["massdist"] or "connecting")
+            for widget, position in zip(self.mass_labels, (msg.dist_one, msg.dist_two, msg.dist_three,
+                                                           msg.dist_four)):
+                widget.setText(self._fmt(position, "+.4f"))
+        self.mass_stream.setText(self._stream_text("massdist", latest["massdist"], errors["massdist"])
+                                 if latest["massdist"] else errors["massdist"] or "connecting")
 
-        self._show_rw()
-        self._plot(latest)
+        self._show_links()
+        status, running = self._show_rw()
+        amb_status, amb_running = self._show_amb()
+        self._plot(latest, status, running, amb_status, amb_running)
         while True:
             try:
-                self.status.set(self.results.get_nowait())
+                self.status.showMessage(self.results.get_nowait())
             except queue.Empty:
                 break
-        self.root.after(self.PERIOD_MS, self.tick)
 
     def run(self):
-        self.root.mainloop()
+        self.window.show()
+        self.app.exec()
 
     def close(self):
-        """Cancels the goal stream (the wheels stop) and every hardware stream"""
+        """Closes the window, see _shutdown"""
+        self.window.close()
+        self.app.quit()
+
+    def _shutdown(self):
+        """Cancels the goal streams (the wheels and the masses stop) and every hardware stream"""
+        if not self.running:
+            return
         self.running = False
+        self.timer.stop()
         self.rw.close()
+        self.amb.close()
         for stream in list(self.streams.values()):
             stream.cancel()
         self.channel.close()
-        self.root.destroy()
 
 
 def main():
@@ -704,8 +986,9 @@ def main():
     parser.add_argument("--host", default="localhost", help="address of the machine running the nodes")
     parser.add_argument("--hw-port", type=int, default=HW_PORT, help="hardware node port")
     parser.add_argument("--rw-port", type=int, default=RW_PORT, help="RW control node port")
+    parser.add_argument("--amb-port", type=int, default=AMB_PORT, help="AMB control node port")
     args = parser.parse_args()
-    UINode(f"{args.host}:{args.hw_port}", f"{args.host}:{args.rw_port}").run()
+    UINode(f"{args.host}:{args.hw_port}", f"{args.host}:{args.rw_port}", f"{args.host}:{args.amb_port}").run()
 
 
 if __name__ == "__main__":

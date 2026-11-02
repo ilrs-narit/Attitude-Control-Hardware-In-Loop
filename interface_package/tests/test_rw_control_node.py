@@ -72,7 +72,9 @@ class RWNodeTestBase(unittest.TestCase):
         self.stub = rw_control_pb2_grpc.RWControlServiceStub(channel)
 
         deadline = time.time() + 2.0
-        while None in self.node.newest.values():  # both hardware streams connected
+        # both hardware streams connected, and the VESC thread read once: the
+        # hardware node publishes NaN rpm before that, a goal would be refused
+        while None in self.node.newest.values() or math.isnan(self.node.newest["rwtele"][0].motors[0].rpm):
             self.assertLess(time.time(), deadline, "no data from the hardware node")
             time.sleep(0.01)
 
@@ -155,6 +157,22 @@ class TestGoals(RWNodeTestBase):
             self.assertEqual(caught.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
         self.assertEqual(self.rw.torques, [])
 
+    def test_manual_sends_the_4_torques_as_they_are(self):
+        manual = rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MANUAL, torque_motor1=MAX_TORQUE_NM,
+                                       torque_motor2=-0.02, torque_motor3=0.0, torque_motor4=0.01)
+        stream, statuses = self.execute(manual, 10)
+        stream.cancel()
+        self.assertEqual({s.state for s in statuses}, {rw_control_pb2.RW_MANUAL})
+        self.assertIn((MAX_TORQUE_NM, -0.02, 0.0, 0.01), self.rw.torques)
+        self.assertNotEqual(statuses[-1].torque_x, 0.0)
+
+    def test_manual_over_the_limit_or_nan_is_refused(self):
+        for torque in (MAX_TORQUE_NM + 0.001, math.nan):
+            with self.assertRaises(grpc.RpcError) as caught:
+                self.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MANUAL, torque_motor3=torque), 1)
+            self.assertEqual(caught.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(self.rw.torques, [])
+
     def test_pd_gains_must_be_above_zero(self):
         gains = rw_control_pb2.PDGains(wn_x=1, wn_y=1, wn_z=1, zeta_x=1, zeta_y=1, zeta_z=0)
         with self.assertRaises(grpc.RpcError) as caught:
@@ -165,8 +183,8 @@ class TestGoals(RWNodeTestBase):
 
 
 class TestFaults(RWNodeTestBase):
-    def assert_fault_stops(self, make_fault, reason):
-        stream, _ = self.execute(HOVER, 5)
+    def assert_fault_stops(self, make_fault, reason, goal=HOVER):
+        stream, _ = self.execute(goal, 5)
         make_fault()
         last = list(stream)[-1]
         self.assertEqual(last.state, rw_control_pb2.RW_STOP)
@@ -175,6 +193,10 @@ class TestFaults(RWNodeTestBase):
 
     def test_wheel_at_7000_rpm(self):
         self.assert_fault_stops(lambda: self.rw.feedback_values[1].update(rpm=-7000.0), "wheel 2 at -7000 rpm")
+
+    def test_wheel_at_7000_rpm_stops_manual_too(self):
+        manual = rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MANUAL, torque_motor2=MAX_TORQUE_NM)
+        self.assert_fault_stops(lambda: self.rw.feedback_values[1].update(rpm=7000.0), "wheel 2 at 7000 rpm", manual)
 
     def test_vesc_not_answering(self):
         self.assert_fault_stops(lambda: self.rw.feedback_values.__setitem__(2, None), "wheel 3: VESC did not answer")

@@ -1,15 +1,28 @@
 """Building blocks shared by every node of the rig: Timer runs a callback at
 a fixed rate in its own thread, Topic holds the newest message for the gRPC
 streams, like a ROS timer and a ROS topic with depth 1. euler_to_quaternion
-is the one attitude convention of the rig.
+is the one attitude convention of the rig. SERVER_OPTIONS are the gRPC
+server options of the control nodes.
 
-    from hil_interface.node import Timer, Topic, euler_to_quaternion
+    from hil_interface.node import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion
 """
 
 import threading
 import time
 
 import quaternion
+
+# the server pings every client each second and drops one that does not answer
+# within 1 s: a UI that is gone without closing (WiFi lost, frozen) ends its
+# goal stream, which stops the wheels or the masses. Without these the goal
+# keeps running.
+# ping_timeout_ms is the one that closes the connection in grpcio 1.84
+SERVER_OPTIONS = [
+    ("grpc.keepalive_time_ms", 1000),
+    ("grpc.keepalive_timeout_ms", 1000),
+    ("grpc.http2.ping_timeout_ms", 1000),
+    ("grpc.http2.max_pings_without_data", 0),
+]
 
 
 class Timer:

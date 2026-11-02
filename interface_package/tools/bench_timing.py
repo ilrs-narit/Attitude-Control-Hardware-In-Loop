@@ -227,60 +227,43 @@ def read_frame_bytes(count):
     """
     return 8, 5 + 2 * count
 
-def write_frame_bytes(count):
-    """Write multiple registers (fc 16) frame sizes: addr fc start(2) count(2)
-    bytecount data crc(2), reply addr fc start(2) count(2) crc(2)
-
-    Returns:
-        tuple: (request bytes, reply bytes)
-    """
-    return 9 + 2 * count, 8
-
 # ---------------------------------------------------------------- simulated hardware
 
 class FakeSerial:
-    """Simulated RS485 port for the direct IMU read: answers a read request
-    with zeros after the wire time + MOCK_TURNAROUND_S"""
+    """Simulated RS485 port: answers an IMU Modbus read with zeros and an MKS
+    servo request with a zero reply, after the wire time + MOCK_TURNAROUND_S"""
 
-    def __init__(self, port):
+    def __init__(self, port, baudrate=115200, timeout=None, exclusive=None):
         self.port = port
-        self.baudrate = 115200  # RSInterface sets it
+        self.baudrate = baudrate
         self._reply = b""
+        self._request_len = 0
 
     def reset_input_buffer(self):
         self._reply = b""
 
-    def write(self, request):
-        from hil_interface.drivers.rs_interface import _crc16
+    def flush(self):
+        pass
 
+    def write(self, request):
+        from hil_interface.drivers.rs_interface import _crc16, _sum8
+
+        if len(request) < 4:
+            return  # the IMU guard, nobody answers it
+
+        self._request_len = len(request)
+        if request[0] == 0xFA:  # MKS: encoder read gets 6 data bytes, a command its status
+            data = bytes([0xFB, request[1], request[2]]) + bytes(6 if request[2] == 0x31 else 1)
+            self._reply = data + _sum8(data)
+            return
         count = int.from_bytes(request[4:6], "big")
         data = bytes([request[0], request[1], 2 * count]) + bytes(2 * count)
         self._reply = data + _crc16(data)
 
     def read(self, n):
-        frames = (8, len(self._reply))
-        time.sleep(modbus_wire_s(*frames, self.baudrate) + MOCK_TURNAROUND_S)
+        time.sleep(modbus_wire_s(self._request_len, len(self._reply), self.baudrate) + MOCK_TURNAROUND_S)
         reply, self._reply = self._reply[:n], self._reply[n:]
         return reply
-
-class FakeInstrument:
-    """Simulated Modbus device, takes the wire time + MOCK_TURNAROUND_S per transaction"""
-
-    def __init__(self, port, addr, mode=None):
-        self.serial = FakeSerial(port)
-
-    def _wait(self, frames):
-        time.sleep(modbus_wire_s(*frames, self.serial.baudrate) + MOCK_TURNAROUND_S)
-
-    def read_registers(self, register, count, functioncode=3):
-        self._wait(read_frame_bytes(count))
-        return [0] * count
-
-    def write_registers(self, register, values):
-        self._wait(write_frame_bytes(len(values)))
-
-    def write_register(self, register, value, functioncode=6):
-        self._wait((8, 8))
 
 class FakeVESC:
     """Simulated VESC, a measurement takes about 1.5 ms"""
@@ -330,17 +313,7 @@ def use_mock_hardware():
     try:
         import serial  # noqa: F401
     except ImportError:
-        sys.modules["serial"] = types.SimpleNamespace(PARITY_NONE="N")
-    try:
-        import minimalmodbus  # noqa: F401
-    except ImportError:
-        sys.modules["minimalmodbus"] = types.SimpleNamespace(
-            MODE_RTU="rtu",
-            NoResponseError=type("NoResponseError", (IOError,), {}),
-            InvalidResponseError=type("InvalidResponseError", (IOError,), {}),
-            Instrument=FakeInstrument,
-            _latest_read_times={},
-        )
+        sys.modules["serial"] = types.SimpleNamespace(Serial=FakeSerial)
     try:
         from pyvesc import VESC  # noqa: F401  the PyPI pyvesc has no VESC class
     except Exception:
@@ -353,7 +326,7 @@ def use_mock_hardware():
         )
 
     from hil_interface.drivers import rs_interface, vesc_interface, vn_interface
-    rs_interface.minimalmodbus.Instrument = FakeInstrument
+    rs_interface.serial.Serial = FakeSerial
     vesc_interface.VESC = FakeVESC
     vn_interface.Sensor = FakeSensor
     vn_interface.Registers = mock.MagicMock()
@@ -479,20 +452,14 @@ def bench_rs(n, writes):
     rs = RSInterface()
     baud = rs.rs_baudrate
     imu_wire = modbus_wire_s(*read_frame_bytes(7), baud)
-    enc_wire = modbus_wire_s(*read_frame_bytes(3), baud)
-    results = [
-        time_call("rs  imu yaw_imu_read()", rs.yaw_imu_read, n, imu_wire),
-        # the same read through minimalmodbus, as yaw_imu_read did before
-        time_call("rs  imu same read via minimalmodbus",
-                  lambda: rs._imu.read_registers(0x39, 7, functioncode=3), n, imu_wire),
-    ]
+    enc_wire = modbus_wire_s(4, 10, baud)  # MKS encoder read: 4 bytes out, 10 back
+    results = [time_call("rs  imu yaw_imu_read()", rs.yaw_imu_read, n, imu_wire)]
     for num in (1, 2, 3, 4):
-        # the same register read servo_encoder_read does, but it raises
-        # instead of giving None, so a missing servo shows its error
-        servo = rs._servo(num)
+        # the same request servo_encoder_read sends, but it raises instead
+        # of giving None, so a missing servo shows its error
         results.append(time_call(
             f"rs  servo{num} encoder read",
-            lambda s=servo: s.read_registers(0x31, 3, functioncode=4), n, enc_wire,
+            lambda num=num: rs._servo_request(num, bytes([0x31]), 10), n, enc_wire,
         ))
 
     def cycle():
@@ -502,7 +469,7 @@ def bench_rs(n, writes):
 
     results.append(time_call("rs  cycle: 4 encoders + imu", cycle, n, 4 * enc_wire + imu_wire))
     if writes:
-        write_wire = modbus_wire_s(*write_frame_bytes(4), baud)
+        write_wire = modbus_wire_s(11, 5, baud)  # MKS move/stop: 11 bytes out, 5 back
         for num in (1, 2, 3, 4):
             results.append(time_call(
                 f"rs  servo{num} stop command write",

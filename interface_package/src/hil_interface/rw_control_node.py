@@ -11,13 +11,14 @@ States, see the state machine slide:
     Stop     wheel torques 0 once, then nothing is sent, the wheels coast
     Hover    drives to roll, pitch, yaw 0, holding once settled
     Moveto   drives to the goal setpoint, holding once settled
+    Manual   the 4 goal wheel torques, sent every step as they are, no controller
 
 A goal is a server stream (Execute): cancelling it stops the wheels. Any fault
 goes to Stop: a stale hardware stream, a VESC that does not answer, a wheel at
 MAX_WHEEL_RPM, a tilt past MAX_TILT, a torque command the hardware node refused.
 
 Threads:
-    control timer (control_callback)   one PD step and one SetRWTorque, 200 Hz
+    control timer (control_callback)   one PD step (or the Manual torques) and one SetRWTorque, 200 Hz
     2 listener threads                 the newest Attitude and RWTele from the hardware node
     gRPC workers                       one per open Execute stream or unary call
 """
@@ -32,7 +33,7 @@ import numpy as np
 import quaternion
 
 from .grpc_gen import hardware_pb2, hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
-from .node import Timer, Topic, euler_to_quaternion
+from .node import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion
 from .reaction_wheel_control import ReactionWheelControl
 
 GRPC_PORT = 50052
@@ -47,18 +48,9 @@ RECONNECT_PERIOD = 1.0  # s between tries when the hardware node is not there
 SETTLE_ANGLE = math.radians(1.0)  # rad, attitude error under it counts as settled
 SETTLE_RATE = math.radians(0.5)  # rad/s, body rate under it counts as settled
 SETTLE_TIME = 1.0  # s settled before Holding
-# the server pings every client each second and drops one that does not answer
-# within 1 s: a UI that is gone without closing (WiFi lost, frozen) ends its
-# goal stream, which stops the wheels. Without these the goal keeps running.
-# ping_timeout_ms is the one that closes the connection in grpcio 1.84
-SERVER_OPTIONS = [
-    ("grpc.keepalive_time_ms", 1000),
-    ("grpc.keepalive_timeout_ms", 1000),
-    ("grpc.http2.ping_timeout_ms", 1000),
-    ("grpc.http2.max_pings_without_data", 0),
-]
 
-STOP, HOVER, MOVETO = rw_control_pb2.RW_STOP, rw_control_pb2.RW_HOVER, rw_control_pb2.RW_MOVETO
+STOP, HOVER, MOVETO, MANUAL = (rw_control_pb2.RW_STOP, rw_control_pb2.RW_HOVER, rw_control_pb2.RW_MOVETO,
+                               rw_control_pb2.RW_MANUAL)
 
 
 class GoalRefused(Exception):
@@ -90,7 +82,8 @@ class RWControlNode:
 
         self.lock = threading.Lock()
         self.state = STOP
-        self.q_d = None  # goal attitude
+        self.q_d = None  # goal attitude, Hover and Moveto
+        self.manual_u = np.zeros(4)  # Nm per wheel, Manual
         self.goal = 0  # +1 per start_goal
         self.holding = False
         self.settled_since = None  # time.monotonic when the error got under the settle limits
@@ -136,12 +129,13 @@ class RWControlNode:
 
     # ---- goals, from the gRPC workers ----
 
-    def start_goal(self, state, q_d):
-        """Starts a Hover or Moveto goal, it replaces the one running
+    def start_goal(self, state, q_d=None, manual_u=None):
+        """Starts a Hover, Moveto or Manual goal, it replaces the one running
 
         Args:
-            state: HOVER or MOVETO
-            q_d (quaternion.quaternion): goal attitude
+            state: HOVER, MOVETO or MANUAL
+            q_d (quaternion.quaternion): goal attitude, Hover and Moveto
+            manual_u (sequence): 4 wheel torques [Nm] within MAX_TORQUE_NM, Manual
 
         Returns:
             int: the goal id, for end_goal and to match the statuses
@@ -155,6 +149,8 @@ class RWControlNode:
                 raise GoalRefused(fault)
             self.goal += 1
             self.state, self.q_d = state, q_d
+            if manual_u is not None:
+                self.manual_u = np.array(manual_u, float)
             self.holding, self.settled_since, self.reason = False, None, ""
             return self.goal
 
@@ -237,7 +233,7 @@ class RWControlNode:
             self.status_topic.publish(self._status())
 
     def _step(self):
-        """PD step of the running goal. Caller holds self.lock"""
+        """PD step (or the Manual torques) of the running goal. Caller holds self.lock"""
         if self.state == STOP:
             return  # 0 Nm was sent once by _stop, nothing more
         fault = self._fault()
@@ -245,12 +241,15 @@ class RWControlNode:
             self._stop(fault)
             return
 
-        att = self.newest["attitude"][0]
-        q_c = quaternion.quaternion(att.q_w, att.q_x, att.q_y, att.q_z)
-        w_c = [att.x_rate, att.y_rate, att.z_rate]
-        u = np.asarray(self.control.PD_controller(q_c, w_c, self.q_d, [0.0, 0.0, 0.0]), float)
-        # scale all 4 by the same factor, so the body torque keeps its direction
-        u *= min(1.0, MAX_TORQUE_NM / max(np.abs(u).max(), 1e-12))
+        if self.state == MANUAL:
+            u = self.manual_u.copy()  # checked by the servicer, never scaled
+        else:
+            att = self.newest["attitude"][0]
+            q_c = quaternion.quaternion(att.q_w, att.q_x, att.q_y, att.q_z)
+            w_c = [att.x_rate, att.y_rate, att.z_rate]
+            u = np.asarray(self.control.PD_controller(q_c, w_c, self.q_d, [0.0, 0.0, 0.0]), float)
+            # scale all 4 by the same factor, so the body torque keeps its direction
+            u *= min(1.0, MAX_TORQUE_NM / max(np.abs(u).max(), 1e-12))
         # x * (0.05 / x) can round 1 ulp over 0.05, the hardware node would refuse it
         np.clip(u, -MAX_TORQUE_NM, MAX_TORQUE_NM, out=u)
         try:
@@ -261,7 +260,8 @@ class RWControlNode:
             self._stop(f"SetRWTorque: {error.code().name} {error.details()}")
             return
         self.torque_axis = -self.control._map_matrix @ u  # the body gets the opposite of the wheels
-        self._update_holding(q_c, w_c)
+        if self.state != MANUAL:  # Manual has no goal attitude to hold
+            self._update_holding(q_c, w_c)
 
     def _fault(self):
         """Checks the newest hardware messages. Caller holds self.lock
@@ -327,18 +327,26 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
 
     def Execute(self, request, context):
         """Server stream: runs one goal and streams its status until it ends"""
+        q_d = manual_u = None
         if request.state == HOVER:
             q_d = euler_to_quaternion(0.0, 0.0, 0.0)
+        elif request.state == MANUAL:
+            manual_u = (request.torque_motor1, request.torque_motor2, request.torque_motor3, request.torque_motor4)
+            # the same check as the hardware node, so a goal it would refuse never starts
+            if not all(abs(t) <= MAX_TORQUE_NM for t in manual_u):  # also catches NaN
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                              f"torques {manual_u}, expected within +-{MAX_TORQUE_NM} Nm")
         elif request.state == MOVETO:
             setpoint = (request.roll, request.pitch, request.yaw)
             if not all(math.isfinite(angle) for angle in setpoint):
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"setpoint {setpoint}, expected finite rad")
             q_d = euler_to_quaternion(*setpoint)
         else:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "state must be RW_HOVER or RW_MOVETO, use Stop to stop")
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                          "state must be RW_HOVER, RW_MOVETO or RW_MANUAL, use Stop to stop")
 
         try:
-            goal = self.node.start_goal(request.state, q_d)
+            goal = self.node.start_goal(request.state, q_d, manual_u)
         except GoalRefused as error:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
         # runs when the stream ends for any reason, a cancel by the client too

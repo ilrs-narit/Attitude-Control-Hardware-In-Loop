@@ -1,13 +1,13 @@
-"""Tests for hil_interface/ui_node.py: RWClient, the part of the window that
-talks to the RW control node, against the real RW control node and hardware
-node on the fake drivers of test_hardware_node.py. The window needs a display,
+"""Tests for hil_interface/ui_node.py: RWClient and AMBClient, the parts of
+the window that talk to the control nodes, against the real control nodes and
+hardware node on the fake drivers of test_hardware_node.py. The window needs a display,
 see --mock.
 
     python -m unittest tests/test_ui_node.py -v
 
-The window on the real hardware node and RW control node, both in this
-process on the fake drivers, no hardware and no running node needed. The fake
-rig sways by itself, Hover and Moveto run the real controller on it:
+The window on the real hardware node and control nodes, all in this process
+on the fake drivers, no hardware and no running node needed. The fake rig
+sways by itself, Hover, Moveto and Balance run the real controllers on it:
     python tests/test_ui_node.py --mock
 """
 
@@ -21,10 +21,13 @@ import grpc
 
 from tests.test_hardware_node import start_mock_node  # isort: skip
 from tests.test_rw_control_node import HOVER, RWNodeTestBase  # isort: skip
+from tests.test_amb_control_node import AMBNodeTestBase  # isort: skip
 
-from hil_interface import rw_control_node
-from hil_interface.grpc_gen import rw_control_pb2, rw_control_pb2_grpc
-from hil_interface.ui_node import RWClient, UINode
+from unittest import mock
+
+from hil_interface import amb_control_node, rw_control_node
+from hil_interface.grpc_gen import amb_control_pb2, amb_control_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
+from hil_interface.ui_node import AMBClient, RWClient, UINode
 
 
 class TestRWClient(RWNodeTestBase):
@@ -87,19 +90,74 @@ class TestRWClient(RWNodeTestBase):
         self.assertEqual(self.client.set_gains(gains), "PD gains set")
 
 
+class TestAMBClient(AMBNodeTestBase):
+    def setUp(self):
+        super().setUp()
+        self.client = AMBClient(self.host)
+        self.addCleanup(self.client.close)
+
+    def wait_status(self, check, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            status = self.client.snapshot()[0]
+            if status is not None and check(status):
+                return status
+            time.sleep(0.02)
+        self.fail(f"no such status, last {self.client.snapshot()}")
+
+    def test_balance_streams_its_status(self):
+        self.client.execute(amb_control_pb2.AMBGoal())
+        status = self.wait_status(lambda s: s.cycle >= 1)
+        self.assertEqual(status.state, amb_control_pb2.AMB_BALANCE)
+        self.assertEqual(len(status.targets), 4)
+
+    def test_stop_stops_the_masses(self):
+        self.client.execute(amb_control_pb2.AMBGoal())
+        self.wait_status(lambda s: s.state == amb_control_pb2.AMB_BALANCE)
+        self.assertEqual(self.client.stop(), "AMB Stop: masses stopped")
+        self.assertEqual(self.client.snapshot()[0].state, amb_control_pb2.AMB_STOP)
+
+    def test_refusal_shows_in_the_snapshot(self):
+        self.vn.angles[0] = 0.5  # tilt past the limit
+        time.sleep(0.1)
+        self.client.execute(amb_control_pb2.AMBGoal())
+        deadline = time.time() + 2.0
+        while self.client.snapshot()[2] is None:
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.02)
+        self.assertIn("FAILED_PRECONDITION", self.client.snapshot()[2])
+
+
+def serve(servicer_adder, servicer):
+    """A gRPC server on any free port for one control node
+
+    Returns:
+        tuple: (server, host)
+    """
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8), options=rw_control_node.SERVER_OPTIONS)
+    servicer_adder(servicer, server)
+    port = server.add_insecure_port("localhost:0")
+    server.start()
+    return server, f"localhost:{port}"
+
+
 def run_mock():
-    """The window on the hardware node and the RW control node, both on the fake drivers"""
+    """The window on the hardware node and the control nodes, all on the fake drivers"""
     hw_node, hw_server, hw_host = start_mock_node()
+    # the fake rig sways up to 0.2 rad, past the AMB tilt limit for the real rig
+    mock.patch.object(amb_control_node, "MAX_TILT", math.radians(30)).start()
     rw_node = rw_control_node.RWControlNode(hw_host)
-    rw_server = grpc.server(futures.ThreadPoolExecutor(max_workers=8), options=rw_control_node.SERVER_OPTIONS)
-    rw_control_pb2_grpc.add_RWControlServiceServicer_to_server(rw_control_node.RWControlServicer(rw_node), rw_server)
-    rw_port = rw_server.add_insecure_port("localhost:0")  # any free port
-    rw_server.start()
+    amb_node = amb_control_node.AMBControlNode(hw_host)
+    rw_server, rw_host = serve(rw_control_pb2_grpc.add_RWControlServiceServicer_to_server,
+                               rw_control_node.RWControlServicer(rw_node))
+    amb_server, amb_host = serve(amb_control_pb2_grpc.add_AMBControlServiceServicer_to_server,
+                                 amb_control_node.AMBControlServicer(amb_node))
     try:
-        UINode(hw_host, f"localhost:{rw_port}", "HIL rig (mock)").run()
+        UINode(hw_host, rw_host, amb_host, "HIL rig (mock)").run()
     finally:
-        rw_server.stop(0.5)
-        rw_node.close()
+        for server, node in ((amb_server, amb_node), (rw_server, rw_node)):
+            server.stop(0.5)
+            node.close()
         hw_server.stop(0.5)
         hw_node.close()
 
