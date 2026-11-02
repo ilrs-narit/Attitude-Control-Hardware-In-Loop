@@ -1,0 +1,21 @@
+# RW control node on the rig computer (LattePanda), starts at boot. It
+# reconnects to the hardware node by itself, so either can start first.
+# Install: see Readme.md, "Start at boot (systemd)"
+[Unit]
+Description=HIL rig RW control node (gRPC port 50052)
+After=network.target hil-hardware.service
+StartLimitIntervalSec=0
+
+[Service]
+User=lunarteam
+WorkingDirectory=/home/lunarteam/HIL_Interface/interface_package
+Environment=PYTHONPATH=src
+ExecStart=/home/lunarteam/HardwareInLoop/HIL_venv/bin/python -u -m hil_interface.rw_control_node
+# SIGINT runs the Ctrl+C path, which stops a running goal (0 Nm)
+KillSignal=SIGINT
+TimeoutStopSec=5
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

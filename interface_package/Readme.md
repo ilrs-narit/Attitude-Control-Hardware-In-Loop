@@ -27,6 +27,7 @@ interface_package/
 │   ├── reaction_wheel_control.py  # ReactionWheelControl: PD, LQR, MPC, wheel allocation
 │   ├── rw_control_node.py      # the RW control node, a client of the hardware node
 │   └── ui_node.py              # the UI node window, a client of both nodes
+├── systemd/                    # services that start the nodes at boot on the rig
 ├── tools/                      # bench_timing.py, driver timing benchmark
 └── tests/                      # one test file per driver and per node
 ```
@@ -357,6 +358,32 @@ control node pings the UI every second, so a UI that is gone without closing
 (WiFi lost) also stops the wheels, within about 2 s. The nodes check the
 values, a refused command shows its reason in the status line. If the
 hardware node stops, its streams retry once a second.
+
+### Start at boot (systemd)
+
+On the rig computer (LattePanda) the hardware node and the RW control node run
+as systemd services: they start at boot and start again 3 s after they stop.
+The unit files are in `systemd/`, they expect the repo at
+`~/HIL_Interface` and the venv at `~/HardwareInLoop/HIL_venv` of user
+`lunarteam`. Install once:
+
+```bash
+sudo cp systemd/hil-hardware.service systemd/hil-rw-control.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hil-hardware hil-rw-control
+```
+
+```bash
+systemctl status hil-hardware hil-rw-control          # running?
+journalctl -u hil-hardware -u hil-rw-control -f       # their output, live
+sudo systemctl restart hil-hardware                   # after a code update
+sudo systemctl stop hil-rw-control hil-hardware       # to run a node by hand
+```
+
+The hardware node starts with `--no-rs485` while the RS485 bus is not there.
+Once it is plugged in: `sudo systemctl edit hil-hardware`, add
+`[Service]` and `Environment=HW_ARGS=`, then restart it. systemd stops the
+nodes with SIGINT, the Ctrl+C path that sets the wheels to 0 A.
 
 ### Changing the proto
 
