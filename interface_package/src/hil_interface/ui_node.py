@@ -4,6 +4,10 @@ protobuf only, none of the hardware libraries. From interface_package/:
 
     python -m hil_interface.ui_node                        # nodes on this machine
     python -m hil_interface.ui_node --host 192.168.68.65   # nodes on the rig
+    python -m hil_interface.ui_node --host 192.168.68.65 --hw-port 50051 --rw-port 50052
+
+The Connection bar on top of the window changes the rig IP and the ports
+without restarting: Connect (or Enter) switches to the new address.
 
 The lines of the system diagram:
     #9  Telemetry              SubscribeAttitude, SubscribeRWTele, SubscribeMassDist (hardware node)
@@ -18,6 +22,7 @@ wheels. Closing the window cancels the goal stream, which stops the wheels.
 """
 
 import argparse
+import collections
 import math
 import queue
 import threading
@@ -139,6 +144,79 @@ class RWClient:
         self.channel.close()
 
 
+class Plot:
+    """Rolling time plot on a Tk canvas: the last WINDOW s of a few series,
+    the y axis fits the data but never spans less than min_span"""
+
+    WINDOW = 10.0  # s shown
+    COLORS = ("#d62728", "#2ca02c", "#1f77b4", "#ff7f0e")
+    WIDTH, HEIGHT = 400, 190
+
+    def __init__(self, parent, title, names, min_span):
+        """
+        Args:
+            parent: Tk widget the canvas goes in, grid it with self.canvas
+            title (str): above the plot, with the unit
+            names (tuple): one per series, for the legend
+            min_span (float): smallest y range, so sensor noise stays flat
+
+        add() takes one value per name, and may add a setpoint per name after
+        them: drawn dashed in the color of its series
+        """
+        import tkinter as tk
+
+        self.canvas = tk.Canvas(parent, width=self.WIDTH, height=self.HEIGHT, bg="white", highlightthickness=0)
+        self.title, self.names, self.min_span = title, names, min_span
+        self.samples = collections.deque()  # (time.monotonic, values)
+
+    def add(self, values):
+        """One sample of every series, NaN leaves a gap"""
+        now = time.monotonic()
+        self.samples.append((now, values))
+        while now - self.samples[0][0] > self.WINDOW:
+            self.samples.popleft()
+
+    def draw(self):
+        c = self.canvas
+        c.delete("all")
+        left, top, right, bottom = 50, 22, self.WIDTH - 6, self.HEIGHT - 16
+        c.create_text(4, 3, anchor="nw", text=self.title, font=("TkDefaultFont", 9, "bold"))
+        for k, name in enumerate(self.names):
+            c.create_text(right - 48 * (len(self.names) - 1 - k), 3, anchor="ne", text=name, fill=self.COLORS[k])
+        c.create_rectangle(left, top, right, bottom, outline="#bbb")
+        c.create_text(left, bottom + 2, anchor="nw", text=f"-{self.WINDOW:g} s", fill="gray")
+        c.create_text(right, bottom + 2, anchor="ne", text="now", fill="gray")
+        finite = [v for _, values in self.samples for v in values if math.isfinite(v)]
+        if not finite:
+            return
+        lo, hi = min(finite), max(finite)
+        middle, half = (lo + hi) / 2, max(hi - lo, self.min_span) * 0.55
+        lo, hi = middle - half, middle + half
+        now = self.samples[-1][0]
+
+        def x(t):
+            return right - (now - t) / self.WINDOW * (right - left)
+
+        def y(v):
+            return bottom - (v - lo) / (hi - lo) * (bottom - top)
+
+        if lo < 0 < hi:
+            c.create_line(left, y(0), right, y(0), fill="#ddd")
+        c.create_text(left - 3, top, anchor="ne", text=f"{hi:.4g}", fill="gray")
+        c.create_text(left - 3, bottom, anchor="se", text=f"{lo:.4g}", fill="gray")
+        n = len(self.names)
+        for k in range(len(self.samples[-1][1])):
+            style = {"fill": self.COLORS[k % n], **({"dash": (4, 3)} if k >= n else {})}  # dashed: a setpoint
+            segment = []  # a NaN ends the line, the next value starts a new one
+            for t, values in [*self.samples, (None, (math.nan,) * (k + 1))]:
+                if math.isfinite(values[k]):
+                    segment += (x(t), y(values[k]))
+                    continue
+                if len(segment) >= 4:
+                    c.create_line(*segment, **style)
+                segment = []
+
+
 class UINode:
     """Tkinter window: every topic live, the mass commands, the mode and the
     RW goals.
@@ -163,9 +241,8 @@ class UINode:
         from tkinter import messagebox, ttk
 
         self.messagebox = messagebox
-        self.channel = grpc.insecure_channel(hw_host)
-        self.stub = hardware_pb2_grpc.HardwareServiceStub(self.channel)
-        self.rw = RWClient(rw_host)
+        self.title = title
+        self.channel = self.stub = self.rw = None  # set by connect
         self.running = True
         self.lock = threading.Lock()
         self.latest = {topic: None for topic in TOPICS}  # (arrival ns, message)
@@ -177,9 +254,9 @@ class UINode:
         self.rate_time = time.monotonic()
         self.results = queue.Queue()  # command results for the Tk thread
         self.active_mode = "Idle"
+        self.setpoint_deg = (math.nan,) * 3  # the goal this UI sent last, for the attitude graph
 
         self.root = tk.Tk()
-        self.root.title(f"{title} - hardware {hw_host}, RW {rw_host}")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         bold = ("TkDefaultFont", 9, "bold")
         mono = ("TkFixedFont", 10)
@@ -204,9 +281,25 @@ class UINode:
                 out.append(var)
             return out
 
+        # connection: where the nodes run, Connect (or Enter) switches to it
+        conn = ttk.LabelFrame(self.root, text="Connection", padding=6)
+        conn.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
+        hw_ip, hw_port = hw_host.rsplit(":", 1)
+        rw_port = rw_host.rsplit(":", 1)[1]
+        self.conn_vars = []
+        for text, value, width in (("Rig IP", hw_ip, 16), ("Hardware node port", hw_port, 7),
+                                   ("RW control node port", rw_port, 7)):
+            ttk.Label(conn, text=text, font=bold).pack(side="left", padx=(6, 2))
+            var = tk.StringVar(value=value)
+            entry = ttk.Entry(conn, textvariable=var, width=width)
+            entry.pack(side="left", padx=(0, 8))
+            entry.bind("<Return>", lambda event: self.on_connect())
+            self.conn_vars.append(var)
+        ttk.Button(conn, text="Connect", command=self.on_connect).pack(side="left", padx=6)
+
         # attitude
         att = ttk.LabelFrame(self.root, text="Attitude (#9 SubscribeAttitude)", padding=6)
-        att.grid(row=0, column=0, sticky="nsew", padx=8, pady=4)
+        att.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
         self.att_vars = {}
         for row, (name, field, unit) in enumerate((
             ("Roll", "roll", "deg"), ("Pitch", "pitch", "deg"), ("Yaw", "yaw", "deg"),
@@ -219,7 +312,7 @@ class UINode:
 
         # reaction wheels, telemetry only: the RW control node sets the torques
         wheels = ttk.LabelFrame(self.root, text="Reaction wheels (#9 SubscribeRWTele)", padding=6)
-        wheels.grid(row=0, column=1, sticky="nsew", padx=8, pady=4)
+        wheels.grid(row=1, column=1, sticky="nsew", padx=8, pady=4)
         for column, head in enumerate(("Motor", "RPM", "Power (W)", "Vin (V)")):
             ttk.Label(wheels, text=head, font=bold).grid(row=0, column=column, padx=6)
         self.rw_vars = []
@@ -231,7 +324,7 @@ class UINode:
         # mode and RW control
         control = ttk.LabelFrame(self.root, text="Mode and RW control (#5 SetPDGains, #6 Execute, Stop)",
                                  padding=6)
-        control.grid(row=0, column=2, rowspan=2, sticky="nsew", padx=8, pady=4)
+        control.grid(row=1, column=2, rowspan=2, sticky="nsew", padx=8, pady=4)
         modes = ttk.Frame(control)
         modes.grid(row=0, column=0, columnspan=4, sticky="w")
         ttk.Label(modes, text="Mode", font=bold).pack(side="left", padx=6)
@@ -280,7 +373,7 @@ class UINode:
         # masses: positions and the commands
         mass = ttk.LabelFrame(self.root, text="Masses (#9 SubscribeMassDist, #10 SetMassPosition, "
                                               "SetMassRelative, MassGoHome, MassStop)", padding=6)
-        mass.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=8, pady=4)
+        mass.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=8, pady=4)
         heads = ("Servo", "Position (m)", "Speed (RPM)", "Acc", "Absolute (m)", "", "Relative (m)", "", "")
         for column, head in enumerate(heads):
             ttk.Label(mass, text=head, font=bold).grid(row=0, column=column, padx=6)
@@ -306,33 +399,91 @@ class UINode:
         self.mass_stream = tk.StringVar(value="connecting")
         ttk.Label(bottom, textvariable=self.mass_stream, foreground="gray").pack(side="left", padx=6)
 
-        self.status = tk.StringVar(value=f"Hardware node at {hw_host}, RW control node at {rw_host}")
-        ttk.Label(self.root, textvariable=self.status, padding=8).grid(row=2, column=0, columnspan=3, sticky="w")
+        self.status = tk.StringVar()
+        ttk.Label(self.root, textvariable=self.status, padding=8).grid(row=4, column=0, columnspan=3, sticky="w")
+
+        # RW graphs, sampled every refresh
+        graphs = ttk.LabelFrame(self.root, text="RW graphs", padding=6)
+        graphs.grid(row=3, column=0, columnspan=3, sticky="nsew", padx=8, pady=4)
+        self.plots = {
+            "attitude": Plot(graphs, "Attitude (deg), dashed: setpoint", ("roll", "pitch", "yaw"), min_span=2.0),
+            "rpm": Plot(graphs, "Wheel speed (rpm)", ("RW1", "RW2", "RW3", "RW4"), min_span=100.0),
+            "torque": Plot(graphs, "Body torque, RW control (mNm)", ("x", "y", "z"), min_span=2.0),
+        }
+        for column, plot in enumerate(self.plots.values()):
+            plot.canvas.grid(row=0, column=column, padx=4)
 
         self._set_rw_buttons()
+        self.connect(hw_host, rw_host)
         for topic in TOPICS:
             threading.Thread(target=self._listen, args=(topic,), daemon=True).start()
         self.root.after(self.PERIOD_MS, self.tick)
+
+    # connection
+
+    def connect(self, hw_host, rw_host):
+        """Connects to the nodes at these addresses and drops the old ones. A
+        goal running on the old RW control node stops: its stream is cancelled.
+
+        Args:
+            hw_host (str): address of the hardware node, host:port
+            rw_host (str): address of the RW control node, host:port
+        """
+        old_channel, old_rw = self.channel, self.rw
+        self.rw = RWClient(rw_host)
+        with self.lock:
+            self.channel = grpc.insecure_channel(hw_host)
+            self.stub = hardware_pb2_grpc.HardwareServiceStub(self.channel)
+            self.latest = {topic: None for topic in TOPICS}
+            self.errors = {topic: "connecting" for topic in TOPICS}
+        for plot in self.plots.values():
+            plot.samples.clear()
+        for var in self.rw_status_vars.values():
+            var.set("---")
+        self.setpoint_deg = (math.nan,) * 3
+        self.root.title(f"{self.title} - hardware {hw_host}, RW {rw_host}")
+        self.status.set(f"Hardware node at {hw_host}, RW control node at {rw_host}")
+        if old_rw is not None:
+            old_rw.close()
+            # ends every stream on it, the listeners subscribe again on the new
+            # one. Not stream.cancel(): a listener may already have a new stream there
+            old_channel.close()
+
+    def on_connect(self):
+        host = self.conn_vars[0].get().strip()
+        try:
+            ports = [int(var.get()) for var in self.conn_vars[1:]]
+        except ValueError:
+            ports = []
+        if not host or len(ports) != 2 or not all(0 < port < 65536 for port in ports):
+            self.status.set("Connect: needs the rig IP and two ports 1-65535")
+            return
+        self.connect(f"{host}:{ports[0]}", f"{host}:{ports[1]}")
 
     # hardware streams, one thread each
 
     def _listen(self, topic):
         method, request = TOPICS[topic]
         while self.running:
-            stream = getattr(self.stub, method)(request())
-            self.streams[topic] = stream
+            stub = self.stub
             try:
+                stream = getattr(stub, method)(request())
+                self.streams[topic] = stream
                 for msg in stream:
                     with self.lock:
+                        if stub is not self.stub:
+                            break  # Connect switched nodes, drop the old one's messages
                         self.latest[topic] = (time.time_ns(), msg)
                         self.counts[topic] += 1
                         self.errors[topic] = None
-            except grpc.RpcError as error:
+            except (grpc.RpcError, ValueError) as error:  # ValueError: Connect closed this channel
                 if not self.running:
                     return
                 with self.lock:
-                    self.errors[topic] = error.code().name
-            time.sleep(1.0)  # the node is gone or restarting, try again
+                    if stub is self.stub:
+                        self.errors[topic] = error.code().name if isinstance(error, grpc.RpcError) else "closed"
+            if stub is self.stub:
+                time.sleep(1.0)  # the node is gone or restarting, try again
 
     # commands, one thread each
 
@@ -417,6 +568,7 @@ class UINode:
 
     def on_hover(self):
         self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER))
+        self.setpoint_deg = (0.0, 0.0, 0.0)
         self.status.set("RW Hover sent")
 
     def on_moveto(self):
@@ -426,6 +578,7 @@ class UINode:
             self.status.set("Moveto: roll, pitch and yaw must be numbers (deg)")
             return
         self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MOVETO, roll=roll, pitch=pitch, yaw=yaw))
+        self.setpoint_deg = tuple(math.degrees(angle) for angle in (roll, pitch, yaw))
         self.status.set("RW Moveto sent")
 
     def on_rw_stop(self):
@@ -474,6 +627,21 @@ class UINode:
         elif status is not None:
             v["stream"].set(f"seq {status.header.seq}")
 
+    def _plot(self, latest):
+        """One sample per graph from the newest messages, NaN until the first came"""
+        att, tele = latest["attitude"], latest["rwtele"]
+        status = self.rw.snapshot()[0]
+        running = status is not None and status.state != rw_control_pb2.RW_STOP
+        setpoint = self.setpoint_deg if running else (math.nan,) * 3  # no goal, no setpoint line
+        self.plots["attitude"].add(((math.nan,) * 3 if att is None else
+                                    tuple(math.degrees(getattr(att[1], f)) for f in ("roll", "pitch", "yaw")))
+                                   + setpoint)
+        self.plots["rpm"].add((math.nan,) * 4 if tele is None else tuple(m.rpm for m in tele[1].motors))
+        self.plots["torque"].add((math.nan,) * 3 if status is None else
+                                 tuple(1000 * t for t in (status.torque_x, status.torque_y, status.torque_z)))
+        for plot in self.plots.values():
+            plot.draw()
+
     def tick(self):
         with self.lock:
             latest, counts, errors = dict(self.latest), dict(self.counts), dict(self.errors)
@@ -510,6 +678,7 @@ class UINode:
             self.mass_stream.set(errors["massdist"] or "connecting")
 
         self._show_rw()
+        self._plot(latest)
         while True:
             try:
                 self.status.set(self.results.get_nowait())
@@ -533,8 +702,10 @@ class UINode:
 def main():
     parser = argparse.ArgumentParser(description="UI node of the HIL rig")
     parser.add_argument("--host", default="localhost", help="address of the machine running the nodes")
+    parser.add_argument("--hw-port", type=int, default=HW_PORT, help="hardware node port")
+    parser.add_argument("--rw-port", type=int, default=RW_PORT, help="RW control node port")
     args = parser.parse_args()
-    UINode(f"{args.host}:{HW_PORT}", f"{args.host}:{RW_PORT}").run()
+    UINode(f"{args.host}:{args.hw_port}", f"{args.host}:{args.rw_port}").run()
 
 
 if __name__ == "__main__":

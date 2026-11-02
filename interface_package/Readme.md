@@ -327,8 +327,13 @@ connects to the hardware node (port 50051) and the RW control node (port 50052):
 ```bash
 python -m hil_interface.ui_node                        # nodes on this machine
 python -m hil_interface.ui_node --host 192.168.68.65   # nodes on the rig
+python -m hil_interface.ui_node --host 192.168.68.65 --hw-port 50051 --rw-port 50052
 python tests/test_ui_node.py --mock                    # no hardware: both nodes on fake drivers in the UI process
 ```
+
+If the rig IP or a port changes, type it in the **Connection** bar on top of
+the window and press **Connect** (or Enter): the window switches to the new
+address without a restart. A goal running on the old RW control node stops.
 
 One window, refreshed at 20 Hz:
 

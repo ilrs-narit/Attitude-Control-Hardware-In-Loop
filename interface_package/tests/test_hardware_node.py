@@ -1303,6 +1303,9 @@ def start_mock_node():
     rs.yaw_step = 0.05  # deg per HWT101 read
     for name, fake in (("VNInterface", vn), ("RSInterface", rs), ("VESCInterface", rw)):
         mock.patch.object(hardware_node, name, return_value=fake).start()
+    # starting Tk in this process holds the GIL about 110 ms, the fake bus
+    # thread misses the 0.1 s HWT101 timeout and the node stops
+    mock.patch.object(hardware_node, "IMU_TIMEOUT", 1.0).start()
     node = InterfaceNode()
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=hardware_node.GRPC_WORKERS))
     hardware_pb2_grpc.add_HardwareServiceServicer_to_server(HardwareServicer(node), server)
