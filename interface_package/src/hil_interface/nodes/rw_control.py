@@ -2,7 +2,7 @@
 
 A client of the hardware node (attitude and wheel telemetry in, wheel torques
 out) and a gRPC server for the UI (goals in, status out). Runs the PD
-controller of ReactionWheelControl at 200 Hz. Run it from interface_package/,
+controller (PD or LQR, per goal) of ReactionWheelControl at 200 Hz. Run it from interface_package/,
 with the hardware node running:
 
     python -m hil_interface.nodes.rw_control
@@ -48,9 +48,13 @@ RECONNECT_PERIOD = 1.0  # s between tries when the hardware node is not there
 SETTLE_ANGLE = math.radians(1.0)  # rad, attitude error under it counts as settled
 SETTLE_RATE = math.radians(0.5)  # rad/s, body rate under it counts as settled
 SETTLE_TIME = 1.0  # s settled before Holding
+# Q = diag(att x, y, z, rate x, y, z), R = r * I: about 0.3 rad/s closed loop,
+# a bit slower than the PD at its default wn 0.5. SetLQRWeights changes them
+LQR_WEIGHTS = (100.0, 100.0, 100.0, 10.0, 10.0, 10.0, 100.0)
 
 STOP, HOVER, MOVETO, MANUAL = (rw_control_pb2.RW_STOP, rw_control_pb2.RW_HOVER, rw_control_pb2.RW_MOVETO,
                                rw_control_pb2.RW_MANUAL)
+PD, LQR = rw_control_pb2.RW_PD, rw_control_pb2.RW_LQR
 
 
 class GoalRefused(Exception):
@@ -65,8 +69,8 @@ class RWControlNode:
 
     Sections, public methods first:
         life cycle      is_alive, close
-        goals           start_goal, end_goal, stop, set_pd_gains, status
-        control timer   the PD step, faults, holding
+        goals           start_goal, end_goal, stop, set_pd_gains, set_lqr_weights, status
+        control timer   the PD or LQR step, faults, holding
         hardware        the 2 listener threads
     """
 
@@ -79,16 +83,20 @@ class RWControlNode:
         self.channel = grpc.insecure_channel(host)
         self.hardware = hardware_pb2_grpc.HardwareServiceStub(self.channel)
         self.control = ReactionWheelControl(sf=round(1 / CONTROL_PERIOD))
+        self.lqr_weights = LQR_WEIGHTS
+        self.lqr_gain = self._lqr_gain(LQR_WEIGHTS)  # 4x6 K
 
         self.lock = threading.Lock()
         self.state = STOP
         self.q_d = None  # goal attitude, Hover and Moveto
+        self.controller = PD  # Hover and Moveto
         self.manual_u = np.zeros(4)  # Nm per wheel, Manual
         self.goal = 0  # +1 per start_goal
         self.holding = False
         self.settled_since = None  # time.monotonic when the error got under the settle limits
         self.reason = ""
         self.torque_axis = np.zeros(3)  # Nm on the body, last sent
+        self.wheel_u = np.zeros(4)  # Nm per wheel, last sent
 
         self.seq = 0
         self.status_topic = Topic()
@@ -129,13 +137,14 @@ class RWControlNode:
 
     # ---- goals, from the gRPC workers ----
 
-    def start_goal(self, state, q_d=None, manual_u=None):
+    def start_goal(self, state, q_d=None, manual_u=None, controller=PD):
         """Starts a Hover, Moveto or Manual goal, it replaces the one running
 
         Args:
             state: HOVER, MOVETO or MANUAL
             q_d (quaternion.quaternion): goal attitude, Hover and Moveto
             manual_u (sequence): 4 wheel torques [Nm] within MAX_TORQUE_NM, Manual
+            controller: PD or LQR, Hover and Moveto
 
         Returns:
             int: the goal id, for end_goal and to match the statuses
@@ -149,6 +158,7 @@ class RWControlNode:
                 raise GoalRefused(fault)
             self.goal += 1
             self.state, self.q_d = state, q_d
+            self.controller = PD if state == MANUAL else controller
             if manual_u is not None:
                 self.manual_u = np.array(manual_u, float)
             self.holding, self.settled_since, self.reason = False, None, ""
@@ -186,6 +196,38 @@ class RWControlNode:
                 gains.wn_x, gains.wn_y, gains.wn_z, gains.zeta_x, gains.zeta_y, gains.zeta_z
             )
 
+    def set_lqr_weights(self, weights):
+        """New LQR weights, the gain is solved here and used from the next step
+
+        Args:
+            weights (tuple): q_att x, y, z, q_rate x, y, z, r, all above 0
+
+        Raises:
+            ValueError: no LQR gain for these weights, the old ones stay
+        """
+        gain = self._lqr_gain(weights)  # about 10 ms, outside the lock: the control step keeps running
+        with self.lock:
+            self.lqr_weights, self.lqr_gain = tuple(weights), gain
+
+    def _lqr_gain(self, weights):
+        """
+        Args:
+            weights (tuple): q_att x, y, z, q_rate x, y, z, r
+
+        Returns:
+            np.ndarray: the 4x6 LQR gain of the 200 Hz model
+
+        Raises:
+            ValueError: the Riccati equation has no solution
+        """
+        try:
+            gain, _, _, _ = self.control.LQR_gain_calculation(np.diag(weights[:6]), np.eye(4) * weights[6])
+        except Exception as error:  # control raises its own error types
+            raise ValueError(f"no LQR gain for {weights}: {error}") from error
+        if not np.all(np.isfinite(gain)):
+            raise ValueError(f"no LQR gain for {weights}")
+        return np.asarray(gain, float)
+
     def _stop(self, reason):
         """Goes to Stop and sends 0 Nm to the 4 wheels once. Caller holds self.lock
 
@@ -193,7 +235,7 @@ class RWControlNode:
             reason (str): for the status
         """
         self.state, self.holding, self.reason = STOP, False, reason
-        self.torque_axis = np.zeros(3)
+        self.torque_axis, self.wheel_u = np.zeros(3), np.zeros(4)
         try:
             self.hardware.SetRWTorque(hardware_pb2.RWTorqueCommand(), timeout=TORQUE_TIMEOUT)
         except grpc.RpcError as error:
@@ -214,6 +256,8 @@ class RWControlNode:
             torque_z=self.torque_axis[2],
             reason=self.reason,
             goal=self.goal,
+            controller=self.controller,
+            wheel_torques=self.wheel_u,
         )
         status.header.stamp.FromNanoseconds(time.time_ns())
         status.header.seq = self.seq
@@ -233,7 +277,7 @@ class RWControlNode:
             self.status_topic.publish(self._status())
 
     def _step(self):
-        """PD step (or the Manual torques) of the running goal. Caller holds self.lock"""
+        """PD or LQR step (or the Manual torques) of the running goal. Caller holds self.lock"""
         if self.state == STOP:
             return  # 0 Nm was sent once by _stop, nothing more
         fault = self._fault()
@@ -247,7 +291,10 @@ class RWControlNode:
             att = self.newest["attitude"][0]
             q_c = quaternion.quaternion(att.q_w, att.q_x, att.q_y, att.q_z)
             w_c = [att.x_rate, att.y_rate, att.z_rate]
-            u = np.asarray(self.control.PD_controller(q_c, w_c, self.q_d, [0.0, 0.0, 0.0]), float)
+            if self.controller == LQR:
+                u = np.asarray(self.control.LQR_controller(q_c, w_c, self.q_d, [0.0, 0.0, 0.0], self.lqr_gain), float)
+            else:
+                u = np.asarray(self.control.PD_controller(q_c, w_c, self.q_d, [0.0, 0.0, 0.0]), float)
             # scale all 4 by the same factor, so the body torque keeps its direction
             u *= min(1.0, MAX_TORQUE_NM / max(np.abs(u).max(), 1e-12))
             print(f"u= {u}")
@@ -260,6 +307,7 @@ class RWControlNode:
         except grpc.RpcError as error:
             self._stop(f"SetRWTorque: {error.code().name} {error.details()}")
             return
+        self.wheel_u = u
         self.torque_axis = -self.control._map_matrix @ u  # the body gets the opposite of the wheels
         if self.state != MANUAL:  # Manual has no goal attitude to hold
             self._update_holding(q_c, w_c)
@@ -329,6 +377,8 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
     def Execute(self, request, context):
         """Server stream: runs one goal and streams its status until it ends"""
         q_d = manual_u = None
+        if request.controller not in (PD, LQR):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"controller {request.controller}, expected RW_PD or RW_LQR")
         if request.state == HOVER:
             q_d = euler_to_quaternion(0.0, 0.0, 0.0)
         elif request.state == MANUAL:
@@ -347,7 +397,7 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
                           "state must be RW_HOVER, RW_MOVETO or RW_MANUAL, use Stop to stop")
 
         try:
-            goal = self.node.start_goal(request.state, q_d, manual_u)
+            goal = self.node.start_goal(request.state, q_d, manual_u, request.controller)
         except GoalRefused as error:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
         # runs when the stream ends for any reason, a cancel by the client too
@@ -377,6 +427,18 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
         if not all(value > 0 and math.isfinite(value) for value in values):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"gains {values}, expected all above 0")
         self.node.set_pd_gains(request)
+        return request
+
+    def SetLQRWeights(self, request, context):
+        """Unary: new LQR weights, from the next control step"""
+        values = (request.q_att_x, request.q_att_y, request.q_att_z,
+                  request.q_rate_x, request.q_rate_y, request.q_rate_z, request.r)
+        if not all(value > 0 and math.isfinite(value) for value in values):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"weights {values}, expected all above 0")
+        try:
+            self.node.set_lqr_weights(values)
+        except ValueError as error:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
         return request
 
 

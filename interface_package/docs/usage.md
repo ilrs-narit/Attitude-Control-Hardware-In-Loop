@@ -8,6 +8,7 @@ stop. For installing, see [installation.md](installation.md).
 - [Open the UI](#open-the-ui)
 - [The window](#the-window)
 - [A typical session](#a-typical-session)
+- [Recording data](#recording-data)
 - [Stopping](#stopping)
 - [Moving the masses by hand](#moving-the-masses-by-hand)
 - [When something goes wrong](#when-something-goes-wrong)
@@ -38,9 +39,9 @@ type it in the top bar and press **Connect** (or Enter).
 
 | Area | What it shows | What you can do |
 | --- | --- | --- |
-| Top bar | rig IP, ports, a light per node | **Connect**, **STOP ALL** (also Esc) |
+| Top bar | rig IP, ports, a light per node | **Connect**, **Record**, **STOP ALL** (also Esc) |
 | Left, Mode | which modes are on | **Idle**, **RW**, **AMB** |
-| Left, RW control | the RW goal status, PD gains | **Hover**, **Moveto**, **Manual**, **RW Stop**, **Set gains** |
+| Left, RW control | the RW goal status, PD gains, LQR weights | **Hover**, **Moveto**, PD / LQR, **Manual**, **RW Stop**, **Set gains**, **Set LQR weights** |
 | Left, Mass balancing | the AMB status | **Balance**, **Use current**, MPC / LQI, **XY pre-balanced**, **AMB Stop** |
 | Center | attitude indicator, roll / pitch / yaw, graphs of the last 10 s | |
 | Right, Wheels tab | rpm, torque, power, voltage per wheel | |
@@ -93,9 +94,18 @@ magenta setpoint on the attitude indicator.
    roll, pitch, yaw (deg) you type.
 3. The status turns to **holding** once the error stays under 1° for 1 s.
 
-The PD runs on all 4 wheels. If a wheel is broken, leave it out with `WHEELS`
-in `nodes/rw_control.py`, for example `(1, 3, 4)`: the other 3 still reach
-all 3 axes.
+**PD or LQR.** Pick the controller under the goal buttons before pressing
+Hover or Moveto, it applies from the next goal. The status shows the one
+running. Both use all 4 wheels and the same ±0.05 Nm limit and faults.
+
+| Controller | Tune with | Default |
+| --- | --- | --- |
+| PD | **Set gains**: natural frequency ωn (rad/s) and damping ζ per axis | ωn 0.5, ζ 1 |
+| LQR | **Set LQR weights**: Q on the attitude and rate error per axis, R on the wheel torque | Q att 100, Q rate 10, R 100 (about 0.3 rad/s, a bit slower than the PD) |
+
+Larger Q makes the LQR correct faster, larger R makes it use less torque. New
+gains or weights take effect on the next control step, also while a goal
+runs.
 
 **With AMB on, use the same roll and pitch for both.** Hover holds (0, 0)
 while the AMB default holds (0.41°, 0.30°): the two fight each other. Either
@@ -109,6 +119,45 @@ it to test a wheel.
 
 Press **Idle** (both modes stop), wait for the wheels to coast down, then lock
 the platform.
+
+## Recording data
+
+Press **Record** in the top bar to start, press it again to stop. While it
+records, the button shows the time and the number of rows. The file is saved
+on the laptop in `~/hil_logs/`, named after the start time, for example
+`~/hil_logs/2026-11-03_113838.csv`.
+
+- **One row per attitude message, 200 Hz**, with the newest wheel, mass, RW
+  and AMB data at that moment. A gap in `seq` is a message lost on the WiFi.
+- **The first lines start with `#`**: the start time, the rig IP, and the PD
+  gains and LQR weights last set from this UI (the node defaults if none).
+- Units: angles in deg, rates in deg/s, torques in Nm, masses in m. `nan` or
+  empty: no data yet, or no goal running.
+
+| Columns | What |
+| --- | --- |
+| `t_rig_s`, `t_ui_s`, `seq` | when the rig read the sensors (rig clock, Unix s), when the laptop got it, message number |
+| `roll_deg` … `yaw_deg`, `x_rate_dps` … `z_rate_dps`, `q_w` … `q_z` | attitude, body rates, quaternion |
+| `rw_state`, `rw_controller`, `rw_holding` | RW goal: HOVER / MOVETO / MANUAL / STOP, PD / LQR, 1 when holding |
+| `goal_roll_deg` … `goal_yaw_deg` | the RW goal attitude |
+| `torque_x_Nm` … `torque_z_Nm` | body torque the RW node commands |
+| `u1_Nm` … `u4_Nm` | wheel torque the RW node commands (u) |
+| `rw1_rpm` … `rw4_rpm`, `rw1_torque_Nm` … `rw4_torque_Nm` | wheel speed, measured wheel torque (Km × current) |
+| `mass1_m` … `mass4_m` | mass positions |
+| `amb_state`, `amb_setpoint_roll_deg`, `amb_setpoint_pitch_deg`, `amb_target1_m` … `amb_target4_m` | AMB goal and its mass targets |
+
+Read it skipping the `#` lines:
+
+```python
+import pandas as pd
+df = pd.read_csv("~/hil_logs/2026-11-03_113838.csv", comment="#")
+```
+
+```matlab
+T = readtable("2026-11-03_113838.csv", "CommentStyle", "#");
+```
+
+The wheel torque graph also shows `u` dashed, next to the measured torque.
 
 ## Stopping
 

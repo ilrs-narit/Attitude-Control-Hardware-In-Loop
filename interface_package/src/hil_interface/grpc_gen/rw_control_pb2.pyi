@@ -1,10 +1,11 @@
 import datetime
 
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
+from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
-from collections.abc import Mapping as _Mapping
+from collections.abc import Iterable as _Iterable, Mapping as _Mapping
 from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
@@ -15,10 +16,17 @@ class RWState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     RW_HOVER: _ClassVar[RWState]
     RW_MOVETO: _ClassVar[RWState]
     RW_MANUAL: _ClassVar[RWState]
+
+class RWController(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    RW_PD: _ClassVar[RWController]
+    RW_LQR: _ClassVar[RWController]
 RW_STOP: RWState
 RW_HOVER: RWState
 RW_MOVETO: RWState
 RW_MANUAL: RWState
+RW_PD: RWController
+RW_LQR: RWController
 
 class Header(_message.Message):
     __slots__ = ("stamp", "seq")
@@ -29,7 +37,7 @@ class Header(_message.Message):
     def __init__(self, stamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., seq: _Optional[int] = ...) -> None: ...
 
 class RWGoal(_message.Message):
-    __slots__ = ("state", "roll", "pitch", "yaw", "torque_motor1", "torque_motor2", "torque_motor3", "torque_motor4")
+    __slots__ = ("state", "roll", "pitch", "yaw", "torque_motor1", "torque_motor2", "torque_motor3", "torque_motor4", "controller")
     STATE_FIELD_NUMBER: _ClassVar[int]
     ROLL_FIELD_NUMBER: _ClassVar[int]
     PITCH_FIELD_NUMBER: _ClassVar[int]
@@ -38,6 +46,7 @@ class RWGoal(_message.Message):
     TORQUE_MOTOR2_FIELD_NUMBER: _ClassVar[int]
     TORQUE_MOTOR3_FIELD_NUMBER: _ClassVar[int]
     TORQUE_MOTOR4_FIELD_NUMBER: _ClassVar[int]
+    CONTROLLER_FIELD_NUMBER: _ClassVar[int]
     state: RWState
     roll: float
     pitch: float
@@ -46,10 +55,11 @@ class RWGoal(_message.Message):
     torque_motor2: float
     torque_motor3: float
     torque_motor4: float
-    def __init__(self, state: _Optional[_Union[RWState, str]] = ..., roll: _Optional[float] = ..., pitch: _Optional[float] = ..., yaw: _Optional[float] = ..., torque_motor1: _Optional[float] = ..., torque_motor2: _Optional[float] = ..., torque_motor3: _Optional[float] = ..., torque_motor4: _Optional[float] = ...) -> None: ...
+    controller: RWController
+    def __init__(self, state: _Optional[_Union[RWState, str]] = ..., roll: _Optional[float] = ..., pitch: _Optional[float] = ..., yaw: _Optional[float] = ..., torque_motor1: _Optional[float] = ..., torque_motor2: _Optional[float] = ..., torque_motor3: _Optional[float] = ..., torque_motor4: _Optional[float] = ..., controller: _Optional[_Union[RWController, str]] = ...) -> None: ...
 
 class RWStatus(_message.Message):
-    __slots__ = ("header", "state", "holding", "torque_x", "torque_y", "torque_z", "reason", "goal")
+    __slots__ = ("header", "state", "holding", "torque_x", "torque_y", "torque_z", "reason", "goal", "controller", "wheel_torques")
     HEADER_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     HOLDING_FIELD_NUMBER: _ClassVar[int]
@@ -58,6 +68,8 @@ class RWStatus(_message.Message):
     TORQUE_Z_FIELD_NUMBER: _ClassVar[int]
     REASON_FIELD_NUMBER: _ClassVar[int]
     GOAL_FIELD_NUMBER: _ClassVar[int]
+    CONTROLLER_FIELD_NUMBER: _ClassVar[int]
+    WHEEL_TORQUES_FIELD_NUMBER: _ClassVar[int]
     header: Header
     state: RWState
     holding: bool
@@ -66,11 +78,31 @@ class RWStatus(_message.Message):
     torque_z: float
     reason: str
     goal: int
-    def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., state: _Optional[_Union[RWState, str]] = ..., holding: _Optional[bool] = ..., torque_x: _Optional[float] = ..., torque_y: _Optional[float] = ..., torque_z: _Optional[float] = ..., reason: _Optional[str] = ..., goal: _Optional[int] = ...) -> None: ...
+    controller: RWController
+    wheel_torques: _containers.RepeatedScalarFieldContainer[float]
+    def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., state: _Optional[_Union[RWState, str]] = ..., holding: _Optional[bool] = ..., torque_x: _Optional[float] = ..., torque_y: _Optional[float] = ..., torque_z: _Optional[float] = ..., reason: _Optional[str] = ..., goal: _Optional[int] = ..., controller: _Optional[_Union[RWController, str]] = ..., wheel_torques: _Optional[_Iterable[float]] = ...) -> None: ...
 
 class RWStopRequest(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
+
+class LQRWeights(_message.Message):
+    __slots__ = ("q_att_x", "q_att_y", "q_att_z", "q_rate_x", "q_rate_y", "q_rate_z", "r")
+    Q_ATT_X_FIELD_NUMBER: _ClassVar[int]
+    Q_ATT_Y_FIELD_NUMBER: _ClassVar[int]
+    Q_ATT_Z_FIELD_NUMBER: _ClassVar[int]
+    Q_RATE_X_FIELD_NUMBER: _ClassVar[int]
+    Q_RATE_Y_FIELD_NUMBER: _ClassVar[int]
+    Q_RATE_Z_FIELD_NUMBER: _ClassVar[int]
+    R_FIELD_NUMBER: _ClassVar[int]
+    q_att_x: float
+    q_att_y: float
+    q_att_z: float
+    q_rate_x: float
+    q_rate_y: float
+    q_rate_z: float
+    r: float
+    def __init__(self, q_att_x: _Optional[float] = ..., q_att_y: _Optional[float] = ..., q_att_z: _Optional[float] = ..., q_rate_x: _Optional[float] = ..., q_rate_y: _Optional[float] = ..., q_rate_z: _Optional[float] = ..., r: _Optional[float] = ...) -> None: ...
 
 class PDGains(_message.Message):
     __slots__ = ("wn_x", "wn_y", "wn_z", "zeta_x", "zeta_y", "zeta_z")

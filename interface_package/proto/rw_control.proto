@@ -10,9 +10,15 @@ message Header {
 
 enum RWState {
     RW_STOP = 0;     // wheel torques 0, the wheels coast
-    RW_HOVER = 1;    // drives to roll, pitch 0, holds the yaw it had at the start
+    RW_HOVER = 1;    // drives to roll, pitch, yaw 0
     RW_MOVETO = 2;   // drives to the goal setpoint and keeps it
     RW_MANUAL = 3;   // the 4 goal wheel torques, sent as they are, no controller
+}
+
+// the attitude controller of RW_HOVER and RW_MOVETO
+enum RWController {
+    RW_PD = 0;    // quaternion PD, gains from SetPDGains
+    RW_LQR = 1;   // LQR on the linearized model, weights from SetLQRWeights
 }
 
 message RWGoal {
@@ -24,6 +30,7 @@ message RWGoal {
     double torque_motor2 = 6;   // Nm, RW_MANUAL only, reaction wheel 2, within +-0.05
     double torque_motor3 = 7;   // Nm, RW_MANUAL only, reaction wheel 3, within +-0.05
     double torque_motor4 = 8;   // Nm, RW_MANUAL only, reaction wheel 4, within +-0.05
+    RWController controller = 9;   // RW_HOVER and RW_MOVETO, unset: RW_PD
 }
 
 message RWStatus {
@@ -35,9 +42,24 @@ message RWStatus {
     double torque_z = 6;    // Nm on the body about z
     string reason = 7;      // why the state is RW_STOP: "Stop command", "goal stream closed" or the fault
     uint64 goal = 8;        // +1 per Execute, the goal this status belongs to
+    RWController controller = 9;   // of the running goal, RW_PD for RW_MANUAL and RW_STOP
+    repeated double wheel_torques = 10;   // Nm, the 4 torques sent to wheels 1-4 in this step (u), 0 in RW_STOP
 }
 
 message RWStopRequest {}
+
+// LQR weights: Q = diag(q_att_x, q_att_y, q_att_z, q_rate_x, q_rate_y, q_rate_z)
+// on the state [q_e.x, q_e.y, q_e.z, w_e.x, w_e.y, w_e.z], R = r * I on the 4
+// wheel torques. All above 0. Larger q corrects faster, larger r uses less torque
+message LQRWeights {
+    double q_att_x = 1;
+    double q_att_y = 2;
+    double q_att_z = 3;
+    double q_rate_x = 4;
+    double q_rate_y = 5;
+    double q_rate_z = 6;
+    double r = 7;
+}
 
 message PDGains {
     double wn_x = 1;     // rad/s, natural frequency about x, above 0
@@ -60,4 +82,7 @@ service RWControlService {
 
     // PD gains, also while a goal runs, they take effect on the next step
     rpc SetPDGains(PDGains) returns (PDGains);
+    // LQR weights, also while a goal runs: the gain K is solved again and
+    // used from the next step. Returns the weights in use
+    rpc SetLQRWeights(LQRWeights) returns (LQRWeights);
 }

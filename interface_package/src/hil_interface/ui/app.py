@@ -45,6 +45,7 @@ from ..grpc_gen import (
 )
 from .attitude_indicator import attitude_indicator_class
 from .clients import COMMAND_TIMEOUT, AMBClient, RWClient
+from .recorder import Recorder, make_row
 from .theme import (
     ACCENT,
     BG,
@@ -188,6 +189,10 @@ class UINode:
         self.active = set()  # the modes switched on, "RW" and "AMB" can run together
         self.setpoint_deg = (math.nan,) * 3  # the RW goal this UI sent last, for the attitude graph
         self.amb_setpoint_deg = AMB_LEVEL_DEG  # the AMB setpoint this UI sent last
+        self.recorder = Recorder()
+        # for the recording header: the node defaults until this UI sets new ones
+        self.pd_gains_set = "wn 0.5 0.5 0.5 rad/s, zeta 1 1 1 (node default)"
+        self.lqr_weights_set = "Q att 100 100 100, Q rate 10 10 10, R 100 (node default)"
         self.shown_state = {"rw": None, "amb": None}
 
         self.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
@@ -275,6 +280,11 @@ class UINode:
         for widget in self.link_labels.values():
             bar.addWidget(widget)
         bar.addStretch(1)
+        self.record_button = button("Record", self.on_record)
+        self.record_button.setCheckable(True)
+        self.record_button.setToolTip("CSV of every attitude message (200 Hz) with the newest of the other streams")
+        bar.addWidget(self.record_button)
+        bar.addSpacing(10)
         bar.addWidget(button("STOP ALL   Esc", self.on_stop_all, "stopAll"))
         root.addWidget(top)
 
@@ -324,6 +334,16 @@ class UINode:
         self.moveto_button = button("Moveto", self.on_moveto, "primary")
         goal.addWidget(self.moveto_button, 3, 0, 1, 3)
         goal.addWidget(button("RW Stop", self.on_rw_stop, "danger"), 4, 0, 1, 3)
+        # the controller of Hover and Moveto, takes effect with the next goal
+        self.rw_pd = W.QRadioButton("PD")
+        self.rw_pd.setChecked(True)
+        self.rw_lqr = W.QRadioButton("LQR")
+        controller_row = W.QHBoxLayout()
+        controller_row.addWidget(label("Controller", "muted"))
+        for widget in (self.rw_pd, self.rw_lqr):
+            controller_row.addWidget(widget)
+        controller_row.addStretch(1)
+        goal.addLayout(controller_row, 5, 0, 1, 3)
         left.addWidget(goal_box)
 
         def status_box(title, rows):
@@ -361,7 +381,7 @@ class UINode:
         left.addWidget(manual_box)
 
         rw_status_box, rw_chip, self.rw_status_labels = status_box("RW status", (
-            ("Holding", "holding"), ("Goal", "goal"), ("Torque mNm", "torque"), ("Reason", "reason"),
+            ("Holding", "holding"), ("Controller", "controller"), ("Goal", "goal"), ("Torque mNm", "torque"), ("Reason", "reason"),
             ("Stream", "stream")))
         left.addWidget(rw_status_box)
 
@@ -379,6 +399,25 @@ class UINode:
             gains.addWidget(zeta, 2, column)
         gains.addWidget(button("Set gains", self.on_set_gains), 3, 0, 1, 4)
         left.addWidget(gains_box)
+
+        lqr_box = W.QGroupBox("LQR weights")
+        lqr = W.QGridLayout(lqr_box)
+        for column, axis in enumerate(("x", "y", "z"), 1):
+            lqr.addWidget(label(axis, "muted", QtCore.Qt.AlignmentFlag.AlignCenter), 0, column)
+        lqr.addWidget(label("Q att", "muted"), 1, 0)
+        lqr.addWidget(label("Q rate", "muted"), 2, 0)
+        lqr.addWidget(label("R wheel", "muted"), 3, 0)
+        # the defaults of the node, LQR_WEIGHTS in nodes/rw_control.py
+        self.lqr_att_spins = [spin(0.001, 1e6, 100.0, decimals=3, step=10.0, width=70) for _ in range(3)]
+        self.lqr_rate_spins = [spin(0.001, 1e6, 10.0, decimals=3, step=1.0, width=70) for _ in range(3)]
+        self.lqr_r_spin = spin(0.001, 1e6, 100.0, decimals=3, step=10.0, width=70)
+        for column, (att, rate) in enumerate(zip(self.lqr_att_spins, self.lqr_rate_spins), 1):
+            lqr.addWidget(att, 1, column)
+            lqr.addWidget(rate, 2, column)
+        lqr.addWidget(self.lqr_r_spin, 3, 1)
+        lqr.addWidget(button("Set LQR weights", self.on_set_lqr_weights), 4, 0, 1, 4)
+        lqr.addWidget(label("larger Q corrects faster, larger R uses less torque", "muted"), 5, 0, 1, 4)
+        left.addWidget(lqr_box)
 
         amb_box = W.QGroupBox("Mass balancing goal")
         amb_goal = W.QGridLayout(amb_box)
@@ -412,7 +451,7 @@ class UINode:
         left.addWidget(amb_status_box)
         left.addStretch(1)
         self.chips = {"rw": rw_chip, "amb": amb_chip}
-        self.mode_panels = {"RW": (goal_box, manual_box, rw_status_box, gains_box), "AMB": (amb_box, amb_status_box)}
+        self.mode_panels = {"RW": (goal_box, manual_box, rw_status_box, gains_box, lqr_box), "AMB": (amb_box, amb_status_box)}
 
         # center: the attitude indicator and the readouts, then the graphs
         center = W.QVBoxLayout()
@@ -456,8 +495,8 @@ class UINode:
                              ("roll", "pitch", "yaw"), "deg", min_span=2.0, setpoints=True),
             "rpm": Plot(pg, graphs.addPlot(row=1, col=0), "Wheel speed, rpm",
                         ("RW1", "RW2", "RW3", "RW4"), "rpm", min_span=100.0),
-            "wheel_torque": Plot(pg, graphs.addPlot(row=1, col=1), "Wheel torque measured, mNm",
-                                 ("RW1", "RW2", "RW3", "RW4"), "mNm", min_span=2.0),
+            "wheel_torque": Plot(pg, graphs.addPlot(row=1, col=1), "Wheel torque, mNm   dashed: commanded u",
+                                 ("RW1", "RW2", "RW3", "RW4"), "mNm", min_span=2.0, setpoints=True),
             "torque": Plot(pg, graphs.addPlot(row=2, col=0), "Body torque commanded, mNm",
                            ("x", "y", "z"), "mNm", min_span=2.0),
             "masses": Plot(pg, graphs.addPlot(row=2, col=1), "Mass position, m   dashed: AMB target",
@@ -611,6 +650,8 @@ class UINode:
                         self.latest[topic] = (time.time_ns(), msg)
                         self.counts[topic] += 1
                         self.errors[topic] = None
+                    if topic == "attitude" and self.recorder.recording:
+                        self._record(msg)
             except (grpc.RpcError, ValueError) as error:  # ValueError: Connect closed this channel
                 if not self.running:
                     return
@@ -619,6 +660,47 @@ class UINode:
                         self.errors[topic] = error.code().name if isinstance(error, grpc.RpcError) else "closed"
             if stub is self.stub:
                 time.sleep(1.0)  # the node is gone or restarting, try again
+
+    def _record(self, att):
+        """One recording row for att, from the attitude stream thread"""
+        t_ui = time.time()
+        with self.lock:
+            tele, masses = self.latest["rwtele"], self.latest["massdist"]
+        rw = amb = None
+        status = self.rw.snapshot()[0]
+        if status is not None and status.state != rw_control_pb2.RW_STOP:
+            controller = "" if status.state == rw_control_pb2.RW_MANUAL else \
+                rw_control_pb2.RWController.Name(status.controller).removeprefix("RW_")
+            rw = (rw_control_pb2.RWState.Name(status.state).removeprefix("RW_"), controller, status)
+        amb_status = self.amb.snapshot()[0]
+        if amb_status is not None and amb_status.state != amb_control_pb2.AMB_STOP:
+            amb = (amb_control_pb2.AMBState.Name(amb_status.state).removeprefix("AMB_"), amb_status)
+        self.recorder.write(make_row(t_ui, att, tele and tele[1], masses and masses[1], rw, self.setpoint_deg,
+                                     amb, self.amb_setpoint_deg))
+
+    def on_record(self, on):
+        if not on:
+            path, rows = self.recorder.stop()
+            self.record_button.setText("Record")
+            self.record_button.setStyleSheet("")
+            self.status.showMessage(f"Recording saved: {path}, {rows} rows")
+            return
+        notes = [("rig", self.ip_edit.text()), ("PD gains", self.pd_gains_set),
+                 ("LQR weights", self.lqr_weights_set), ("columns", "angles in deg, rates in deg/s, torques in Nm, "
+                                                         "masses in m, NaN or empty: no data yet")]
+        try:
+            path = self.recorder.start(notes)
+        except OSError as error:
+            self.record_button.setChecked(False)
+            self.status.showMessage(f"Recording not started: {error}")
+            return
+        self.record_button.setStyleSheet(f"color: {RED}; border-color: {RED};")
+        self.status.showMessage(f"Recording to {path}")
+
+    def _show_recording(self):
+        if self.recorder.recording:
+            seconds = int(time.monotonic() - self.recorder.started)
+            self.record_button.setText(f"REC {seconds // 60:02d}:{seconds % 60:02d}  {self.recorder.rows} rows")
 
     # commands, one thread each
 
@@ -723,16 +805,26 @@ class UINode:
     def on_amb_stop(self):
         self._in_thread("AMB Stop", self.amb.stop)
 
+    def _rw_controller(self):
+        """
+        Returns:
+            tuple: (RWController of the radio buttons, its name)
+        """
+        return (rw_control_pb2.RW_LQR, "LQR") if self.rw_lqr.isChecked() else (rw_control_pb2.RW_PD, "PD")
+
     def on_hover(self):
-        self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER))
+        controller, name = self._rw_controller()
+        self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER, controller=controller))
         self.setpoint_deg = (0.0, 0.0, 0.0)
-        self.status.showMessage("RW Hover sent")
+        self.status.showMessage(f"RW Hover sent, {name}")
 
     def on_moveto(self):
         roll, pitch, yaw = (math.radians(widget.value()) for widget in self.setpoint_spins)
-        self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MOVETO, roll=roll, pitch=pitch, yaw=yaw))
+        controller, name = self._rw_controller()
+        self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MOVETO, roll=roll, pitch=pitch, yaw=yaw,
+                                              controller=controller))
         self.setpoint_deg = tuple(widget.value() for widget in self.setpoint_spins)
-        self.status.showMessage("RW Moveto sent")
+        self.status.showMessage(f"RW Moveto sent, {name}")
 
     def on_manual(self):
         torques = [widget.value() for widget in self.manual_spins]
@@ -750,7 +842,31 @@ class UINode:
         gains = rw_control_pb2.PDGains(wn_x=wn[0], wn_y=wn[1], wn_z=wn[2],
                                        zeta_x=zeta[0], zeta_y=zeta[1], zeta_z=zeta[2])
         rw = self.rw
-        self._in_thread("Set PD gains", lambda: rw.set_gains(gains))
+        text = f"wn {wn[0]:g} {wn[1]:g} {wn[2]:g} rad/s, zeta {zeta[0]:g} {zeta[1]:g} {zeta[2]:g}"
+
+        def run():
+            result = rw.set_gains(gains)
+            if result == "PD gains set":
+                self.pd_gains_set = text
+            return result
+        self._in_thread("Set PD gains", run)
+
+    def on_set_lqr_weights(self):
+        att = [widget.value() for widget in self.lqr_att_spins]
+        rate = [widget.value() for widget in self.lqr_rate_spins]
+        weights = rw_control_pb2.LQRWeights(q_att_x=att[0], q_att_y=att[1], q_att_z=att[2],
+                                            q_rate_x=rate[0], q_rate_y=rate[1], q_rate_z=rate[2],
+                                            r=self.lqr_r_spin.value())
+        rw = self.rw
+        text = (f"Q att {att[0]:g} {att[1]:g} {att[2]:g}, Q rate {rate[0]:g} {rate[1]:g} {rate[2]:g}, "
+                f"R {weights.r:g}")
+
+        def run():
+            result = rw.set_lqr_weights(weights)
+            if result == "LQR weights set":
+                self.lqr_weights_set = text
+            return result
+        self._in_thread("Set LQR weights", run)
 
     # window
 
@@ -821,6 +937,8 @@ class UINode:
             labels["holding"].setText("yes" if status.holding else "no")
             labels["holding"].setStyleSheet(f"color: {GREEN};" if status.holding else "")
             labels["goal"].setText(str(status.goal))
+            labels["controller"].setText("---" if status.state in (rw_control_pb2.RW_STOP, rw_control_pb2.RW_MANUAL)
+                                         else rw_control_pb2.RWController.Name(status.controller).removeprefix("RW_"))
             labels["torque"].setText(" ".join(f"{1000 * t:+.2f}" for t in (status.torque_x, status.torque_y,
                                                                           status.torque_z)))
         return status, running
@@ -833,8 +951,10 @@ class UINode:
                                     tuple(math.degrees(getattr(att[1], f)) for f in ("roll", "pitch", "yaw")))
                                    + setpoint)
         self.plots["rpm"].add((math.nan,) * 4 if tele is None else tuple(m.rpm for m in tele[1].motors))
-        self.plots["wheel_torque"].add((math.nan,) * 4 if tele is None else
-                                       tuple(1000 * m.torque for m in tele[1].motors))
+        u = tuple(1000 * t for t in status.wheel_torques) if running and len(status.wheel_torques) == 4 \
+            else (math.nan,) * 4
+        self.plots["wheel_torque"].add(((math.nan,) * 4 if tele is None else
+                                        tuple(1000 * m.torque for m in tele[1].motors)) + u)
         self.plots["torque"].add((math.nan,) * 3 if status is None else
                                  tuple(1000 * t for t in (status.torque_x, status.torque_y, status.torque_z)))
         targets = tuple(amb_status.targets) if amb_running and len(amb_status.targets) == 4 else (math.nan,) * 4
@@ -883,6 +1003,7 @@ class UINode:
         self._show_attitude(latest["attitude"], status, running, amb_running)
         self._show_engaged(status, running, amb_status, amb_running)
         self._plot(latest, status, running, amb_status, amb_running)
+        self._show_recording()
         while True:
             try:
                 self.status.showMessage(self.results.get_nowait())
@@ -934,6 +1055,7 @@ class UINode:
             return
         self.running = False
         self.timer.stop()
+        self.recorder.stop()
         self.rw.close()
         self.amb.close()
         for stream in list(self.streams.values()):

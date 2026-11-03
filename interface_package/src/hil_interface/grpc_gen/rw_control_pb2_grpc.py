@@ -49,6 +49,11 @@ class RWControlServiceStub:
                 request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.PDGains.SerializeToString,
                 response_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.PDGains.FromString,
                 _registered_method=True)
+        self.SetLQRWeights = channel.unary_unary(
+                '/hil.rw_control.v1.RWControlService/SetLQRWeights',
+                request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.LQRWeights.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.LQRWeights.FromString,
+                _registered_method=True)
 
 
 class RWControlServiceServicer:
@@ -78,6 +83,14 @@ class RWControlServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SetLQRWeights(self, request, context):
+        """LQR weights, also while a goal runs: the gain K is solved again and
+        used from the next step. Returns the weights in use
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_RWControlServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -95,6 +108,11 @@ def add_RWControlServiceServicer_to_server(servicer, server):
                     servicer.SetPDGains,
                     request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.PDGains.FromString,
                     response_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.PDGains.SerializeToString,
+            ),
+            'SetLQRWeights': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetLQRWeights,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.LQRWeights.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.LQRWeights.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -178,6 +196,33 @@ class RWControlService:
             '/hil.rw_control.v1.RWControlService/SetPDGains',
             hil__interface_dot_grpc__gen_dot_rw__control__pb2.PDGains.SerializeToString,
             hil__interface_dot_grpc__gen_dot_rw__control__pb2.PDGains.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetLQRWeights(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.rw_control.v1.RWControlService/SetLQRWeights',
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.LQRWeights.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.LQRWeights.FromString,
             options,
             channel_credentials,
             insecure,

@@ -89,6 +89,12 @@ class TestRWClient(RWNodeTestBase):
         gains.zeta_z = 1
         self.assertEqual(self.client.set_gains(gains), "PD gains set")
 
+    def test_bad_lqr_weights_are_refused(self):
+        weights = rw_control_pb2.LQRWeights(q_att_x=1, q_att_y=1, q_att_z=1, q_rate_x=1, q_rate_y=1, q_rate_z=1)
+        self.assertIn("refused, INVALID_ARGUMENT", self.client.set_lqr_weights(weights))  # r unset: 0
+        weights.r = 1
+        self.assertEqual(self.client.set_lqr_weights(weights), "LQR weights set")
+
 
 class TestAMBClient(AMBNodeTestBase):
     def setUp(self):

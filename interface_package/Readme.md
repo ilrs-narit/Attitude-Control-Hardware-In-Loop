@@ -45,6 +45,7 @@ interface_package/
 │   ├── ui/                     # the UI node window, runs on the laptop (hil-ui)
 │   │   ├── app.py              # the window, a client of every node
 │   │   ├── clients.py          # RWClient, AMBClient: the goal streams, no Qt
+│   │   ├── recorder.py         # Recorder: the Record button's CSV, no Qt
 │   │   ├── attitude_indicator.py  # the attitude indicator widget
 │   │   ├── theme.py            # colors, fonts, Qt style sheet
 │   │   └── fonts/              # Barlow, SIL Open Font License
@@ -300,7 +301,9 @@ Barlow and Barlow Condensed, bundled in `src/hil_interface/ui/fonts/` (SIL Open
 Font License).
 
 - **Top bar:** rig IP, the 3 ports, **Connect**, a light per node (green
-  connected, orange connecting, red no answer) and **STOP ALL**.
+  connected, orange connecting, red no answer), **Record** (a CSV of every
+  attitude message with the newest of the other streams, in `~/hil_logs/`,
+  `ui/recorder.py`, see [docs/usage.md](docs/usage.md#recording-data)) and **STOP ALL**.
 - **Left, mode:** RW and AMB switch on and off on their own and can run
   together: Hover holds the attitude while AMB moves the masses to take the
   gravity torque off the wheels. Switching one off sends its Stop, **Idle**
@@ -308,10 +311,12 @@ Font License).
   scrolls when both are.
 - **Left with RW on (or Idle), RW control (#5, #6):** **Hover** (roll, pitch,
   yaw 0) and **Moveto** (roll, pitch, yaw in
-  deg) only work in RW mode. The PD uses the wheels in `WHEELS`
-  (`nodes/rw_control.py`), all 4 by default. **RW Stop**, the status of
-  the running goal (state in color, holding, goal, body torque, the reason of
-  a Stop, red for a fault) and **Set gains** for the PD gains (`SetPDGains`).
+  deg) only work in RW mode, with the **PD** or **LQR** controller
+  (`RWGoal.controller`, PD when unset). **RW Stop**, the status of
+  the running goal (state in color, holding, controller, goal, body torque,
+  the reason of a Stop, red for a fault), **Set gains** for the PD gains
+  (`SetPDGains`) and **Set LQR weights** for the LQR Q and R (`SetLQRWeights`,
+  defaults `LQR_WEIGHTS` in `nodes/rw_control.py`).
 - **Left with AMB on, mass balancing:** **Balance** with the roll and pitch to
   hold (deg, default the level reading of the rig, **Use current** takes the
   roll, pitch of now), MPC or LQI, **XY pre-balanced**, **AMB Stop**, and the
@@ -323,7 +328,7 @@ Font License).
   it roll, pitch, yaw in large numbers with their rates and goals, and what
   runs now (reaction wheels, mass balancing).
 - **Center, graphs of the last 10 s:** attitude with the goal dashed, wheel
-  rpm and measured wheel torque side by side, the body torque the RW control
+  rpm and wheel torque (measured, the commanded `u` dashed) side by side, the body torque the RW control
   node commands and the mass positions with the AMB targets dashed.
 - **Right, Wheels tab (#9):** rpm, measured torque, power and voltage of each
   wheel, with the stream rate, `seq` and age. From another machine the age
@@ -421,7 +426,7 @@ hardware, nothing moves. `test_hardware.py` runs the real node and gRPC
 server on fake drivers:
 
 ```bash
-python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs485.py tests/test_common.py tests/test_hardware.py tests/test_rw_control.py tests/test_amb_control.py tests/test_mass_balance.py tests/test_ui.py
+python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs485.py tests/test_common.py tests/test_hardware.py tests/test_rw_control.py tests/test_amb_control.py tests/test_mass_balance.py tests/test_recorder.py tests/test_ui.py
 ```
 
 Tests and UIs on the real hardware (the `test_hardware.py` ones need the

@@ -130,6 +130,21 @@ class RWClient(GoalClient):
             return f"PD gains refused, {error.code().name}: {error.details()}"
         return "PD gains set"
 
+    def set_lqr_weights(self, weights):
+        """SetLQRWeights, blocks up to COMMAND_TIMEOUT
+
+        Args:
+            weights (rw_control_pb2.LQRWeights): the node checks them
+
+        Returns:
+            str: what happened, for the status line
+        """
+        try:
+            self.stub.SetLQRWeights(weights, timeout=COMMAND_TIMEOUT)
+        except grpc.RpcError as error:
+            return f"LQR weights refused, {error.code().name}: {error.details()}"
+        return "LQR weights set"
+
 
 class AMBClient(GoalClient):
     """The UI side of the AMB control node"""

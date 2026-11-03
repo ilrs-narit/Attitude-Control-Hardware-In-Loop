@@ -21,6 +21,7 @@ from unittest import mock
 
 import grpc
 import numpy as np
+import quaternion
 
 # the fakes of the hardware libraries and drivers, imported first
 from tests.test_hardware import FakeRS, FakeRW, FakeVN  # isort: skip
@@ -36,7 +37,7 @@ from hil_interface.nodes import hardware as hardware_node
 
 from hil_interface.nodes import rw_control as rw_control_node
 from hil_interface.grpc_gen import hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
-from hil_interface.nodes.rw_control import MAX_TORQUE_NM, RWControlNode, RWControlServicer
+from hil_interface.nodes.rw_control import LQR_WEIGHTS, MAX_TORQUE_NM, RWControlNode, RWControlServicer
 from hil_interface.common import euler_to_quaternion
 
 HOVER = rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER)
@@ -203,6 +204,56 @@ class TestGoals(RWNodeTestBase):
         gains.zeta_z = 1
         self.assertEqual(self.stub.SetPDGains(gains, timeout=1.0), gains)
 
+    def test_status_has_the_wheel_torques_sent(self):
+        stream, statuses = self.execute(HOVER, 10)
+        stream.cancel()
+        sent = {tuple(torques) for torques in self.rw.torques}
+        self.assertIn(tuple(statuses[-1].wheel_torques), sent)
+        self.assertTrue(any(abs(t) > 0 for t in statuses[-1].wheel_torques))
+        status = self.stub.Stop(rw_control_pb2.RWStopRequest(), timeout=1.0)
+        self.assertEqual(list(status.wheel_torques), [0.0] * 4)
+
+    def test_goal_without_a_controller_runs_the_pd(self):
+        stream, statuses = self.execute(HOVER, 5)
+        stream.cancel()
+        self.assertEqual({s.controller for s in statuses}, {rw_control_pb2.RW_PD})
+
+    def test_lqr_hover_turns_the_body_toward_the_goal(self):
+        # the fake rig is at yaw 45 deg, the goal is 0: the body torque about z is negative
+        lqr = rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER, controller=rw_control_pb2.RW_LQR)
+        stream, statuses = self.execute(lqr, 20)
+        stream.cancel()
+        self.assertEqual({s.controller for s in statuses}, {rw_control_pb2.RW_LQR})
+        self.assertLess(statuses[-1].torque_z, 0)
+        wheel = [abs(t) for torques in self.rw.torques for t in torques]
+        self.assertLessEqual(max(wheel), MAX_TORQUE_NM)
+        # the same direction as the PD
+        pd_u = self.node.control.PD_controller(*self._state(), [0.0] * 3)
+        lqr_u = self.node.control.LQR_controller(*self._state(), [0.0] * 3, self.node.lqr_gain)
+        pd_body, lqr_body = -self.node.control._map_matrix @ pd_u, -self.node.control._map_matrix @ lqr_u
+        self.assertGreater(pd_body @ lqr_body, 0)
+
+    def _state(self):
+        """(q_c, w_c, q_d) of the fake rig now, goal 0"""
+        att = self.node.newest["attitude"][0]
+        return (quaternion.quaternion(att.q_w, att.q_x, att.q_y, att.q_z), [att.x_rate, att.y_rate, att.z_rate],
+                euler_to_quaternion(0.0, 0.0, 0.0))
+
+    def test_lqr_weights_must_be_above_zero(self):
+        weights = rw_control_pb2.LQRWeights(q_att_x=1, q_att_y=1, q_att_z=1, q_rate_x=1, q_rate_y=1, q_rate_z=1, r=0)
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.SetLQRWeights(weights, timeout=1.0)
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(self.node.lqr_weights, LQR_WEIGHTS)
+
+    def test_new_lqr_weights_change_the_gain(self):
+        before = self.node.lqr_gain.copy()
+        weights = rw_control_pb2.LQRWeights(q_att_x=1000, q_att_y=1000, q_att_z=1000,
+                                            q_rate_x=10, q_rate_y=10, q_rate_z=10, r=100)
+        self.assertEqual(self.stub.SetLQRWeights(weights, timeout=1.0), weights)
+        self.assertEqual(self.node.lqr_weights, (1000, 1000, 1000, 10, 10, 10, 100))
+        self.assertGreater(np.abs(self.node.lqr_gain).max(), np.abs(before).max())  # more Q, larger gain
+
 
 class TestFaults(RWNodeTestBase):
     def assert_fault_stops(self, make_fault, reason, goal=HOVER):
@@ -247,6 +298,8 @@ for status in stub.Execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER))
         while self.node.state != rw_control_pb2.RW_STOP:
             self.assertLess(time.time() - frozen, 4.0, "the goal kept running for a frozen client")
             time.sleep(0.05)
+        with self.node.lock:  # _stop sets STOP, then sends 0 Nm under the lock: wait for it
+            pass
         self.assertEqual(self.node.reason, "goal stream closed")
         self.assertEqual(self.rw.torques[-1], (0.0, 0.0, 0.0, 0.0))
 
