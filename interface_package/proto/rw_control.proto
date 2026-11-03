@@ -10,7 +10,7 @@ message Header {
 
 enum RWState {
     RW_STOP = 0;     // wheel torques 0, the wheels coast
-    RW_HOVER = 1;    // drives to roll, pitch, yaw 0 and keeps it
+    RW_HOVER = 1;    // drives to roll, pitch 0, holds the yaw it had at the start
     RW_MOVETO = 2;   // drives to the goal setpoint and keeps it
     RW_MANUAL = 3;   // the 4 goal wheel torques, sent as they are, no controller
 }

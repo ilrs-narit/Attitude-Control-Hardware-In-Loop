@@ -34,6 +34,7 @@ except Exception:
 from hil_interface import hardware_node, rw_control_node
 from hil_interface.grpc_gen import hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
 from hil_interface.rw_control_node import MAX_TORQUE_NM, RWControlNode, RWControlServicer
+from hil_interface.node import euler_to_quaternion
 
 HOVER = rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER)
 
@@ -104,10 +105,20 @@ class TestGoals(RWNodeTestBase):
         self.assertLessEqual(max(wheel), MAX_TORQUE_NM)  # no tolerance, the hardware node has none
         self.assertAlmostEqual(max(wheel), MAX_TORQUE_NM)  # the fake rig needs more, so scaled to the limit
 
-    def test_hover_from_yaw_45_turns_the_body_back_about_z(self):
-        stream, statuses = self.execute(HOVER, 10)
+    def test_hover_holds_the_yaw_of_now(self):
+        # the fake rig is at yaw 45 deg: Hover keeps it, roll and pitch go to 0
+        stream, _ = self.execute(HOVER, 5)
         stream.cancel()
-        self.assertLess(statuses[-1].torque_z, 0)
+        expected = euler_to_quaternion(0.0, 0.0, math.radians(45))
+        self.assertAlmostEqual(abs((self.node.q_d.conjugate() * expected).w), 1.0)
+
+    def test_wheel_2_gets_no_torque(self):
+        # wheel 2 does not turn on the rig, see WHEELS
+        stream, statuses = self.execute(HOVER, 20)
+        stream.cancel()
+        self.assertEqual({torques[1] for torques in self.rw.torques}, {0.0})
+        self.assertTrue(any(abs(torques[0]) > 0 for torques in self.rw.torques))
+        self.assertGreater(abs(statuses[-1].torque_y), 0)  # the other 3 still turn the body about y
 
     def test_cancelled_stream_stops_the_wheels(self):
         stream, _ = self.execute(HOVER, 5)
