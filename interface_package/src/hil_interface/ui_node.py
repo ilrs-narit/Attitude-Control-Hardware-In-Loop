@@ -19,8 +19,9 @@ The lines of the system diagram:
         Manual torque          an RW_MANUAL goal, the 4 wheel torques (RW control node)
         AMB status             the Execute stream of the Balance goal, Stop (AMB control node)
 
-The UI owns Idle and the mode selection (state machine slide). Leaving RW or
-AMB mode sends its Stop first. Only the RW control node sets wheel torques and
+The UI owns Idle and the mode selection (state machine slide). RW and AMB
+switch on and off on their own and can run together, Hover holding the attitude
+while AMB moves the masses. Switching one off sends its Stop, Idle stops both. Only the RW control node sets wheel torques and
 only the AMB node moves the masses on its own, the UI never does. STOP ALL
 (Esc) stops the masses, the wheels and AMB. Closing the window cancels the
 goal streams, which stops the wheels and the masses.
@@ -29,6 +30,7 @@ goal streams, which stops the wheels and the masses.
 import argparse
 import collections
 import math
+import pathlib
 import queue
 import threading
 import time
@@ -194,48 +196,227 @@ class AMBClient(GoalClient):
         super().__init__(host, amb_control_pb2_grpc.AMBControlServiceStub, amb_control_pb2.AMBStopRequest())
 
 
-# window colors, dark theme
-BG, PANEL, FIELD, BORDER = "#15191f", "#1f242c", "#11151a", "#30363d"
-TEXT, MUTED, ACCENT = "#e6edf3", "#8b949e", "#4c9aff"
-GREEN, RED, ORANGE, GRAY = "#3fb950", "#f85149", "#d29922", "#6e7681"
-SERIES = (RED, GREEN, ACCENT, ORANGE)  # x/roll/RW1, y/pitch/RW2, z/yaw/RW3, RW4
-STATE_COLORS = {"STOP": GRAY, "HOVER": GREEN, "MOVETO": ACCENT, "MANUAL": ORANGE, "BALANCE": GREEN}
+# Glass-cockpit color code (ARINC 661 style), each color means one thing:
+# white measured values, magenta targets and setpoints, green an engaged mode,
+# cyan what the operator types in, amber caution, red fault. The navy base is
+# the one of the team's mass-balance app
+BG, PANEL, FIELD, BORDER = "#0e1a2e", "#15253f", "#0b1626", "#26406a"
+TEXT, MUTED = "#e9eef6", "#8da2c2"
+ACCENT = "#5cc8e6"  # cyan: operator input and commands
+TARGET = "#e35bd6"  # magenta: setpoints
+GREEN, RED, ORANGE, GRAY = "#39c48b", "#ef5b5b", "#f4b740", "#6f82a3"
+SKY, GROUND = "#2f6fae", "#7a5232"  # attitude indicator
+SERIES = ("#ff8f70", "#6fb7ff", "#b79cff", "#4cc3b5")  # x/roll/RW1, y/pitch/RW2, z/yaw/RW3, RW4
+STATE_COLORS = {"STOP": GRAY, "HOVER": GREEN, "MOVETO": GREEN, "MANUAL": ORANGE, "BALANCE": GREEN}
+FONT, FONT_NARROW = "Barlow", "Barlow Condensed"  # bundled in fonts/, OFL
 
 STYLE = f"""
-QWidget {{ font-size: 13px; }}
+QWidget {{ font-family: "{FONT}"; font-size: 13px; color: {TEXT}; }}
 QMainWindow, QWidget#central {{ background: {BG}; }}
 QFrame#topbar {{ background: {PANEL}; border-bottom: 1px solid {BORDER}; }}
-QLabel#appTitle {{ font-size: 17px; font-weight: 700; }}
-QGroupBox {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 10px;
-            margin-top: 16px; padding: 14px 10px 10px 10px; font-weight: 600; }}
-QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 4px; color: {MUTED}; }}
-QPushButton {{ background: #2a3038; border: 1px solid {BORDER}; border-radius: 7px; padding: 7px 14px; }}
-QPushButton:hover {{ background: #343b45; }}
-QPushButton:pressed {{ background: #3d4550; }}
-QPushButton:disabled {{ color: #4d5560; background: #1b2026; border-color: #262b32; }}
-QPushButton:checked {{ background: {ACCENT}; border-color: {ACCENT}; color: white; }}
-QPushButton#primary {{ background: {ACCENT}; border: none; color: white; font-weight: 600; }}
-QPushButton#primary:hover {{ background: #6aabff; }}
-QPushButton#primary:disabled {{ background: #22303f; color: #56647a; }}
+QLabel#appTitle {{ font-family: "{FONT_NARROW}"; font-size: 21px; font-weight: 600; }}
+QLabel#appSub {{ color: {MUTED}; font-size: 12px; }}
+QGroupBox {{ background: {PANEL}; border: 1px solid #1d3255; border-radius: 4px;
+            margin-top: 22px; padding: 12px 10px 10px 10px; }}
+QGroupBox::title {{ subcontrol-origin: margin; left: 2px; padding: 0 2px; color: {MUTED};
+                   font-family: "{FONT_NARROW}"; font-size: 14px; font-weight: 600; }}
+QPushButton {{ background: #1c3050; border: 1px solid #2e4a78; border-radius: 4px; padding: 7px 12px;
+              font-weight: 500; }}
+QPushButton:hover {{ background: #233b62; }}
+QPushButton:pressed {{ background: #2a4672; }}
+QPushButton:disabled {{ color: #4f6386; background: #132239; border-color: #1d3255; }}
+QPushButton#primary {{ background: transparent; border: 1px solid {ACCENT}; color: {ACCENT}; font-weight: 600; }}
+QPushButton#primary:hover {{ background: #12364a; }}
+QPushButton#primary:disabled {{ color: #3b5a73; border-color: #26405a; }}
+QPushButton#mode {{ font-family: "{FONT_NARROW}"; font-size: 16px; font-weight: 600; padding: 8px 0; }}
+QPushButton#mode:checked {{ background: #10362a; border: 1px solid {GREEN}; color: {GREEN}; }}
 QPushButton#danger {{ background: transparent; border: 1px solid {RED}; color: {RED}; font-weight: 600; }}
-QPushButton#danger:hover {{ background: #3a1d1d; }}
-QPushButton#stopAll {{ background: {RED}; border: none; color: white; font-size: 15px; font-weight: 800;
-                      padding: 10px 26px; border-radius: 8px; }}
-QPushButton#stopAll:hover {{ background: #ff6b64; }}
-QLineEdit, QSpinBox, QDoubleSpinBox {{ background: {FIELD}; color: {TEXT}; border: 1px solid {BORDER};
-                                       border-radius: 6px; padding: 4px 6px; selection-background-color: {ACCENT}; }}
+QPushButton#danger:hover {{ background: #3a1d26; }}
+QPushButton#stopAll {{ background: {RED}; border: none; color: white; font-family: "{FONT_NARROW}";
+                      font-size: 18px; font-weight: 700; padding: 9px 28px; border-radius: 4px; }}
+QPushButton#stopAll:hover {{ background: #ff7070; }}
+QLineEdit, QSpinBox, QDoubleSpinBox {{ background: {FIELD}; color: {ACCENT}; border: 1px solid {BORDER};
+                                       border-radius: 3px; padding: 4px 6px; font-weight: 500;
+                                       selection-background-color: {ACCENT}; selection-color: {BG}; }}
 QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{ width: 0; border: none; }}
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {ACCENT}; }}
+QRadioButton, QCheckBox {{ color: {TEXT}; spacing: 6px; }}
 QLabel#muted {{ color: {MUTED}; }}
-QLabel#value {{ font-family: monospace; font-size: 15px; }}
-QLabel#bigValue {{ font-family: monospace; font-size: 20px; font-weight: 600; }}
-QLabel#chip {{ border-radius: 8px; padding: 8px; font-size: 18px; font-weight: 800; color: white; }}
-QTabWidget::pane {{ border: 1px solid {BORDER}; border-radius: 10px; background: {BG}; top: -1px; }}
-QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 8px 18px; font-weight: 600; }}
+QLabel#value {{ font-size: 15px; font-weight: 500; }}
+QLabel#bigValue {{ font-size: 21px; font-weight: 600; }}
+QLabel#readout {{ font-family: "{FONT_NARROW}"; font-size: 40px; font-weight: 600; }}
+QLabel#readoutName {{ color: {MUTED}; font-family: "{FONT_NARROW}"; font-size: 15px; font-weight: 600; }}
+QLabel#target {{ color: {TARGET}; font-size: 14px; font-weight: 600; }}
+QLabel#engaged {{ font-family: "{FONT_NARROW}"; font-size: 19px; font-weight: 600; padding: 3px 0; }}
+QLabel#chip {{ background: {FIELD}; border-radius: 3px; padding: 6px; font-family: "{FONT_NARROW}";
+              font-size: 20px; font-weight: 700; }}
+QTabWidget::pane {{ border: none; background: {BG}; }}
+QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 8px 18px; font-family: "{FONT_NARROW}";
+               font-size: 15px; font-weight: 600; }}
 QTabBar::tab:selected {{ color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
 QStatusBar {{ background: {PANEL}; color: {MUTED}; border-top: 1px solid {BORDER}; }}
 QScrollArea {{ border: none; background: transparent; }}
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}
+QScrollBar::handle:vertical {{ background: #2e4a78; border-radius: 4px; min-height: 30px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+QToolTip {{ background: {PANEL}; color: {TEXT}; border: 1px solid {BORDER}; }}
 """
+
+ADI_SPAN_DEG = 25  # deg of pitch from the center of the attitude indicator to its rim
+_ADI_CLASS = []  # the AttitudeIndicator widget class, made once Qt is imported
+
+
+def attitude_indicator_class():
+    """The attitude indicator widget: sky and ground that roll and pitch with
+    the rig, the pitch ladder, the roll scale, a heading tape, and the target
+    attitude in magenta. Made on first use, so this module imports without Qt
+
+    Returns:
+        type: a QWidget subclass with set_state(roll, pitch, yaw, target)
+    """
+    if _ADI_CLASS:
+        return _ADI_CLASS[0]
+    from PySide6 import QtCore, QtGui, QtWidgets
+
+    QPointF, QRectF, Qt = QtCore.QPointF, QtCore.QRectF, QtCore.Qt
+
+    class AttitudeIndicator(QtWidgets.QWidget):
+        TAPE = 34  # px, the heading tape under the ball
+
+        def __init__(self):
+            super().__init__()
+            self.setMinimumSize(270, 300)
+            self.state = None  # roll, pitch, yaw (deg), None before the first message
+            self.target = None  # roll, pitch, yaw (deg, yaw may be NaN), None without a goal
+
+        def set_state(self, roll, pitch, yaw, target=None):
+            """New attitude and target (deg), redraws"""
+            self.state, self.target = (roll, pitch, yaw), target
+            self.update()
+
+        def paintEvent(self, event):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            w, h = self.width(), self.height() - self.TAPE - 8
+            r = min(w, h) / 2 - 22
+            c = QPointF(w / 2, h / 2 + 4)
+            ppd = r / ADI_SPAN_DEG
+            roll, pitch, yaw = self.state or (0.0, 0.0, 0.0)
+
+            ball = QtGui.QPainterPath()
+            ball.addEllipse(c, r, r)
+            p.setClipPath(ball)
+            p.save()
+            p.translate(c)
+            p.rotate(-roll)  # the horizon turns against the roll
+            p.translate(0, pitch * ppd)  # and drops when the nose goes up
+            sky = QtGui.QLinearGradient(0, -3 * r, 0, 0)
+            sky.setColorAt(0, QtGui.QColor("#173e6b"))
+            sky.setColorAt(1, QtGui.QColor(SKY))
+            p.fillRect(QRectF(-3 * r, -6 * r, 6 * r, 6 * r), sky)
+            ground = QtGui.QLinearGradient(0, 0, 0, 3 * r)
+            ground.setColorAt(0, QtGui.QColor(GROUND))
+            ground.setColorAt(1, QtGui.QColor("#3f2a19"))
+            p.fillRect(QRectF(-3 * r, 0, 6 * r, 6 * r), ground)
+            p.setPen(QtGui.QPen(QtGui.QColor("white"), 2))
+            p.drawLine(QPointF(-3 * r, 0), QPointF(3 * r, 0))
+            font = QtGui.QFont(FONT_NARROW, 9)
+            font.setWeight(QtGui.QFont.Weight.DemiBold)
+            p.setFont(font)
+            for deg in range(-60, 65, 5):
+                if deg == 0:
+                    continue
+                y = -deg * ppd
+                half = r * (0.32 if deg % 10 == 0 else 0.15)
+                p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 220), 1.4))
+                p.drawLine(QPointF(-half, y), QPointF(half, y))
+                if deg % 10 == 0:
+                    for x in (-half - 22, half + 4):
+                        p.drawText(QRectF(x, y - 8, 18, 16), Qt.AlignmentFlag.AlignCenter, str(abs(deg)))
+            p.restore()
+
+            if self.target is not None:
+                t_roll, t_pitch = self.target[0], self.target[1]
+                p.save()
+                p.translate(c)
+                p.rotate(-t_roll)  # where the horizon is at the target: bring the white line onto it
+                p.translate(0, t_pitch * ppd)
+                pen = QtGui.QPen(QtGui.QColor(TARGET), 2.5, Qt.PenStyle.DashLine)
+                p.setPen(pen)
+                p.drawLine(QPointF(-r, 0), QPointF(r, 0))
+                p.restore()
+            p.setClipping(False)
+
+            # roll scale over the ball, the pointer turns with the sky
+            p.setPen(QtGui.QPen(QtGui.QColor(TEXT), 1.6))
+            for deg in (-60, -45, -30, -20, -10, 0, 10, 20, 30, 45, 60):
+                p.save()
+                p.translate(c)
+                p.rotate(deg)
+                length = 12 if deg % 30 == 0 else 7
+                p.drawLine(QPointF(0, -r - 2), QPointF(0, -r - 2 - length))
+                p.restore()
+            p.save()
+            p.translate(c)
+            p.rotate(-roll)
+            p.setBrush(QtGui.QColor(TEXT))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawPolygon(QtGui.QPolygonF([QPointF(0, -r + 2), QPointF(-7, -r + 14), QPointF(7, -r + 14)]))
+            p.restore()
+            if self.target is not None:
+                p.save()
+                p.translate(c)
+                p.rotate(-self.target[0])
+                p.setBrush(QtGui.QColor(TARGET))
+                p.drawPolygon(QtGui.QPolygonF([QPointF(0, -r - 4), QPointF(-6, -r - 15), QPointF(6, -r - 15)]))
+                p.restore()
+
+            # the rig symbol, fixed: wings and a center dot
+            wing = r * 0.42
+            for pen_color, width in (("#101010", 7), ("#ffd23f", 4)):
+                p.setPen(QtGui.QPen(QtGui.QColor(pen_color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(c + QPointF(-wing, 0), c + QPointF(-wing * 0.35, 0))
+                p.drawLine(c + QPointF(-wing * 0.35, 0), c + QPointF(-wing * 0.35, 9))
+                p.drawLine(c + QPointF(wing * 0.35, 0), c + QPointF(wing, 0))
+                p.drawLine(c + QPointF(wing * 0.35, 0), c + QPointF(wing * 0.35, 9))
+                p.drawPoint(c)
+            p.setPen(QtGui.QPen(QtGui.QColor(BORDER), 3))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(c, r, r)
+
+            # heading tape: yaw in the middle, a tick every 5 deg, a number every 30
+            tape = QRectF(c.x() - r, h + 8, 2 * r, self.TAPE)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QtGui.QColor(FIELD))
+            p.drawRoundedRect(tape, 3, 3)
+            p.save()
+            p.setClipRect(tape)
+            ppd_tape = 2 * r / 60  # 60 deg across
+            p.setFont(font)
+            for deg in range(int(yaw) - 40, int(yaw) + 41):
+                if deg % 5:
+                    continue
+                x = tape.center().x() + (deg - yaw) * ppd_tape
+                p.setPen(QtGui.QPen(QtGui.QColor(MUTED), 1.2))
+                p.drawLine(QPointF(x, tape.top()), QPointF(x, tape.top() + (10 if deg % 30 == 0 else 5)))
+                if deg % 30 == 0:
+                    p.setPen(QtGui.QColor(TEXT))
+                    p.drawText(QRectF(x - 20, tape.top() + 11, 40, 18), Qt.AlignmentFlag.AlignCenter,
+                               str((deg + 180) % 360 - 180))
+            if self.target is not None and not math.isnan(self.target[2]):
+                off = (self.target[2] - yaw + 180) % 360 - 180
+                x = tape.center().x() + max(-r, min(r, off * ppd_tape))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QtGui.QColor(TARGET))
+                p.drawRect(QRectF(x - 6, tape.top(), 12, 6))
+            p.restore()
+            p.setPen(QtGui.QPen(QtGui.QColor(TEXT), 2))
+            x = tape.center().x()
+            p.drawLine(QPointF(x, tape.top() - 4), QPointF(x, tape.bottom()))
+            p.end()
+
+    _ADI_CLASS.append(AttitudeIndicator)
+    return AttitudeIndicator
 
 
 class Plot:
@@ -258,14 +439,17 @@ class Plot:
         """
         self.item, self.min_span = item, min_span
         self.samples = collections.deque()  # (time.monotonic, values)
-        item.setTitle(title, color=TEXT, size="11pt")
-        item.setLabel("left", unit)
-        item.showGrid(x=True, y=True, alpha=0.12)
+        item.setTitle(title, color=MUTED, size="10.5pt")
+        item.setLabel("left", unit, color=MUTED)
+        item.showGrid(x=True, y=True, alpha=0.10)
+        for axis in ("left", "bottom"):
+            item.getAxis(axis).setPen(pg.mkPen(BORDER))
+            item.getAxis(axis).setTextPen(pg.mkPen(MUTED))
         item.setXRange(-self.WINDOW, 0, padding=0)
         item.setMouseEnabled(x=False, y=False)
         item.hideButtons()
-        item.addLegend(offset=(-8, 4), labelTextColor=MUTED, brush=pg.mkBrush(PANEL + "cc"))
-        self.curves = [item.plot(name=name, pen=pg.mkPen(color, width=2)) for name, color in zip(names, SERIES)]
+        item.addLegend(offset=(-8, 4), labelTextColor=MUTED, brush=pg.mkBrush(PANEL + "d0"))
+        self.curves = [item.plot(name=name, pen=pg.mkPen(color, width=1.8)) for name, color in zip(names, SERIES)]
         if setpoints:
             dash = pg.QtCore.Qt.PenStyle.DashLine
             self.curves += [item.plot(pen=pg.mkPen(color, width=1.5, style=dash)) for color in SERIES[:len(names)]]
@@ -336,25 +520,32 @@ class UINode:
         self.rate_counts = dict(self.counts)
         self.rate_time = time.monotonic()
         self.results = queue.Queue()  # command results for the Qt thread
-        self.active_mode = "Idle"
-        self.setpoint_deg = (math.nan,) * 3  # the goal this UI sent last, for the attitude graph
+        self.active = set()  # the modes switched on, "RW" and "AMB" can run together
+        self.setpoint_deg = (math.nan,) * 3  # the RW goal this UI sent last, for the attitude graph
+        self.amb_setpoint_deg = AMB_LEVEL_DEG  # the AMB setpoint this UI sent last
         self.shown_state = {"rw": None, "amb": None}
 
         self.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         self.app.setStyle("Fusion")
+        for font_file in sorted(pathlib.Path(__file__).with_name("fonts").glob("*.ttf")):
+            QtGui.QFontDatabase.addApplicationFont(str(font_file))
+        app_font = QtGui.QFont(FONT, 10)
+        app_font.setFeature(QtGui.QFont.Tag("tnum"), 1)  # tabular digits, numbers do not jump
+        self.app.setFont(app_font)
         palette = QtGui.QPalette()
         for role, color in (("Window", BG), ("WindowText", TEXT), ("Base", FIELD), ("AlternateBase", PANEL),
-                            ("Text", TEXT), ("Button", "#2a3038"), ("ButtonText", TEXT), ("Highlight", ACCENT),
+                            ("Text", TEXT), ("Button", "#1c3050"), ("ButtonText", TEXT), ("Highlight", ACCENT),
                             ("HighlightedText", "#ffffff"), ("ToolTipBase", PANEL), ("ToolTipText", TEXT),
                             ("PlaceholderText", MUTED)):
             palette.setColor(getattr(QtGui.QPalette.ColorRole, role), QtGui.QColor(color))
         self.app.setPalette(palette)
         self.app.setStyleSheet(STYLE)
         pg.setConfigOptions(antialias=True, background=PANEL, foreground=MUTED)
+        self.QtGui = QtGui
         self.app.aboutToQuit.connect(self._shutdown)
 
         self.window = QtWidgets.QMainWindow()
-        self.window.resize(1560, 940)
+        self.window.resize(1640, 1000)
         central = QtWidgets.QWidget(objectName="central")
         self.window.setCentralWidget(central)
         root = QtWidgets.QVBoxLayout(central)
@@ -398,7 +589,8 @@ class UINode:
         bar = W.QHBoxLayout(top)
         bar.setContentsMargins(16, 10, 16, 10)
         bar.setSpacing(10)
-        bar.addWidget(label("HIL Attitude Rig", "appTitle"))
+        bar.addWidget(label("HIL attitude rig", "appTitle"))
+        bar.addWidget(label("lunar team air bearing", "appSub"))
         bar.addSpacing(24)
         hw_ip, hw_port = hw_host.rsplit(":", 1)
         rw_port, amb_port = rw_host.rsplit(":", 1)[1], amb_host.rsplit(":", 1)[1]
@@ -426,27 +618,31 @@ class UINode:
         body.setSpacing(14)
         root.addLayout(body, 1)
 
-        # left: mode, then RW goal, RW status, PD gains or AMB goal, AMB status
+        # left: mode, then the panels of the modes switched on: RW goal, RW
+        # status, PD gains and AMB goal, AMB status. Scrolls when both are on
         left = W.QVBoxLayout()
         left.setSpacing(4)
         left_widget = W.QWidget()
         left_widget.setLayout(left)
-        left_widget.setFixedWidth(360)
-        body.addWidget(left_widget)
+        left_scroll = W.QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setWidget(left_widget)
+        left_scroll.setFixedWidth(375)
+        body.addWidget(left_scroll)
 
-        mode_box = W.QGroupBox("Mode")
+        mode_box = W.QGroupBox("Modes, RW and AMB can run together")
         mode_row = W.QHBoxLayout(mode_box)
-        self.mode_group = W.QButtonGroup(mode_box)
         self.mode_buttons = {}
         for mode in ("Idle", "RW", "AMB"):
             widget = W.QPushButton(mode)
-            widget.setCheckable(True)
+            widget.setObjectName("mode")
+            widget.setCheckable(mode != "Idle")  # Idle switches both off
             widget.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            self.mode_group.addButton(widget)
+            widget.clicked.connect(lambda checked, mode=mode: self.on_mode(mode, checked))
             mode_row.addWidget(widget)
             self.mode_buttons[mode] = widget
-        self.mode_buttons["Idle"].setChecked(True)
-        self.mode_group.buttonClicked.connect(lambda widget: self.on_mode(widget.text()))
+        self.mode_buttons["Idle"].setToolTip("switches RW and AMB off, each through its Stop")
         left.addWidget(mode_box)
 
         goal_box = W.QGroupBox("Reaction wheel goal")
@@ -553,57 +749,76 @@ class UINode:
         self.chips = {"rw": rw_chip, "amb": amb_chip}
         self.mode_panels = {"RW": (goal_box, manual_box, rw_status_box, gains_box), "AMB": (amb_box, amb_status_box)}
 
-        # center: the graphs
+        # center: the attitude indicator and the readouts, then the graphs
+        center = W.QVBoxLayout()
+        center.setSpacing(10)
+        hero = W.QFrame()
+        hero.setStyleSheet(f"QFrame {{ background: {PANEL}; border-radius: 4px; }}")
+        hero_row = W.QHBoxLayout(hero)
+        hero_row.setContentsMargins(12, 10, 18, 10)
+        self.adi = attitude_indicator_class()()
+        self.adi.setFixedSize(300, 330)
+        hero_row.addWidget(self.adi)
+        readouts = W.QGridLayout()
+        readouts.setHorizontalSpacing(26)
+        readouts.setVerticalSpacing(2)
+        self.att_labels, self.target_labels = {}, {}
+        for column, (name, field, rate) in enumerate((("Roll", "roll", "x_rate"), ("Pitch", "pitch", "y_rate"),
+                                                      ("Yaw", "yaw", "z_rate"))):
+            readouts.addWidget(label(name, "readoutName"), 0, column)
+            self.att_labels[field] = label("---", "readout")
+            readouts.addWidget(self.att_labels[field], 1, column)
+            self.att_labels[rate] = label("---", "value")
+            readouts.addWidget(self.att_labels[rate], 2, column)
+            self.target_labels[field] = label("", "target")
+            readouts.addWidget(self.target_labels[field], 3, column)
+        readouts.addWidget(label("angles in deg, rates in deg/s, the goal in magenta", "muted"), 4, 0, 1, 3)
+        self.att_stream = label("connecting", "muted")
+        readouts.addWidget(self.att_stream, 5, 0, 1, 3)
+        readouts.setRowStretch(6, 1)
+        # what runs now, so the left column is not needed to see it
+        self.engaged_labels = {"rw": label("", "engaged"), "amb": label("", "engaged")}
+        readouts.addWidget(self.engaged_labels["rw"], 7, 0, 1, 3)
+        readouts.addWidget(self.engaged_labels["amb"], 8, 0, 1, 3)
+        hero_row.addLayout(readouts, 1)
+        center.addWidget(hero)
+
         graphs = pg.GraphicsLayoutWidget()
-        graphs.ci.setSpacing(10)
+        graphs.ci.setSpacing(12)
+        graphs.ci.setContentsMargins(6, 6, 6, 6)
         self.plots = {
-            "attitude": Plot(pg, graphs.addPlot(row=0, col=0), "Attitude  (dashed: setpoint)",
+            "attitude": Plot(pg, graphs.addPlot(row=0, col=0, colspan=2), "Attitude, deg   dashed: the goal",
                              ("roll", "pitch", "yaw"), "deg", min_span=2.0, setpoints=True),
-            "rpm": Plot(pg, graphs.addPlot(row=1, col=0), "Wheel speed",
+            "rpm": Plot(pg, graphs.addPlot(row=1, col=0), "Wheel speed, rpm",
                         ("RW1", "RW2", "RW3", "RW4"), "rpm", min_span=100.0),
-            "torque": Plot(pg, graphs.addPlot(row=2, col=0), "Body torque, RW control",
-                           ("x", "y", "z"), "mNm", min_span=2.0),
-            "wheel_torque": Plot(pg, graphs.addPlot(row=3, col=0), "Wheel torque, measured (Km x motor current)",
+            "wheel_torque": Plot(pg, graphs.addPlot(row=1, col=1), "Wheel torque measured, mNm",
                                  ("RW1", "RW2", "RW3", "RW4"), "mNm", min_span=2.0),
-            "masses": Plot(pg, graphs.addPlot(row=4, col=0), "Mass position  (dashed: AMB target)",
+            "torque": Plot(pg, graphs.addPlot(row=2, col=0), "Body torque commanded, mNm",
+                           ("x", "y", "z"), "mNm", min_span=2.0),
+            "masses": Plot(pg, graphs.addPlot(row=2, col=1), "Mass position, m   dashed: AMB target",
                            ("M1", "M2", "M3", "M4"), "m", min_span=0.01, setpoints=True),
         }
-        self.plots["masses"].item.setLabel("bottom", "s")
-        graph_box = W.QGroupBox("Graphs, last 10 s")
-        W.QVBoxLayout(graph_box).addWidget(graphs)
-        body.addWidget(graph_box, 1)
+        for key in ("torque", "masses"):
+            self.plots[key].item.setLabel("bottom", "s", color=MUTED)
+        center.addWidget(graphs, 1)
+        body.addLayout(center, 1)
 
         # right: telemetry numbers and the masses
         tabs = W.QTabWidget()
-        tabs.setFixedWidth(410)
+        tabs.setFixedWidth(400)
         body.addWidget(tabs)
 
         tele = W.QWidget()
         tele_layout = W.QVBoxLayout(tele)
-        att_box = W.QGroupBox("Attitude (#9)")
-        att = W.QGridLayout(att_box)
-        self.att_labels = {}
-        for k, (name, field, unit) in enumerate((
-            ("Roll", "roll", "deg"), ("Pitch", "pitch", "deg"), ("Yaw", "yaw", "deg"),
-            ("X rate", "x_rate", "deg/s"), ("Y rate", "y_rate", "deg/s"), ("Z rate", "z_rate", "deg/s"),
-        )):
-            row, column = (k % 3) * 2, (k // 3)
-            att.addWidget(label(f"{name}  {unit}", "muted"), row, column)
-            widget = label("---", "bigValue" if k < 3 else "value")
-            att.addWidget(widget, row + 1, column)
-            self.att_labels[field] = widget
-        self.att_stream = label("connecting", "muted")
-        att.addWidget(self.att_stream, 6, 0, 1, 2)
-        tele_layout.addWidget(att_box)
-
         wheels_box = W.QGroupBox("Reaction wheels (#9)")
         wheels = W.QGridLayout(wheels_box)
         for column, head in enumerate(("", "rpm", "mNm", "W", "V")):
             wheels.addWidget(label(head, "muted", right), 0, column)
         self.wheel_labels = []
         for k in range(4):
-            dot = label(f"● RW{k + 1}")
-            dot.setStyleSheet(f"color: {SERIES[k]}; font-weight: 600;")
+            dot = label(f"RW{k + 1}")
+            dot.setStyleSheet(f"color: {SERIES[k]}; font-weight: 700; border-left: 3px solid {SERIES[k]};"
+                              " padding-left: 6px;")
             wheels.addWidget(dot, k + 1, 0)
             row = [label("---", "value", right) for _ in range(4)]
             for column, widget in enumerate(row, 1):
@@ -613,7 +828,7 @@ class UINode:
         wheels.addWidget(self.rw_stream, 5, 0, 1, 5)
         tele_layout.addWidget(wheels_box)
         tele_layout.addStretch(1)
-        tabs.addTab(tele, "Telemetry")
+        tabs.addTab(tele, "Wheels")
 
         masses = W.QWidget()
         mass_layout = W.QVBoxLayout(masses)
@@ -789,25 +1004,34 @@ class UINode:
     # mode and goals
 
     def _show_mode(self):
-        """The goal buttons of the active mode only, AMB mode shows its panels
-        instead of the RW ones"""
+        """The goal buttons of the modes switched on only, and their panels.
+        With none on (Idle) the RW panels show, disabled"""
         for widget in (self.hover_button, self.moveto_button, self.manual_button):
-            widget.setEnabled(self.active_mode == "RW")
-        self.balance_button.setEnabled(self.active_mode == "AMB")
+            widget.setEnabled("RW" in self.active)
+        self.balance_button.setEnabled("AMB" in self.active)
+        shown = self.active or {"RW"}
         for mode, boxes in self.mode_panels.items():
             for box in boxes:
-                box.setVisible(mode == ("AMB" if self.active_mode == "AMB" else "RW"))
+                box.setVisible(mode in shown)
+        for mode in ("RW", "AMB"):
+            self.mode_buttons[mode].setChecked(mode in self.active)
 
-    def on_mode(self, mode):
-        """Leaving a mode goes through its Stop first, then the new mode"""
-        if mode == self.active_mode:
-            return
-        if self.active_mode == "RW":
-            self._in_thread("Leaving RW mode, RW Stop", self.rw.stop)
-        elif self.active_mode == "AMB":
-            self._in_thread("Leaving AMB mode, AMB Stop", self.amb.stop)
-        self.active_mode = mode
-        self.mode_buttons[mode].setChecked(True)
+    def on_mode(self, mode, on):
+        """RW and AMB switch on and off on their own, so Hover can hold the
+        attitude while AMB moves the masses. Switching one off goes through its
+        Stop. Idle switches both off
+
+        Args:
+            mode (str): "Idle", "RW" or "AMB"
+            on (bool): the RW or AMB button is checked now
+        """
+        stops = {"RW": self.rw.stop, "AMB": self.amb.stop}
+        leaving = set(self.active) if mode == "Idle" else (set() if on else {mode} & self.active)
+        for name in sorted(leaving):
+            self._in_thread(f"Leaving {name} mode, {name} Stop", stops[name])
+        self.active -= leaving
+        if mode != "Idle" and on:
+            self.active.add(mode)
         self._show_mode()
 
     def on_use_attitude(self):
@@ -822,7 +1046,8 @@ class UINode:
         self.status.showMessage("AMB setpoint = the roll, pitch of now")
 
     def on_balance(self):
-        roll, pitch = (math.radians(widget.value()) for widget in self.amb_spins)
+        self.amb_setpoint_deg = tuple(widget.value() for widget in self.amb_spins)
+        roll, pitch = (math.radians(value) for value in self.amb_setpoint_deg)
         lqi = self.amb_lqi.isChecked()
         self.amb.execute(amb_control_pb2.AMBGoal(
             roll=roll, pitch=pitch, controller=amb_control_pb2.AMB_LQI if lqi else amb_control_pb2.AMB_MPC,
@@ -897,7 +1122,8 @@ class UINode:
             state = state_name(status.state)
             if state != self.shown_state[key]:
                 self.chips[key].setText(state)
-                self.chips[key].setStyleSheet(f"background: {STATE_COLORS.get(state, GRAY)};")
+                color = STATE_COLORS.get(state, GRAY)
+                self.chips[key].setStyleSheet(f"color: {color}; border-left: 4px solid {color};")
                 self.shown_state[key] = state
             labels["reason"].setText(status.reason or "-")
             fault = state == "STOP" and status.reason not in ("", "Stop command", "goal stream closed")
@@ -992,12 +1218,44 @@ class UINode:
         self._show_links()
         status, running = self._show_rw()
         amb_status, amb_running = self._show_amb()
+        self._show_attitude(latest["attitude"], status, running, amb_running)
+        self._show_engaged(status, running, amb_status, amb_running)
         self._plot(latest, status, running, amb_status, amb_running)
         while True:
             try:
                 self.status.showMessage(self.results.get_nowait())
             except queue.Empty:
                 break
+
+    def _show_engaged(self, status, running, amb_status, amb_running):
+        """RW and AMB in the readouts: green while a goal runs, gray when off"""
+        rw = amb = f"<span style='color:{GRAY}'>off</span>"
+        if status is not None:
+            state = rw_control_pb2.RWState.Name(status.state).removeprefix("RW_")
+            detail = " holding" if status.holding else ""
+            rw = f"<span style='color:{STATE_COLORS.get(state, GRAY) if running else GRAY}'>{state.lower()}{detail}</span>"
+        if amb_status is not None:
+            if amb_running:
+                step = "centering" if amb_status.centering else f"step {amb_status.cycle}"
+                amb = f"<span style='color:{GREEN}'>running, {step}</span>"
+            else:
+                amb = f"<span style='color:{GRAY}'>stopped</span>"
+        self.engaged_labels["rw"].setText(f"<span style='color:{MUTED}'>Reaction wheels</span>&nbsp;&nbsp;{rw}")
+        self.engaged_labels["amb"].setText(f"<span style='color:{MUTED}'>Mass balancing</span>&nbsp;&nbsp;{amb}")
+
+    def _show_attitude(self, att, status, running, amb_running):
+        """The attitude indicator and the goal readouts: the RW goal while
+        Hover or Moveto runs, else the AMB setpoint while Balance runs"""
+        target = None
+        if running and status.state in (rw_control_pb2.RW_HOVER, rw_control_pb2.RW_MOVETO):
+            target = self.setpoint_deg
+        elif amb_running:
+            target = (*self.amb_setpoint_deg, math.nan)
+        for field, value in zip(("roll", "pitch", "yaw"), target or (math.nan,) * 3):
+            self.target_labels[field].setText("" if math.isnan(value) else f"goal {value:+.2f}")
+        if att is not None:
+            msg = att[1]
+            self.adi.set_state(*(math.degrees(getattr(msg, f)) for f in ("roll", "pitch", "yaw")), target)
 
     def run(self):
         self.window.show()

@@ -356,27 +356,40 @@ python tests/test_ui_node.py --mock                    # no hardware: every node
 If the rig IP or a port changes, type it in the bar on top of the window and press **Connect** (or Enter): the window switches to the new
 address without a restart. A goal running on an old control node stops.
 
-One window, dark theme, refreshed at 20 Hz:
+One window, refreshed at 20 Hz, in the glass-cockpit color code: white for
+measured values, magenta for targets and setpoints, green for an engaged
+mode, cyan for what you type in, amber for caution, red for a fault. Fonts:
+Barlow and Barlow Condensed, bundled in `src/hil_interface/fonts/` (SIL Open
+Font License).
 
 - **Top bar:** rig IP, the 3 ports, **Connect**, a light per node (green
   connected, orange connecting, red no answer) and **STOP ALL**.
-- **Left, mode:** Idle, RW or AMB. Leaving RW or AMB mode sends its Stop first.
-- **Left in Idle and RW mode, RW control (#5, #6):** **Hover** (roll, pitch
+- **Left, mode:** RW and AMB switch on and off on their own and can run
+  together: Hover holds the attitude while AMB moves the masses to take the
+  gravity torque off the wheels. Switching one off sends its Stop, **Idle**
+  switches both off. The panels of the modes that are on show, the column
+  scrolls when both are.
+- **Left with RW on (or Idle), RW control (#5, #6):** **Hover** (roll, pitch
   0, holds the yaw it has when pressed) and **Moveto** (roll, pitch, yaw in
   deg) only work in RW mode. The PD uses wheels 1, 3, 4 (`WHEELS` in
   `rw_control_node.py`): wheel 2 does not turn on the rig. **RW Stop**, the status of
   the running goal (state in color, holding, goal, body torque, the reason of
   a Stop, red for a fault) and **Set gains** for the PD gains (`SetPDGains`).
-- **Left in AMB mode, mass balancing:** **Balance** with the roll and pitch to
+- **Left with AMB on, mass balancing:** **Balance** with the roll and pitch to
   hold (deg, default the level reading of the rig, **Use current** takes the
   roll, pitch of now), MPC or LQI, **XY pre-balanced**, **AMB Stop**, and the
   status: centering or the controller and its step, tracking, the Kalman
   estimate, the 4 mass targets and the reason of a Stop.
-- **Center, graphs of the last 10 s:** attitude with the goal setpoint
-  dashed, wheel rpm, the body torque of the RW control node, and the mass
-  positions with the AMB targets dashed.
-- **Right, Telemetry tab (#9):** attitude (deg, deg/s), wheel rpm, power and
-  voltage, each with its rate, `seq` and age. From another machine the age
+- **Center, attitude indicator:** sky and ground roll and pitch with the
+  rig, the yaw on the heading tape, the goal as a magenta dashed horizon and
+  bug (the RW goal while Hover or Moveto runs, else the AMB setpoint). Next to
+  it roll, pitch, yaw in large numbers with their rates and goals, and what
+  runs now (reaction wheels, mass balancing).
+- **Center, graphs of the last 10 s:** attitude with the goal dashed, wheel
+  rpm and measured wheel torque side by side, the body torque the RW control
+  node commands and the mass positions with the AMB targets dashed.
+- **Right, Wheels tab (#9):** rpm, measured torque, power and voltage of each
+  wheel, with the stream rate, `seq` and age. From another machine the age
   includes the clock offset to the rig.
 - **Right, Masses tab (#10):** the 4 positions, speed and acc, **Go to**
   (`SetMassPosition`), **Move** (`SetMassRelative`) and **Stop** (`MassStop`,
