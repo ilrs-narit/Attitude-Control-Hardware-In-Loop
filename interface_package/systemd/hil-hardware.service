@@ -12,7 +12,7 @@ Environment=PYTHONPATH=src
 # --no-rs485 runs without the RS485 bus (no masses, yaw from the VN-100):
 # sudo systemctl edit hil-hardware, then Environment=HW_ARGS=--no-rs485
 Environment=HW_ARGS=
-ExecStart=/home/lunarteam/HardwareInLoop/HIL_venv/bin/python -u -m hil_interface.hardware_node $HW_ARGS
+ExecStart=/home/lunarteam/HardwareInLoop/HIL_venv/bin/python -u -m hil_interface.nodes.hardware $HW_ARGS
 # SIGINT runs the Ctrl+C path, which sets the wheels to 0 A. SIGTERM would not
 KillSignal=SIGINT
 TimeoutStopSec=5

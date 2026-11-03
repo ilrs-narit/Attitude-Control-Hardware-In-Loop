@@ -11,10 +11,13 @@ requires-python = ">=3.12"
 # VectorNav SDK is not on PyPI, so pip cannot resolve them from here
 
 [project.scripts]
-hil-ui = "hil_interface.ui_node:main"   # the GUI, see requirements-ui.txt
+hil-ui = "hil_interface.ui.app:main"   # the GUI, see requirements-ui.txt
+hil-hardware = "hil_interface.nodes.hardware:main"
+hil-rw-control = "hil_interface.nodes.rw_control:main"
+hil-amb-control = "hil_interface.nodes.amb_control:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-hil_interface = ["fonts/*.ttf", "fonts/OFL.txt"]   # the UI fonts, Barlow (SIL Open Font License)
+"hil_interface.ui" = ["fonts/*.ttf", "fonts/OFL.txt"]   # the UI fonts, Barlow (SIL Open Font License)

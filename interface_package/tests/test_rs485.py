@@ -1,18 +1,18 @@
-"""Unit tests and a manual test UI for RSInterface in hil_interface/drivers/rs_interface.py
+"""Unit tests and a manual test UI for RSInterface in hil_interface/drivers/rs485.py
 (MKS servos over the MKS serial protocol + WITMOTION HWT101 over Modbus RTU,
 both on one RS485 port).
 
 Unit tests (the bus is simulated, no hardware needed):
-    python -m unittest tests/test_rs_interface.py -v
+    python -m unittest tests/test_rs485.py -v
 
 Print encoders and IMU yaw in a loop:
-    python tests/test_rs_interface.py
+    python tests/test_rs485.py
 
 Test UI on the real motors:
-    python tests/test_rs_interface.py --ui
+    python tests/test_rs485.py --ui
 
 Test UI with simulated motors (no hardware):
-    python tests/test_rs_interface.py --ui --mock
+    python tests/test_rs485.py --ui --mock
 """
 
 import sys
@@ -34,8 +34,8 @@ except ImportError:
     serial.SerialException = type("SerialException", (IOError,), {})
     sys.modules["serial"] = serial
 
-from hil_interface.drivers import rs_interface  # noqa: E402
-from hil_interface.drivers.rs_interface import (  # noqa: E402
+from hil_interface.drivers import rs485 as rs_interface  # noqa: E402
+from hil_interface.drivers.rs485 import (  # noqa: E402
     AXIS_SIGN,
     BUS_ERRORS,
     BUS_SILENT_S,

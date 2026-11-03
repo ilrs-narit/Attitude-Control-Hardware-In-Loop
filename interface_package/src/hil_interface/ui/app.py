@@ -4,9 +4,9 @@ requirements-ui.txt only, none of the hardware libraries. From interface_package
 
     hil-ui --host 192.168.68.65                            # after pip install -e .
 
-    python -m hil_interface.ui_node                        # nodes on this machine
-    python -m hil_interface.ui_node --host 192.168.68.65   # nodes on the rig
-    python -m hil_interface.ui_node --host 192.168.68.65 --hw-port 50051 --rw-port 50052 --amb-port 50053
+    python -m hil_interface.ui.app                        # nodes on this machine
+    python -m hil_interface.ui.app --host 192.168.68.65   # nodes on the rig
+    python -m hil_interface.ui.app --host 192.168.68.65 --hw-port 50051 --rw-port 50052 --amb-port 50053
 
 The bar on top of the window changes the rig IP and the ports without
 restarting: Connect (or Enter) switches to the new address.
@@ -37,24 +37,40 @@ import time
 
 import grpc
 
-from .grpc_gen import (
+from ..grpc_gen import (
     amb_control_pb2,
-    amb_control_pb2_grpc,
     hardware_pb2,
     hardware_pb2_grpc,
     rw_control_pb2,
-    rw_control_pb2_grpc,
+)
+from .attitude_indicator import attitude_indicator_class
+from .clients import COMMAND_TIMEOUT, AMBClient, RWClient
+from .theme import (
+    ACCENT,
+    BG,
+    BORDER,
+    FIELD,
+    FONT,
+    GRAY,
+    GREEN,
+    MUTED,
+    ORANGE,
+    PANEL,
+    RED,
+    SERIES,
+    STATE_COLORS,
+    STYLE,
+    TEXT,
 )
 
-# the node ports and limits, not imported: hardware_node imports the hardware
-# libraries and rw_control_node the control libraries, this machine has neither
-HW_PORT = 50051  # hardware_node.GRPC_PORT
-RW_PORT = 50052  # rw_control_node.GRPC_PORT
-AMB_PORT = 50053  # amb_control_node.GRPC_PORT
-DEFAULT_SPEED = 3000  # mass rpm, hardware_node.DEFAULT_SPEED
-MAX_TORQUE_NM = 0.05  # per wheel, rw_control_node.MAX_TORQUE_NM
+# the node ports and limits, not imported: nodes.hardware imports the hardware
+# libraries and nodes.rw_control the control libraries, this machine has neither
+HW_PORT = 50051  # nodes.hardware.GRPC_PORT
+RW_PORT = 50052  # nodes.rw_control.GRPC_PORT
+AMB_PORT = 50053  # nodes.amb_control.GRPC_PORT
+DEFAULT_SPEED = 3000  # mass rpm, nodes.hardware.DEFAULT_SPEED
+MAX_TORQUE_NM = 0.05  # per wheel, nodes.rw_control.MAX_TORQUE_NM
 MANUAL_TORQUE_NM = 0.05  # default of each wheel in the Manual torque box
-COMMAND_TIMEOUT = 2.0  # s for one unary command
 STATUS_STALE = 0.5  # s without a goal status while a goal runs before the window says so
 # deg, the VN-100 roll, pitch with the platform balanced by hand on the rig
 # (2026-11-02): the default AMB setpoint, the sensor is not mounted exactly level
@@ -66,357 +82,6 @@ TOPICS = {
     "massdist": ("SubscribeMassDist", hardware_pb2.MassDistSubscribeRequest),
     "rwtele": ("SubscribeRWTele", hardware_pb2.RWTeleSubscribeRequest),
 }
-
-
-class GoalClient:
-    """The UI side of a control node (RW or AMB), no Qt: one goal stream at
-    a time, its newest status. The window reads snapshot() every refresh.
-    """
-
-    NAME = ""  # for the status line
-    STOPPED = ""  # what Stop did, for the status line
-
-    def __init__(self, host, stub_class, stop_request):
-        """
-        Args:
-            host (str): address of the control node
-            stub_class: its gRPC stub class
-            stop_request: its Stop request message
-        """
-        self.channel = grpc.insecure_channel(host)
-        self.stub = stub_class(self.channel)
-        self.stop_request = stop_request
-        self.lock = threading.Lock()
-        self.stream = None  # the goal stream the window follows
-        self.status = None  # newest status
-        self.arrival = None  # time.monotonic of self.status
-        self.error = None  # why the last goal was refused or its stream broke
-
-    def execute(self, goal):
-        """Starts goal, it replaces the running one. Returns at once, the
-        statuses and a refusal come in snapshot()
-
-        Args:
-            goal: the goal message of the node
-        """
-        # the old stream is not cancelled: the node ends it when the new goal
-        # takes over, cancelling it first would stop the wheels in between
-        stream = self.stub.Execute(goal)
-        with self.lock:
-            self.stream, self.error = stream, None
-        threading.Thread(target=self._read, args=(stream,), daemon=True).start()
-
-    def _read(self, stream):
-        """Reader thread of one goal stream"""
-        try:
-            for status in stream:
-                with self.lock:
-                    if stream is self.stream:
-                        self.status, self.arrival = status, time.monotonic()
-        except grpc.RpcError as error:
-            with self.lock:
-                if stream is self.stream and error.code() != grpc.StatusCode.CANCELLED:
-                    self.error = f"{error.code().name}: {error.details()}"
-
-    def stop(self):
-        """Stop command, blocks up to COMMAND_TIMEOUT. If the node does not
-        answer, the goal stream is cancelled, which stops it too.
-
-        Returns:
-            str: what happened, for the status line
-        """
-        try:
-            status = self.stub.Stop(self.stop_request, timeout=COMMAND_TIMEOUT)
-        except grpc.RpcError as error:
-            self.cancel()
-            return f"{self.NAME} Stop: {error.code().name}, goal stream cancelled"
-        with self.lock:
-            self.status, self.arrival = status, time.monotonic()
-        return f"{self.NAME} Stop: {self.STOPPED}"
-
-    def snapshot(self):
-        """
-        Returns:
-            tuple: (newest status or None, s since it came or None, error or None)
-        """
-        with self.lock:
-            age = None if self.arrival is None else time.monotonic() - self.arrival
-            return self.status, age, self.error
-
-    def cancel(self):
-        """Cancels the goal stream, the node stops"""
-        with self.lock:
-            stream, self.stream = self.stream, None
-        if stream is not None:
-            stream.cancel()
-
-    def close(self):
-        self.cancel()
-        self.channel.close()
-
-
-class RWClient(GoalClient):
-    """The UI side of the RW control node"""
-
-    NAME, STOPPED = "RW", "wheel torques 0"
-
-    def __init__(self, host):
-        """
-        Args:
-            host (str): address of the RW control node
-        """
-        super().__init__(host, rw_control_pb2_grpc.RWControlServiceStub, rw_control_pb2.RWStopRequest())
-
-    def set_gains(self, gains):
-        """SetPDGains, blocks up to COMMAND_TIMEOUT
-
-        Args:
-            gains (rw_control_pb2.PDGains): the node checks them
-
-        Returns:
-            str: what happened, for the status line
-        """
-        try:
-            self.stub.SetPDGains(gains, timeout=COMMAND_TIMEOUT)
-        except grpc.RpcError as error:
-            return f"PD gains refused, {error.code().name}: {error.details()}"
-        return "PD gains set"
-
-
-class AMBClient(GoalClient):
-    """The UI side of the AMB control node"""
-
-    NAME, STOPPED = "AMB", "masses stopped"
-
-    def __init__(self, host):
-        """
-        Args:
-            host (str): address of the AMB control node
-        """
-        super().__init__(host, amb_control_pb2_grpc.AMBControlServiceStub, amb_control_pb2.AMBStopRequest())
-
-
-# Glass-cockpit color code (ARINC 661 style), each color means one thing:
-# white measured values, magenta targets and setpoints, green an engaged mode,
-# cyan what the operator types in, amber caution, red fault. The navy base is
-# the one of the team's mass-balance app
-BG, PANEL, FIELD, BORDER = "#0e1a2e", "#15253f", "#0b1626", "#26406a"
-TEXT, MUTED = "#e9eef6", "#8da2c2"
-ACCENT = "#5cc8e6"  # cyan: operator input and commands
-TARGET = "#e35bd6"  # magenta: setpoints
-GREEN, RED, ORANGE, GRAY = "#39c48b", "#ef5b5b", "#f4b740", "#6f82a3"
-SKY, GROUND = "#2f6fae", "#7a5232"  # attitude indicator
-SERIES = ("#ff8f70", "#6fb7ff", "#b79cff", "#4cc3b5")  # x/roll/RW1, y/pitch/RW2, z/yaw/RW3, RW4
-STATE_COLORS = {"STOP": GRAY, "HOVER": GREEN, "MOVETO": GREEN, "MANUAL": ORANGE, "BALANCE": GREEN}
-FONT, FONT_NARROW = "Barlow", "Barlow Condensed"  # bundled in fonts/, OFL
-
-STYLE = f"""
-QWidget {{ font-family: "{FONT}"; font-size: 13px; color: {TEXT}; }}
-QMainWindow, QWidget#central {{ background: {BG}; }}
-QFrame#topbar {{ background: {PANEL}; border-bottom: 1px solid {BORDER}; }}
-QLabel#appTitle {{ font-family: "{FONT_NARROW}"; font-size: 21px; font-weight: 600; }}
-QLabel#appSub {{ color: {MUTED}; font-size: 12px; }}
-QGroupBox {{ background: {PANEL}; border: 1px solid #1d3255; border-radius: 4px;
-            margin-top: 22px; padding: 12px 10px 10px 10px; }}
-QGroupBox::title {{ subcontrol-origin: margin; left: 2px; padding: 0 2px; color: {MUTED};
-                   font-family: "{FONT_NARROW}"; font-size: 14px; font-weight: 600; }}
-QPushButton {{ background: #1c3050; border: 1px solid #2e4a78; border-radius: 4px; padding: 7px 12px;
-              font-weight: 500; }}
-QPushButton:hover {{ background: #233b62; }}
-QPushButton:pressed {{ background: #2a4672; }}
-QPushButton:disabled {{ color: #4f6386; background: #132239; border-color: #1d3255; }}
-QPushButton#primary {{ background: transparent; border: 1px solid {ACCENT}; color: {ACCENT}; font-weight: 600; }}
-QPushButton#primary:hover {{ background: #12364a; }}
-QPushButton#primary:disabled {{ color: #3b5a73; border-color: #26405a; }}
-QPushButton#mode {{ font-family: "{FONT_NARROW}"; font-size: 16px; font-weight: 600; padding: 8px 0; }}
-QPushButton#mode:checked {{ background: #10362a; border: 1px solid {GREEN}; color: {GREEN}; }}
-QPushButton#danger {{ background: transparent; border: 1px solid {RED}; color: {RED}; font-weight: 600; }}
-QPushButton#danger:hover {{ background: #3a1d26; }}
-QPushButton#stopAll {{ background: {RED}; border: none; color: white; font-family: "{FONT_NARROW}";
-                      font-size: 18px; font-weight: 700; padding: 9px 28px; border-radius: 4px; }}
-QPushButton#stopAll:hover {{ background: #ff7070; }}
-QLineEdit, QSpinBox, QDoubleSpinBox {{ background: {FIELD}; color: {ACCENT}; border: 1px solid {BORDER};
-                                       border-radius: 3px; padding: 4px 6px; font-weight: 500;
-                                       selection-background-color: {ACCENT}; selection-color: {BG}; }}
-QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{ width: 0; border: none; }}
-QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {ACCENT}; }}
-QRadioButton, QCheckBox {{ color: {TEXT}; spacing: 6px; }}
-QLabel#muted {{ color: {MUTED}; }}
-QLabel#value {{ font-size: 15px; font-weight: 500; }}
-QLabel#bigValue {{ font-size: 21px; font-weight: 600; }}
-QLabel#readout {{ font-family: "{FONT_NARROW}"; font-size: 40px; font-weight: 600; }}
-QLabel#readoutName {{ color: {MUTED}; font-family: "{FONT_NARROW}"; font-size: 15px; font-weight: 600; }}
-QLabel#target {{ color: {TARGET}; font-size: 14px; font-weight: 600; }}
-QLabel#engaged {{ font-family: "{FONT_NARROW}"; font-size: 19px; font-weight: 600; padding: 3px 0; }}
-QLabel#chip {{ background: {FIELD}; border-radius: 3px; padding: 6px; font-family: "{FONT_NARROW}";
-              font-size: 20px; font-weight: 700; }}
-QTabWidget::pane {{ border: none; background: {BG}; }}
-QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 8px 18px; font-family: "{FONT_NARROW}";
-               font-size: 15px; font-weight: 600; }}
-QTabBar::tab:selected {{ color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
-QStatusBar {{ background: {PANEL}; color: {MUTED}; border-top: 1px solid {BORDER}; }}
-QScrollArea {{ border: none; background: transparent; }}
-QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}
-QScrollBar::handle:vertical {{ background: #2e4a78; border-radius: 4px; min-height: 30px; }}
-QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
-QToolTip {{ background: {PANEL}; color: {TEXT}; border: 1px solid {BORDER}; }}
-"""
-
-ADI_SPAN_DEG = 25  # deg of pitch from the center of the attitude indicator to its rim
-_ADI_CLASS = []  # the AttitudeIndicator widget class, made once Qt is imported
-
-
-def attitude_indicator_class():
-    """The attitude indicator widget: sky and ground that roll and pitch with
-    the rig, the pitch ladder, the roll scale, a heading tape, and the target
-    attitude in magenta. Made on first use, so this module imports without Qt
-
-    Returns:
-        type: a QWidget subclass with set_state(roll, pitch, yaw, target)
-    """
-    if _ADI_CLASS:
-        return _ADI_CLASS[0]
-    from PySide6 import QtCore, QtGui, QtWidgets
-
-    QPointF, QRectF, Qt = QtCore.QPointF, QtCore.QRectF, QtCore.Qt
-
-    class AttitudeIndicator(QtWidgets.QWidget):
-        TAPE = 34  # px, the heading tape under the ball
-
-        def __init__(self):
-            super().__init__()
-            self.setMinimumSize(270, 300)
-            self.state = None  # roll, pitch, yaw (deg), None before the first message
-            self.target = None  # roll, pitch, yaw (deg, yaw may be NaN), None without a goal
-
-        def set_state(self, roll, pitch, yaw, target=None):
-            """New attitude and target (deg), redraws"""
-            self.state, self.target = (roll, pitch, yaw), target
-            self.update()
-
-        def paintEvent(self, event):
-            p = QtGui.QPainter(self)
-            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-            w, h = self.width(), self.height() - self.TAPE - 8
-            r = min(w, h) / 2 - 22
-            c = QPointF(w / 2, h / 2 + 4)
-            ppd = r / ADI_SPAN_DEG
-            roll, pitch, yaw = self.state or (0.0, 0.0, 0.0)
-
-            ball = QtGui.QPainterPath()
-            ball.addEllipse(c, r, r)
-            p.setClipPath(ball)
-            p.save()
-            p.translate(c)
-            p.rotate(-roll)  # the horizon turns against the roll
-            p.translate(0, pitch * ppd)  # and drops when the nose goes up
-            sky = QtGui.QLinearGradient(0, -3 * r, 0, 0)
-            sky.setColorAt(0, QtGui.QColor("#173e6b"))
-            sky.setColorAt(1, QtGui.QColor(SKY))
-            p.fillRect(QRectF(-3 * r, -6 * r, 6 * r, 6 * r), sky)
-            ground = QtGui.QLinearGradient(0, 0, 0, 3 * r)
-            ground.setColorAt(0, QtGui.QColor(GROUND))
-            ground.setColorAt(1, QtGui.QColor("#3f2a19"))
-            p.fillRect(QRectF(-3 * r, 0, 6 * r, 6 * r), ground)
-            p.setPen(QtGui.QPen(QtGui.QColor("white"), 2))
-            p.drawLine(QPointF(-3 * r, 0), QPointF(3 * r, 0))
-            font = QtGui.QFont(FONT_NARROW, 9)
-            font.setWeight(QtGui.QFont.Weight.DemiBold)
-            p.setFont(font)
-            for deg in range(-60, 65, 5):
-                if deg == 0:
-                    continue
-                y = -deg * ppd
-                half = r * (0.32 if deg % 10 == 0 else 0.15)
-                p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 220), 1.4))
-                p.drawLine(QPointF(-half, y), QPointF(half, y))
-                if deg % 10 == 0:
-                    for x in (-half - 22, half + 4):
-                        p.drawText(QRectF(x, y - 8, 18, 16), Qt.AlignmentFlag.AlignCenter, str(abs(deg)))
-            p.restore()
-
-            if self.target is not None:
-                t_roll, t_pitch = self.target[0], self.target[1]
-                p.save()
-                p.translate(c)
-                p.rotate(-t_roll)  # where the horizon is at the target: bring the white line onto it
-                p.translate(0, t_pitch * ppd)
-                pen = QtGui.QPen(QtGui.QColor(TARGET), 2.5, Qt.PenStyle.DashLine)
-                p.setPen(pen)
-                p.drawLine(QPointF(-r, 0), QPointF(r, 0))
-                p.restore()
-            p.setClipping(False)
-
-            # roll scale over the ball, the pointer turns with the sky
-            p.setPen(QtGui.QPen(QtGui.QColor(TEXT), 1.6))
-            for deg in (-60, -45, -30, -20, -10, 0, 10, 20, 30, 45, 60):
-                p.save()
-                p.translate(c)
-                p.rotate(deg)
-                length = 12 if deg % 30 == 0 else 7
-                p.drawLine(QPointF(0, -r - 2), QPointF(0, -r - 2 - length))
-                p.restore()
-            p.save()
-            p.translate(c)
-            p.rotate(-roll)
-            p.setBrush(QtGui.QColor(TEXT))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawPolygon(QtGui.QPolygonF([QPointF(0, -r + 2), QPointF(-7, -r + 14), QPointF(7, -r + 14)]))
-            p.restore()
-            if self.target is not None:
-                p.save()
-                p.translate(c)
-                p.rotate(-self.target[0])
-                p.setBrush(QtGui.QColor(TARGET))
-                p.drawPolygon(QtGui.QPolygonF([QPointF(0, -r - 4), QPointF(-6, -r - 15), QPointF(6, -r - 15)]))
-                p.restore()
-
-            # the rig symbol, fixed: wings and a center dot
-            wing = r * 0.42
-            for pen_color, width in (("#101010", 7), ("#ffd23f", 4)):
-                p.setPen(QtGui.QPen(QtGui.QColor(pen_color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                p.drawLine(c + QPointF(-wing, 0), c + QPointF(-wing * 0.35, 0))
-                p.drawLine(c + QPointF(-wing * 0.35, 0), c + QPointF(-wing * 0.35, 9))
-                p.drawLine(c + QPointF(wing * 0.35, 0), c + QPointF(wing, 0))
-                p.drawLine(c + QPointF(wing * 0.35, 0), c + QPointF(wing * 0.35, 9))
-                p.drawPoint(c)
-            p.setPen(QtGui.QPen(QtGui.QColor(BORDER), 3))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(c, r, r)
-
-            # heading tape: yaw in the middle, a tick every 5 deg, a number every 30
-            tape = QRectF(c.x() - r, h + 8, 2 * r, self.TAPE)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QtGui.QColor(FIELD))
-            p.drawRoundedRect(tape, 3, 3)
-            p.save()
-            p.setClipRect(tape)
-            ppd_tape = 2 * r / 60  # 60 deg across
-            p.setFont(font)
-            for deg in range(int(yaw) - 40, int(yaw) + 41):
-                if deg % 5:
-                    continue
-                x = tape.center().x() + (deg - yaw) * ppd_tape
-                p.setPen(QtGui.QPen(QtGui.QColor(MUTED), 1.2))
-                p.drawLine(QPointF(x, tape.top()), QPointF(x, tape.top() + (10 if deg % 30 == 0 else 5)))
-                if deg % 30 == 0:
-                    p.setPen(QtGui.QColor(TEXT))
-                    p.drawText(QRectF(x - 20, tape.top() + 11, 40, 18), Qt.AlignmentFlag.AlignCenter,
-                               str((deg + 180) % 360 - 180))
-            if self.target is not None and not math.isnan(self.target[2]):
-                off = (self.target[2] - yaw + 180) % 360 - 180
-                x = tape.center().x() + max(-r, min(r, off * ppd_tape))
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QtGui.QColor(TARGET))
-                p.drawRect(QRectF(x - 6, tape.top(), 12, 6))
-            p.restore()
-            p.setPen(QtGui.QPen(QtGui.QColor(TEXT), 2))
-            x = tape.center().x()
-            p.drawLine(QPointF(x, tape.top() - 4), QPointF(x, tape.bottom()))
-            p.end()
-
-    _ADI_CLASS.append(AttitudeIndicator)
-    return AttitudeIndicator
 
 
 class Plot:

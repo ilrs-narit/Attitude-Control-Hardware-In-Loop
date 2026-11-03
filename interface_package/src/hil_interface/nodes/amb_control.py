@@ -2,12 +2,12 @@
 
 A client of the hardware node (attitude and mass positions in, mass moves out)
 and a gRPC server for the UI (goals in, status out). Runs one of the 2
-controllers of mass_balance_control, the run modes of the mass-balance app:
+controllers of control.mass_balance, the run modes of the mass-balance app:
 MPC (its default, one step per 2 s) or LQI (one step per 3.25 s). Each step
 sends the 4 mass targets as absolute moves. Run it from interface_package/, with the
 hardware node running:
 
-    python -m hil_interface.amb_control_node
+    python -m hil_interface.nodes.amb_control
 
 States:
     Stop      masses stopped once, then nothing is sent
@@ -38,8 +38,8 @@ from concurrent import futures
 
 import grpc
 
-from .grpc_gen import amb_control_pb2, amb_control_pb2_grpc, hardware_pb2, hardware_pb2_grpc
-from .mass_balance_control import (
+from ..grpc_gen import amb_control_pb2, amb_control_pb2_grpc, hardware_pb2, hardware_pb2_grpc
+from ..control.mass_balance import (
     D0_CENTER,
     D_MAX,
     INIT_MIN_D_MPC,
@@ -48,7 +48,7 @@ from .mass_balance_control import (
     MassBalanceLQI,
     MassBalanceMPC,
 )
-from .node import SERVER_OPTIONS, Timer, Topic
+from ..common import SERVER_OPTIONS, Timer, Topic
 
 GRPC_PORT = 50053
 HARDWARE_HOST = "localhost:50051"

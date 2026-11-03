@@ -10,7 +10,7 @@ StartLimitIntervalSec=0
 User=lunarteam
 WorkingDirectory=/home/lunarteam/HIL_Interface/interface_package
 Environment=PYTHONPATH=src
-ExecStart=/home/lunarteam/HardwareInLoop/HIL_venv/bin/python -u -m hil_interface.rw_control_node
+ExecStart=/home/lunarteam/HardwareInLoop/HIL_venv/bin/python -u -m hil_interface.nodes.rw_control
 # SIGINT runs the Ctrl+C path, which stops a running goal (0 Nm)
 KillSignal=SIGINT
 TimeoutStopSec=5

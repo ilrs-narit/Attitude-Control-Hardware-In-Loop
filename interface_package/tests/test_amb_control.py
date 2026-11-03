@@ -1,8 +1,8 @@
-"""Tests for hil_interface/mass_balance_control.py and amb_control_node.py, no
+"""Tests for hil_interface/control/mass_balance.py and nodes/amb_control.py, no
 hardware: the real hardware node and its gRPC server run on the fake drivers
-of test_hardware_node.py, the AMB node connects to it like on the rig.
+of test_hardware.py, the AMB node connects to it like on the rig.
 
-    python -m unittest tests/test_amb_control_node.py -v
+    python -m unittest tests/test_amb_control.py -v
 """
 
 import time
@@ -14,13 +14,15 @@ import grpc
 import numpy as np
 
 # the fakes of the hardware libraries and drivers, imported first
-from tests.test_hardware_node import FakeRS, FakeRW, FakeVN  # isort: skip
+from tests.test_hardware import FakeRS, FakeRW, FakeVN  # isort: skip
 
-from hil_interface import amb_control_node, hardware_node
-from hil_interface import mass_balance_control as mbc
-from hil_interface.amb_control_node import AMBControlNode, AMBControlServicer
+from hil_interface.nodes import amb_control as amb_control_node
+
+from hil_interface.nodes import hardware as hardware_node
+from hil_interface.control import mass_balance as mbc
+from hil_interface.nodes.amb_control import AMBControlNode, AMBControlServicer
 from hil_interface.grpc_gen import amb_control_pb2, amb_control_pb2_grpc, hardware_pb2_grpc
-from hil_interface.node import SERVER_OPTIONS
+from hil_interface.common import SERVER_OPTIONS
 
 BALANCE = amb_control_pb2.AMBGoal()
 

@@ -4,11 +4,11 @@ Python interface for the hardware-in-the-loop rig, installed as `hil_interface`:
 
 | Module (in `src/`) | Class | Hardware | Port |
 | --- | --- | --- | --- |
-| `hil_interface/drivers/vesc_interface.py` | `VESCInterface` | 4 reaction wheels on VESC motor controllers (USB) | `/dev/vesc_motor1` … `/dev/vesc_motor4` |
-| `hil_interface/drivers/vn_interface.py` | `VNInterface` | VectorNav VN-100 IMU (USB) | `/dev/vn100` |
-| `hil_interface/drivers/rs_interface.py` | `RSInterface` | 4 MKS servo lead-screw axes (MKS serial protocol) + WITMOTION HWT101CT IMU (Modbus RTU) on one RS485 bus | `/dev/rs485` |
+| `hil_interface/drivers/vesc.py` | `VESCInterface` | 4 reaction wheels on VESC motor controllers (USB) | `/dev/vesc_motor1` … `/dev/vesc_motor4` |
+| `hil_interface/drivers/vn100.py` | `VNInterface` | VectorNav VN-100 IMU (USB) | `/dev/vn100` |
+| `hil_interface/drivers/rs485.py` | `RSInterface` | 4 MKS servo lead-screw axes (MKS serial protocol) + WITMOTION HWT101CT IMU (Modbus RTU) on one RS485 bus | `/dev/rs485` |
 
-On top of the drivers, `hil_interface/hardware_node.py` reads the hardware and
+On top of the drivers, `hil_interface/nodes/hardware.py` reads the hardware and
 publishes it over gRPC at 200 Hz, like a ROS 2 node, see [Hardware node](#hardware-node).
 
 ## Layout
@@ -21,21 +21,32 @@ interface_package/
 ├── proto/rw_control.proto      # gRPC messages and service of the RW control node
 ├── proto/amb_control.proto     # gRPC messages and service of the AMB control node
 ├── src/hil_interface/
+│   ├── common.py               # Timer, Topic and the gRPC server options, shared by every node
 │   ├── drivers/                # one module per device, no app logic
-│   ├── grpc_gen/               # generated from proto/, do not edit
-│   ├── node.py                 # Timer and Topic, shared by every node of the rig
-│   ├── hardware_node.py        # the gRPC hardware node, uses the drivers
-│   ├── reaction_wheel_control.py  # ReactionWheelControl: PD, LQR, MPC, wheel allocation
-│   ├── rw_control_node.py      # the RW control node, a client of the hardware node
-│   ├── mass_balance_control.py # MassBalanceLQI: the LQI of the mass-balance app, no I/O
-│   ├── amb_control_node.py     # the AMB control node, a client of the hardware node
-│   └── ui_node.py              # the UI node window, a client of every node
+│   │   ├── rs485.py            # RSInterface: the 4 mass servos and the HWT101 on the RS485 bus
+│   │   ├── vesc.py             # VESCInterface: the 4 reaction wheels
+│   │   └── vn100.py            # VNInterface: the VN-100 IMU
+│   ├── control/                # the controllers, pure math, no I/O and no gRPC
+│   │   ├── reaction_wheel.py   # ReactionWheelControl: PD, LQR, MPC, wheel allocation
+│   │   └── mass_balance.py     # MassBalanceMPC and MassBalanceLQI of the mass-balance app
+│   ├── nodes/                  # the gRPC servers, run on the rig (python -m hil_interface.nodes.<name>)
+│   │   ├── hardware.py         # the hardware node, uses the drivers
+│   │   ├── rw_control.py       # the RW control node, a client of the hardware node
+│   │   └── amb_control.py      # the AMB control node, a client of the hardware node
+│   ├── ui/                     # the UI node window, runs on the laptop (hil-ui)
+│   │   ├── app.py              # the window, a client of every node
+│   │   ├── clients.py          # RWClient, AMBClient: the goal streams, no Qt
+│   │   ├── attitude_indicator.py  # the attitude indicator widget
+│   │   ├── theme.py            # colors, fonts, Qt style sheet
+│   │   └── fonts/              # Barlow, SIL Open Font License
+│   └── grpc_gen/               # generated from proto/, do not edit
 ├── systemd/                    # services that start the nodes at boot on the rig
 ├── tools/                      # bench_timing.py, driver timing benchmark
-└── tests/                      # one test file per driver and per node
+└── tests/                      # one test file per module: test_<module>.py
 ```
 
-The drivers never import the node, only the node imports the drivers.
+Imports go one way: `nodes` use `drivers` and `control`, `ui` uses only `grpc_gen`, so the
+laptop running the UI needs none of the hardware or control libraries.
 
 Tested on Ubuntu 24.04 with Python 3.12.
 
@@ -53,12 +64,15 @@ sudo apt install python3-venv python3-tk git
 
 | Package | Version | Used by | Install from |
 | --- | --- | --- | --- |
-| `pyserial` | 3.5 | `rs_interface`, `vesc_interface` | PyPI |
+| `pyserial` | 3.5 | `drivers.rs485`, `drivers.vesc` | PyPI |
 | `crccheck` | 1.3.1 | `pyvesc` | PyPI |
-| `pyvesc` | 1.0.5, GitHub commit `d2f2076` | `vesc_interface` | GitHub, **not PyPI**: the PyPI 1.0.5 has no `VESC` class |
-| `vectornav` | 1.2.0 | `vn_interface` | VectorNav SDK download, **not on PyPI** |
-| `grpcio` | 1.84.0 | `hardware_node`, its clients | PyPI |
+| `pyvesc` | 1.0.5, GitHub commit `d2f2076` | `drivers.vesc` | GitHub, **not PyPI**: the PyPI 1.0.5 has no `VESC` class |
+| `vectornav` | 1.2.0 | `drivers.vn100` | VectorNav SDK download, **not on PyPI** |
+| `grpcio` | 1.84.0 | `nodes`, `ui` | PyPI |
 | `grpcio-tools` | 1.84.0 | regenerating `grpc_gen/` from the proto | PyPI |
+| `numpy`, `numpy-quaternion` | 2.5.4, 2024.0.13 | `common`, `control`, `nodes` | PyPI |
+| `clarabel`, `scipy` | 0.11.1, 1.18.1 | `control.mass_balance` (the MPC) | PyPI |
+| `control`, `proxsuite`, `pdaqp` | 0.10.2, 0.8.2, not pinned | `control.reaction_wheel` | PyPI |
 
 ## Install
 
@@ -123,9 +137,9 @@ ls -l /dev/rs485 /dev/vn100 /dev/vesc_motor*
 ## Usage
 
 ```python
-from hil_interface.drivers.rs_interface import RSInterface
-from hil_interface.drivers.vesc_interface import VESCInterface
-from hil_interface.drivers.vn_interface import VNInterface
+from hil_interface.drivers.rs485 import RSInterface
+from hil_interface.drivers.vesc import VESCInterface
+from hil_interface.drivers.vn100 import VNInterface
 
 vn = VNInterface()
 vn.vn_init()                                 # VN-100 streams at 200 Hz
@@ -165,11 +179,11 @@ that one read fails and the next is fine.
 
 ## Hardware node
 
-`hardware_node.py` reads the VN-100, the HWT101 and the 4 servos and publishes
+`nodes/hardware.py` reads the VN-100, the HWT101 and the 4 servos and publishes
 them over gRPC at 200 Hz. Run it from `interface_package/`:
 
 ```bash
-python -m hil_interface.hardware_node        # -m is needed, the file uses relative imports
+python -m hil_interface.nodes.hardware        # -m is needed, the file uses relative imports
 ```
 
 Ctrl+C stops it and closes the hardware. Port `50051` (`GRPC_PORT`).
@@ -284,12 +298,12 @@ absolute stop to each servo: 2 bus transactions per servo, all 4 in one turn.
 From the command line, with the node running (**these move the servo**):
 
 ```bash
-python tests/test_hardware_node.py --set-mass 1 0.1        # servo 1 to 0.1 m, 3000 rpm
-python tests/test_hardware_node.py --set-mass 1 0.1 300    # 300 rpm
-python tests/test_hardware_node.py --mass-rel 1 -0.02      # servo 1, 2 cm back
-python tests/test_hardware_node.py --mass-home             # all 4 servos home
-python tests/test_hardware_node.py --mass-stop             # all 4 servos stop at once
-python tests/test_hardware_node.py --mass-stop 2           # servo 2 stops
+python tests/test_hardware.py --set-mass 1 0.1        # servo 1 to 0.1 m, 3000 rpm
+python tests/test_hardware.py --set-mass 1 0.1 300    # 300 rpm
+python tests/test_hardware.py --mass-rel 1 -0.02      # servo 1, 2 cm back
+python tests/test_hardware.py --mass-home             # all 4 servos home
+python tests/test_hardware.py --mass-stop             # all 4 servos stop at once
+python tests/test_hardware.py --mass-stop 2           # servo 2 stops
 ```
 
 ### Reaction wheel torque (SetRWTorque)
@@ -323,13 +337,13 @@ print(reply.stamp.ToDatetime())   # when the VESC thread sent them
 From the command line, with the node running (**this spins the wheels**):
 
 ```bash
-python tests/test_hardware_node.py --rw-torque 0.01 0 0 -0.01   # Nm per wheel, sent again at 20 Hz until Ctrl+C, then 0
-python tests/test_hardware_node.py --rw-torque 0 0 0 0          # stop
+python tests/test_hardware.py --rw-torque 0.01 0 0 -0.01   # Nm per wheel, sent again at 20 Hz until Ctrl+C, then 0
+python tests/test_hardware.py --rw-torque 0 0 0 0          # stop
 ```
 
 ### UI node
 
-`ui_node.py` is the UI node of the system diagram, a Qt window (PySide6,
+`ui/app.py` is the UI node of the system diagram, a Qt window (PySide6,
 graphs by pyqtgraph). It runs on any machine that reaches the rig, needs only
 `requirements-ui.txt` (none of the hardware or control libraries), and
 connects to the hardware node (port 50051), the RW control node (port 50052)
@@ -343,14 +357,14 @@ python3 -m venv .venv
 .venv/bin/hil-ui --host 192.168.68.65                  # the nodes on the rig computer
 ```
 
-`hil-ui` is the same as `python -m hil_interface.ui_node`, it takes the same
+`hil-ui` is the same as `python -m hil_interface.ui.app`, it takes the same
 options:
 
 ```bash
-python -m hil_interface.ui_node                        # nodes on this machine
-python -m hil_interface.ui_node --host 192.168.68.65   # nodes on the rig
-python -m hil_interface.ui_node --host 192.168.68.65 --hw-port 50051 --rw-port 50052 --amb-port 50053
-python tests/test_ui_node.py --mock                    # no hardware: every node on fake drivers in the UI process
+python -m hil_interface.ui.app                        # nodes on this machine
+python -m hil_interface.ui.app --host 192.168.68.65   # nodes on the rig
+python -m hil_interface.ui.app --host 192.168.68.65 --hw-port 50051 --rw-port 50052 --amb-port 50053
+python tests/test_ui.py --mock                    # no hardware: every node on fake drivers in the UI process
 ```
 
 If the rig IP or a port changes, type it in the bar on top of the window and press **Connect** (or Enter): the window switches to the new
@@ -372,7 +386,7 @@ Font License).
 - **Left with RW on (or Idle), RW control (#5, #6):** **Hover** (roll, pitch
   0, holds the yaw it has when pressed) and **Moveto** (roll, pitch, yaw in
   deg) only work in RW mode. The PD uses wheels 1, 3, 4 (`WHEELS` in
-  `rw_control_node.py`): wheel 2 does not turn on the rig. **RW Stop**, the status of
+  `nodes/rw_control.py`): wheel 2 does not turn on the rig. **RW Stop**, the status of
   the running goal (state in color, holding, goal, body torque, the reason of
   a Stop, red for a fault) and **Set gains** for the PD gains (`SetPDGains`).
 - **Left with AMB on, mass balancing:** **Balance** with the roll and pitch to
@@ -405,10 +419,10 @@ hardware node stops, its streams retry once a second.
 
 ### AMB control node
 
-`amb_control_node.py` (port 50053, `proto/amb_control.proto`) balances the
+`nodes/amb_control.py` (port 50053, `proto/amb_control.proto`) balances the
 platform with the 4 masses, with the 2 run modes of the
 [mass-balance](https://github.com/ratchanonth60/mass-balance) app, ported to
-`mass_balance_control.py` with its weights, quirks included:
+`control/mass_balance.py` with its weights, quirks included:
 
 - **MPC** (`MassBalanceMPC`, the app's default and the goal's default): the
   model linearized at the start positions, 11 states with the 4 masses, a
@@ -441,7 +455,7 @@ Every step is logged to the journal (`journalctl -u hil-amb-control`).
   (`MAX_TILT`, the unbalanced platform leans past 30 deg on the air bearing), a mass command refused.
 
 ```bash
-python -m hil_interface.amb_control_node    # from interface_package/, the hardware node running
+python -m hil_interface.nodes.amb_control    # from interface_package/, the hardware node running
 ```
 
 ### Start at boot (systemd)
@@ -488,10 +502,10 @@ imports in the generated files.
 With the node running, in another terminal:
 
 ```bash
-python tests/test_hardware_node.py --node         # pass / fail, both topics
-python tests/test_hardware_node.py --hz           # publish rate of both topics, once a second
-python tests/test_hardware_node.py --echo         # attitude live
-python tests/test_hardware_node.py --echo-mass    # mass distance live
+python tests/test_hardware.py --node         # pass / fail, both topics
+python tests/test_hardware.py --hz           # publish rate of both topics, once a second
+python tests/test_hardware.py --echo         # attitude live
+python tests/test_hardware.py --echo-mass    # mass distance live
 ```
 
 `--hz` also shows how often the data really changed. A still HWT101 sits in
@@ -501,14 +515,14 @@ while the node runs fine.
 ## Tests
 
 Run these from the `interface_package/` folder. Unit tests use simulated
-hardware, nothing moves. `test_hardware_node.py` runs the real node and gRPC
+hardware, nothing moves. `test_hardware.py` runs the real node and gRPC
 server on fake drivers:
 
 ```bash
-python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs_interface.py tests/test_node.py tests/test_hardware_node.py tests/test_rw_control_node.py tests/test_amb_control_node.py tests/test_ui_node.py
+python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs485.py tests/test_common.py tests/test_hardware.py tests/test_rw_control.py tests/test_amb_control.py tests/test_ui.py
 ```
 
-Tests and UIs on the real hardware (the `test_hardware_node.py` ones need the
+Tests and UIs on the real hardware (the `test_hardware.py` ones need the
 node running, see [Hardware node](#hardware-node)):
 
 | Command | What it does |
@@ -518,21 +532,21 @@ node running, see [Hardware node](#hardware-node)):
 | `python tests/test_vesc.py --stream` | prints rpm, power and voltage of each wheel live, read only (`--wheels 1,3` for some, `--mock` for no hardware) |
 | `python tests/test_vn100.py --hardware` | checks the VN-100 stream, keep it still |
 | `python tests/test_vn100.py --stream` | prints the VN-100 angles live |
-| `python tests/test_rs_interface.py` | prints the encoders and IMU yaw live |
-| `python tests/test_rs_interface.py --ui` | UI to move each servo axis (`--mock` for no hardware) |
-| `python tests/test_hardware_node.py --node` | checks the running node, both topics: 200 Hz, no lost samples, angles, rates, positions, latency |
-| `python tests/test_hardware_node.py --echo` | prints the node's attitude stream live with its rate and latency |
-| `python tests/test_hardware_node.py --echo-mass` | prints the node's mass distance stream live |
-| `python tests/test_hardware_node.py --echo-rw` | prints the node's reaction wheel telemetry live |
-| `python tests/test_hardware_node.py --echo-all` | everything the node publishes, all topics in one live view |
-| `python tests/test_hardware_node.py --set-mass 1 0.1` | moves servo 1 to 0.1 m through the node (unary `SetMassPosition`) |
-| `python tests/test_hardware_node.py --mass-rel 1 -0.02` | moves servo 1 back 2 cm through the node (unary `SetMassRelative`) |
-| `python tests/test_hardware_node.py --mass-home` | sends all 4 servos home through the node (unary `MassGoHome`) |
-| `python tests/test_hardware_node.py --rw-torque 0.01 0 0 0` | sets the 4 wheel torques in Nm through the node (unary `SetRWTorque`, max 0.05) until Ctrl+C, `0 0 0 0` stops |
-| `python tests/test_hardware_node.py --mass-stop` | stops all 4 servos at once through the node (unary `MassStop`, `--mass-stop 2` for one) |
-| `python -m hil_interface.ui_node` | the UI node: every topic live, the mass commands and the RW goals (**moves the servos and the wheels**) |
-| `python tests/test_ui_node.py --mock` | the same window on both nodes running on fake drivers, no hardware |
-| `python tests/test_hardware_node.py --hz` | prints the publish rate of both topics once a second, like `ros2 topic hz` |
+| `python tests/test_rs485.py` | prints the encoders and IMU yaw live |
+| `python tests/test_rs485.py --ui` | UI to move each servo axis (`--mock` for no hardware) |
+| `python tests/test_hardware.py --node` | checks the running node, both topics: 200 Hz, no lost samples, angles, rates, positions, latency |
+| `python tests/test_hardware.py --echo` | prints the node's attitude stream live with its rate and latency |
+| `python tests/test_hardware.py --echo-mass` | prints the node's mass distance stream live |
+| `python tests/test_hardware.py --echo-rw` | prints the node's reaction wheel telemetry live |
+| `python tests/test_hardware.py --echo-all` | everything the node publishes, all topics in one live view |
+| `python tests/test_hardware.py --set-mass 1 0.1` | moves servo 1 to 0.1 m through the node (unary `SetMassPosition`) |
+| `python tests/test_hardware.py --mass-rel 1 -0.02` | moves servo 1 back 2 cm through the node (unary `SetMassRelative`) |
+| `python tests/test_hardware.py --mass-home` | sends all 4 servos home through the node (unary `MassGoHome`) |
+| `python tests/test_hardware.py --rw-torque 0.01 0 0 0` | sets the 4 wheel torques in Nm through the node (unary `SetRWTorque`, max 0.05) until Ctrl+C, `0 0 0 0` stops |
+| `python tests/test_hardware.py --mass-stop` | stops all 4 servos at once through the node (unary `MassStop`, `--mass-stop 2` for one) |
+| `python -m hil_interface.ui.app` | the UI node: every topic live, the mass commands and the RW goals (**moves the servos and the wheels**) |
+| `python tests/test_ui.py --mock` | the same window on both nodes running on fake drivers, no hardware |
+| `python tests/test_hardware.py --hz` | prints the publish rate of both topics once a second, like `ros2 topic hz` |
 
 ## Timing benchmark
 
@@ -583,7 +597,7 @@ cat /sys/bus/usb-serial/devices/ttyUSB*/latency_timer   # all 1
 
 How to use the hardware node from your own program: read the sensors with the
 3 streams, and move the masses and the reaction wheels with the unary commands.
-The node must be running (`python -m hil_interface.hardware_node`).
+The node must be running (`python -m hil_interface.nodes.hardware`).
 
 ### Connect
 
@@ -789,7 +803,7 @@ finally:
         stream.cancel()
 ```
 
-To try a client without the hardware, `python tests/test_ui_node.py --mock`
+To try a client without the hardware, `python tests/test_ui.py --mock`
 runs the nodes on fake drivers. For a script, start the same mock node in your
-script with `start_mock_node()` from `tests/test_hardware_node.py`: it returns
+script with `start_mock_node()` from `tests/test_hardware.py`: it returns
 `(node, server, host)`, use `host` in place of `"localhost:50051"`.

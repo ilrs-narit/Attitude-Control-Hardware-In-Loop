@@ -246,7 +246,7 @@ class FakeSerial:
         pass
 
     def write(self, request):
-        from hil_interface.drivers.rs_interface import _crc16, _sum8
+        from hil_interface.drivers.rs485 import _crc16, _sum8
 
         if len(request) < 4:
             return  # the IMU guard, nobody answers it
@@ -325,7 +325,11 @@ def use_mock_hardware():
             Sensor=FakeSensor, Registers=mock.MagicMock()
         )
 
-    from hil_interface.drivers import rs_interface, vesc_interface, vn_interface
+    from hil_interface.drivers import rs485 as rs_interface
+
+    from hil_interface.drivers import vesc as vesc_interface
+
+    from hil_interface.drivers import vn100 as vn_interface
     rs_interface.serial.Serial = FakeSerial
     vesc_interface.VESC = FakeVESC
     vn_interface.Sensor = FakeSensor
@@ -379,7 +383,7 @@ def bench_vn(n, rate):
     Returns:
         list: Result per test
     """
-    from hil_interface.drivers.vn_interface import VNInterface
+    from hil_interface.drivers.vn100 import VNInterface
 
     vn = VNInterface(rate=rate)
     vn.vn_init()
@@ -402,7 +406,7 @@ def bench_vesc(n):
     Returns:
         list: Result per test
     """
-    from hil_interface.drivers.vesc_interface import VESCInterface
+    from hil_interface.drivers.vesc import VESCInterface
 
     wheels = VESCInterface()
     wheels.RW_motor_init()
@@ -447,7 +451,7 @@ def bench_rs(n, writes):
     Returns:
         list: Result per test
     """
-    from hil_interface.drivers.rs_interface import RSInterface
+    from hil_interface.drivers.rs485 import RSInterface
 
     rs = RSInterface()
     baud = rs.rs_baudrate

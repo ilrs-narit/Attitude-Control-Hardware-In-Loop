@@ -3,9 +3,14 @@ crccheck==1.3.1
 # the PyPI pyvesc 1.0.5 has no VESC class, the GitHub version is needed
 pyvesc @ git+https://github.com/LiamBindle/PyVESC.git@d2f2076afe91dafa920a38a437528819697e05e3
 # VectorNav SDK is not on PyPI, install it from the SDK download, see Readme.md
-# used by hil_interface/hardware_interface_node.py
+# gRPC of every node
 grpcio==1.84.0
 grpcio-tools==1.84.0
 numpy==2.5.4
 numpy-quaternion==2024.0.13
+# the controllers in control/
 clarabel==0.11.1
+scipy==1.18.1
+control==0.10.2
+proxsuite==0.8.2
+pdaqp  # ponytail: not pinned, take the version from the rig venv (pip show pdaqp on latte)

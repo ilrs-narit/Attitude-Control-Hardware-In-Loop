@@ -5,7 +5,7 @@ out) and a gRPC server for the UI (goals in, status out). Runs the PD
 controller of ReactionWheelControl at 200 Hz. Run it from interface_package/,
 with the hardware node running:
 
-    python -m hil_interface.rw_control_node
+    python -m hil_interface.nodes.rw_control
 
 States, see the state machine slide:
     Stop     wheel torques 0 once, then nothing is sent, the wheels coast
@@ -32,9 +32,9 @@ import grpc
 import numpy as np
 import quaternion
 
-from .grpc_gen import hardware_pb2, hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
-from .node import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion
-from .reaction_wheel_control import ReactionWheelControl
+from ..grpc_gen import hardware_pb2, hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
+from ..common import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion
+from ..control.reaction_wheel import ReactionWheelControl
 
 GRPC_PORT = 50052
 HARDWARE_HOST = "localhost:50051"

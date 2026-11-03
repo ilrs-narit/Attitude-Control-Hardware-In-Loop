@@ -1,14 +1,14 @@
-"""Tests for hil_interface/ui_node.py: RWClient and AMBClient, the parts of
+"""Tests for hil_interface/ui/app.py: RWClient and AMBClient, the parts of
 the window that talk to the control nodes, against the real control nodes and
-hardware node on the fake drivers of test_hardware_node.py. The window needs a display,
+hardware node on the fake drivers of test_hardware.py. The window needs a display,
 see --mock.
 
-    python -m unittest tests/test_ui_node.py -v
+    python -m unittest tests/test_ui.py -v
 
 The window on the real hardware node and control nodes, all in this process
 on the fake drivers, no hardware and no running node needed. The fake rig
 sways by itself, Hover, Moveto and Balance run the real controllers on it:
-    python tests/test_ui_node.py --mock
+    python tests/test_ui.py --mock
 """
 
 import math
@@ -19,13 +19,15 @@ from concurrent import futures
 
 import grpc
 
-from tests.test_hardware_node import start_mock_node  # isort: skip
-from tests.test_rw_control_node import HOVER, RWNodeTestBase  # isort: skip
-from tests.test_amb_control_node import AMBNodeTestBase  # isort: skip
+from tests.test_hardware import start_mock_node  # isort: skip
+from tests.test_rw_control import HOVER, RWNodeTestBase  # isort: skip
+from tests.test_amb_control import AMBNodeTestBase  # isort: skip
 
-from hil_interface import amb_control_node, rw_control_node
+from hil_interface.nodes import amb_control as amb_control_node
+
+from hil_interface.nodes import rw_control as rw_control_node
 from hil_interface.grpc_gen import amb_control_pb2, amb_control_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
-from hil_interface.ui_node import AMBClient, RWClient, UINode
+from hil_interface.ui.app import AMBClient, RWClient, UINode
 
 
 class TestRWClient(RWNodeTestBase):

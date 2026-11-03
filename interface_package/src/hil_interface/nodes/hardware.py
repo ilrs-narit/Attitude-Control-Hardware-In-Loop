@@ -4,8 +4,8 @@ Reads the VN-100, the HWT101, the 4 mass servos and the 4 reaction wheel VESCs,
 publishes them at 200 Hz as server streams, and takes unary commands for the
 masses and the wheel torques. Run it from interface_package/:
 
-    python -m hil_interface.hardware_node
-    python -m hil_interface.hardware_node --no-rs485   # no RS485 bus: VN-100 yaw, no masses
+    python -m hil_interface.nodes.hardware
+    python -m hil_interface.nodes.hardware --no-rs485   # no RS485 bus: VN-100 yaw, no masses
 
 Threads:
     bus thread (bus_callback)        the RS485 bus: HWT101 + servos, as fast as the bus allows
@@ -26,11 +26,11 @@ from concurrent import futures
 
 import grpc
 
-from .drivers.rs_interface import MAX_ACC, MAX_DIST_M, MAX_SPEED, BUS_ERRORS, RefusedError, RSInterface
-from .drivers.vesc_interface import VESCInterface
-from .drivers.vn_interface import VNInterface
-from .grpc_gen import hardware_pb2, hardware_pb2_grpc
-from .node import Timer, Topic, euler_to_quaternion
+from ..drivers.rs485 import MAX_ACC, MAX_DIST_M, MAX_SPEED, BUS_ERRORS, RefusedError, RSInterface
+from ..drivers.vesc import VESCInterface
+from ..drivers.vn100 import VNInterface
+from ..grpc_gen import hardware_pb2, hardware_pb2_grpc
+from ..common import Timer, Topic, euler_to_quaternion
 
 GRPC_PORT = 50051
 # each open stream holds one worker: the RW control node 2, the AMB node 2 and

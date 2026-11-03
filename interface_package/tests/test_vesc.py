@@ -1,4 +1,4 @@
-"""Unit tests and a manual test UI for VESCInterface in hil_interface/drivers/vesc_interface.py.
+"""Unit tests and a manual test UI for VESCInterface in hil_interface/drivers/vesc.py.
 
 Unit tests (VESC is mocked, no hardware or PyVESC git version needed):
     python -m unittest tests/test_vesc.py -v
@@ -83,8 +83,8 @@ if USING_FAKES:
     sys.modules["pyvesc"] = _fake_pyvesc
     sys.modules.setdefault("serial", types.ModuleType("serial"))
 
-from hil_interface.drivers import vesc_interface  # noqa: E402
-from hil_interface.drivers.vesc_interface import VESCInterface  # noqa: E402
+from hil_interface.drivers import vesc as vesc_interface  # noqa: E402
+from hil_interface.drivers.vesc import VESCInterface  # noqa: E402
 
 RealVESC = vesc_interface.VESC  # vesc_interface.VESC gets patched by the tests
 
@@ -379,7 +379,7 @@ class TestLibraryUsage(VESCInterfaceTestBase):
     def test_imports_in_a_fresh_interpreter(self):
         # no fakes from this file, just what a user's script would get
         code = (
-            "from hil_interface.drivers.vesc_interface import VESCInterface; VESCInterface()"
+            "from hil_interface.drivers.vesc import VESCInterface; VESCInterface()"
         )
         result = subprocess.run(
             [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60

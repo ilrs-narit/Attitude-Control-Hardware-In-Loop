@@ -1,5 +1,5 @@
-"""Tests for hil_interface/node.py (Timer, Topic), no hardware:
-    python -m unittest tests/test_node.py -v
+"""Tests for hil_interface/common.py (Timer, Topic), no hardware:
+    python -m unittest tests/test_common.py -v
 """
 
 import math
@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from hil_interface.grpc_gen import hardware_pb2
-from hil_interface.node import Timer, Topic, euler_to_quaternion
+from hil_interface.common import Timer, Topic, euler_to_quaternion
 
 
 def make_msg(seq):

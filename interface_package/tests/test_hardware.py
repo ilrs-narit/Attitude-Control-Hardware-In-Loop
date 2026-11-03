@@ -1,4 +1,4 @@
-"""Tests for hil_interface.hardware_node.py (InterfaceNode, the gRPC streams).
+"""Tests for hil_interface.nodes.hardware.py (InterfaceNode, the gRPC streams).
 
 The node reads the RS485 bus (HWT101 + 4 servos) in its own loop as fast as the
 bus allows and the 4 VESCs in another loop, and publishes the attitude, the mass
@@ -7,48 +7,48 @@ which repeat until a reader brings new ones.
 
 Unit tests (no hardware, the real InterfaceNode runs on fake drivers, the gRPC
 server is real):
-    python -m unittest tests/test_hardware_node.py -v
+    python -m unittest tests/test_hardware.py -v
 
 The modes below need the real node running in another terminal:
-    python -m hil_interface.hardware_node
+    python -m hil_interface.nodes.hardware
 
 Automated test of the running node (all topics: rate, no lost samples, data, latency):
-    python tests/test_hardware_node.py --node
+    python tests/test_hardware.py --node
 
 Watch a stream live, like ros2 topic echo + ros2 topic hz. Ctrl+C stops, or
 give the seconds to run:
-    python tests/test_hardware_node.py --echo           # attitude
-    python tests/test_hardware_node.py --echo-mass 10   # mass distance, 10 s
-    python tests/test_hardware_node.py --echo-rw        # reaction wheel telemetry
+    python tests/test_hardware.py --echo           # attitude
+    python tests/test_hardware.py --echo-mass 10   # mass distance, 10 s
+    python tests/test_hardware.py --echo-rw        # reaction wheel telemetry
 
 Everything the node publishes, all topics in one live view:
-    python tests/test_hardware_node.py --echo-all
-    python tests/test_hardware_node.py --echo-all 10
+    python tests/test_hardware.py --echo-all
+    python tests/test_hardware.py --echo-all 10
 
 How many Hz the node publishes, all topics, like ros2 topic hz, once a second:
-    python tests/test_hardware_node.py --hz
-    python tests/test_hardware_node.py --hz 10
+    python tests/test_hardware.py --hz
+    python tests/test_hardware.py --hz 10
 
 Move one mass with the unary mass commands, motor 1-4, position or distance
 in m, speed in rpm (optional, default 3000). THESE MOVE THE SERVO:
-    python tests/test_hardware_node.py --set-mass 1 0.1        # SetMassPosition, to 0.1 m
-    python tests/test_hardware_node.py --set-mass 1 0.1 300    # at 300 rpm
-    python tests/test_hardware_node.py --mass-rel 1 -0.02      # SetMassRelative, 2 cm back
-    python tests/test_hardware_node.py --mass-home             # MassGoHome, all 4
-    python tests/test_hardware_node.py --mass-stop             # MassStop, all 4 at once
-    python tests/test_hardware_node.py --mass-stop 2           # MassStop, servo 2
+    python tests/test_hardware.py --set-mass 1 0.1        # SetMassPosition, to 0.1 m
+    python tests/test_hardware.py --set-mass 1 0.1 300    # at 300 rpm
+    python tests/test_hardware.py --mass-rel 1 -0.02      # SetMassRelative, 2 cm back
+    python tests/test_hardware.py --mass-home             # MassGoHome, all 4
+    python tests/test_hardware.py --mass-stop             # MassStop, all 4 at once
+    python tests/test_hardware.py --mass-stop 2           # MassStop, servo 2
 
 Reaction wheel torques (unary SetRWTorque), Nm per wheel, each within +-0.05.
 THIS SPINS THE WHEELS. The node holds a torque only 0.2 s (its watchdog), so
 it is sent again at 20 Hz until Ctrl+C, then 0. 0 0 0 0 stops:
-    python tests/test_hardware_node.py --rw-torque 0.01 0 0 -0.01
-    python tests/test_hardware_node.py --rw-torque 0 0 0 0
+    python tests/test_hardware.py --rw-torque 0.01 0 0 -0.01
+    python tests/test_hardware.py --rw-torque 0 0 0 0
 
 The window with every topic and the mass commands is the UI node, see
-hil_interface/ui_node.py, and tests/test_ui_node.py --mock without hardware.
+hil_interface/ui/app.py, and tests/test_ui.py --mock without hardware.
 
 Another address than localhost:50051:
-    python tests/test_hardware_node.py --echo --host 192.168.1.10:50051
+    python tests/test_hardware.py --echo --host 192.168.1.10:50051
 """
 
 import math
@@ -91,14 +91,14 @@ from concurrent import futures  # noqa: E402
 
 import grpc  # noqa: E402
 
-from hil_interface import hardware_node  # noqa: E402
-from hil_interface.hardware_node import (  # noqa: E402
+from hil_interface.nodes import hardware as hardware_node  # noqa: E402
+from hil_interface.nodes.hardware import (  # noqa: E402
     DEFAULT_SPEED,
     MAX_TORQUE_NM,
     HardwareServicer,
     InterfaceNode,
 )
-from hil_interface.drivers.rs_interface import MAX_DIST_M, BUS_ERRORS, RefusedError  # noqa: E402
+from hil_interface.drivers.rs485 import MAX_DIST_M, BUS_ERRORS, RefusedError  # noqa: E402
 from hil_interface.grpc_gen import hardware_pb2, hardware_pb2_grpc  # noqa: E402
 
 # per topic: the stub method name and its request message
@@ -916,7 +916,7 @@ class TestRWTorque(ServerTestBase):
 
 @unittest.skipUnless(NODE_MODE, "needs the running node, run with --node")
 class TestRunningNode(unittest.TestCase):
-    """Runs against the real node: python -m hil_interface.hardware_node"""
+    """Runs against the real node: python -m hil_interface.nodes.hardware"""
 
     RATE_TIME = 3.0  # s of stream collected
     RATE = 200  # Hz the node publishes at
@@ -1080,7 +1080,7 @@ def echo(host, topic="attitude", seconds=None, show_hz=20):
         pass
     except grpc.RpcError as error:
         print(f"\nno stream from {host}: {error.code().name}, is the node running?")
-        print("    python -m hil_interface.hardware_node")
+        print("    python -m hil_interface.nodes.hardware")
     finally:
         stream.cancel()
         channel.close()
@@ -1140,7 +1140,7 @@ def hz(host, seconds=None):
             if errors:
                 topic, error = next(iter(errors.items()))
                 print(f"no {topic} stream from {host}: {error.code().name}, is the node running?")
-                print("    python -m hil_interface.hardware_node")
+                print("    python -m hil_interface.nodes.hardware")
                 return
             now = time.perf_counter()
             elapsed, window_start = now - window_start, now
@@ -1252,7 +1252,7 @@ def echo_all(host, seconds=None, show_hz=10):
             if errors:
                 topic, error = next(iter(errors.items()))
                 print(f"no {topic} stream from {host}: {error.code().name}, is the node running?")
-                print("    python -m hil_interface.hardware_node")
+                print("    python -m hil_interface.nodes.hardware")
                 return
             now = time.perf_counter()
             with lock:
@@ -1308,7 +1308,7 @@ def _mass_args(flag, count):
 
 def start_mock_node():
     """The real InterfaceNode and gRPC server in this process, on the fake
-    drivers of the unit tests, with moving values. For tests/test_ui_node.py --mock.
+    drivers of the unit tests, with moving values. For tests/test_ui.py --mock.
 
     Returns:
         tuple: (node, server, host)

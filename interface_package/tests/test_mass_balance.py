@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from hil_interface import mass_balance_control as mb
+from hil_interface.control import mass_balance as mb
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "ctrl_mpc.json")
 D0S = (0.02, 0.2, 0.45)

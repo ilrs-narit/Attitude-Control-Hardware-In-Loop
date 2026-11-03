@@ -4,7 +4,7 @@ streams, like a ROS timer and a ROS topic with depth 1. euler_to_quaternion
 is the one attitude convention of the rig. SERVER_OPTIONS are the gRPC
 server options of the control nodes.
 
-    from hil_interface.node import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion
+    from hil_interface.common import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion
 """
 
 import threading

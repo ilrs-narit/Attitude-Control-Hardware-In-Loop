@@ -1,8 +1,8 @@
-"""Tests for hil_interface/rw_control_node.py, no hardware: the real hardware
-node and its gRPC server run on the fake drivers of test_hardware_node.py, the
+"""Tests for hil_interface/nodes/rw_control.py, no hardware: the real hardware
+node and its gRPC server run on the fake drivers of test_hardware.py, the
 RW control node connects to it like on the rig.
 
-    python -m unittest tests/test_rw_control_node.py -v
+    python -m unittest tests/test_rw_control.py -v
 
 The fake rig stands still at roll 0.1, pitch 0.2 rad, yaw 45 deg, z rate 90 deg/s,
 wheels at 1000-4000 rpm, so every Hover goal needs more than the torque limit.
@@ -22,7 +22,7 @@ from unittest import mock
 import grpc
 
 # the fakes of the hardware libraries and drivers, imported first
-from tests.test_hardware_node import FakeRS, FakeRW, FakeVN  # isort: skip
+from tests.test_hardware import FakeRS, FakeRW, FakeVN  # isort: skip
 
 # reaction_wheel_control imports pdaqp, which starts a Julia runtime. Only the
 # explicit MPC uses it, fake it where Julia does not start
@@ -31,10 +31,12 @@ try:
 except Exception:
     sys.modules["pdaqp"] = types.SimpleNamespace(MPQP=None)
 
-from hil_interface import hardware_node, rw_control_node
+from hil_interface.nodes import hardware as hardware_node
+
+from hil_interface.nodes import rw_control as rw_control_node
 from hil_interface.grpc_gen import hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
-from hil_interface.rw_control_node import MAX_TORQUE_NM, RWControlNode, RWControlServicer
-from hil_interface.node import euler_to_quaternion
+from hil_interface.nodes.rw_control import MAX_TORQUE_NM, RWControlNode, RWControlServicer
+from hil_interface.common import euler_to_quaternion
 
 HOVER = rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER)
 

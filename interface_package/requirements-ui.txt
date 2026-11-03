@@ -1,4 +1,4 @@
-# the UI node only (hil-ui, or python -m hil_interface.ui_node): a machine
+# the UI node only (hil-ui, or python -m hil_interface.ui.app): a machine
 # that only shows the GUI needs none of the hardware or control libraries
 grpcio==1.84.0
 protobuf==7.36.2

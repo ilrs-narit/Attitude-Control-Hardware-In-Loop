@@ -1,4 +1,4 @@
-"""Tests for VNInterface in hil_interface/drivers/vn_interface.py (vn_init, vn_read, vn_close).
+"""Tests for VNInterface in hil_interface/drivers/vn100.py (vn_init, vn_read, vn_close).
 
 The VN-100 streams roll, pitch, yaw at 200 Hz (binary output 1, divisor 800 / 200)
 and vn_read returns the newest sample without waiting.
@@ -47,8 +47,8 @@ if not (HARDWARE_MODE or STREAM_MODE) and not REAL_LIBS:
     _fake_vectornav.Registers = mock.MagicMock()
     sys.modules["vectornav"] = _fake_vectornav
 
-from hil_interface.drivers import vn_interface  # noqa: E402
-from hil_interface.drivers.vn_interface import VNInterface  # noqa: E402
+from hil_interface.drivers import vn100 as vn_interface  # noqa: E402
+from hil_interface.drivers.vn100 import VNInterface  # noqa: E402
 
 
 def rad(*deg):
@@ -386,7 +386,7 @@ class TestLibraryUsage(VN100TestBase):
     def test_imports_in_a_fresh_interpreter(self):
         # no fakes from this file, just what a user's script would get
         code = (
-            "from hil_interface.drivers.vn_interface import VNInterface; VNInterface()"
+            "from hil_interface.drivers.vn100 import VNInterface; VNInterface()"
         )
         result = subprocess.run(
             [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60
