@@ -1,0 +1,204 @@
+# Installation
+
+The rig software runs on two machines:
+
+| Machine | Runs | Needs |
+| --- | --- | --- |
+| **Rig computer** (LattePanda "latte", `lunarteam@192.168.68.65`, Ubuntu 24.04) | the hardware node, the RW control node, the AMB control node, as systemd services | the USB devices, `requirements.txt`, the VectorNav SDK |
+| **Laptop** (any Linux, macOS or Windows machine on the rig WiFi) | the UI window (`hil-ui`) | `requirements-ui.txt` only |
+
+The nodes talk gRPC over the network on ports 50051 (hardware), 50052 (RW
+control) and 50053 (AMB control). The 200 Hz control loops stay on the rig
+computer, only the UI goes over WiFi.
+
+- [Rig computer](#rig-computer)
+- [Laptop (UI only)](#laptop-ui-only)
+- [Updating the rig](#updating-the-rig)
+- [Checking the install](#checking-the-install)
+
+## Rig computer
+
+Tested on Ubuntu 24.04 with Python 3.12. The paths below are the ones the
+systemd units expect: the repo at `~/HIL_Interface`, the venv at
+`~/HardwareInLoop/HIL_venv`, user `lunarteam`. If you use other paths, edit
+`User=`, `WorkingDirectory=` and `ExecStart=` in `systemd/*.service`.
+
+### 1. System packages
+
+```bash
+sudo apt install python3-venv python3-tk git
+```
+
+`python3-tk` is only for the driver test UIs (`--ui`).
+
+### 2. Code and Python packages
+
+The rig computer has no GitHub credentials, so the code comes from a laptop
+over ssh:
+
+```bash
+# on the rig
+git init ~/HIL_Interface
+
+# on the laptop, in the repo
+git push lunarteam@192.168.68.65:HIL_Interface Interface:refs/heads/laptop-sync
+
+# on the rig
+cd ~/HIL_Interface
+git checkout -b Interface laptop-sync && git branch -d laptop-sync
+python3 -m venv ~/HardwareInLoop/HIL_venv
+source ~/HardwareInLoop/HIL_venv/bin/activate
+pip install -r ~/HIL_Interface/interface_package/requirements.txt
+```
+
+Later updates go the same way, see [Updating the rig](#updating-the-rig).
+
+| Package | Version | Used by | Install from |
+| --- | --- | --- | --- |
+| `pyserial` | 3.5 | `drivers.rs485`, `drivers.vesc` | PyPI |
+| `crccheck` | 1.3.1 | `pyvesc` | PyPI |
+| `pyvesc` | GitHub commit `d2f2076` | `drivers.vesc` | GitHub, **not PyPI**: the PyPI 1.0.5 has no `VESC` class |
+| `vectornav` | 1.2.0 | `drivers.vn100` | VectorNav SDK download, **not on PyPI**, step 3 |
+| `grpcio`, `grpcio-tools` | 1.84.0 | every node, regenerating `grpc_gen/` | PyPI |
+| `numpy`, `numpy-quaternion` | 2.5.4, 2024.0.13 | `common`, `control`, `nodes` | PyPI |
+| `clarabel`, `scipy` | 0.11.1, 1.18.1 | `control.mass_balance` (the AMB MPC) | PyPI |
+| `control`, `proxsuite`, `pdaqp` | 0.10.2, 0.8.2, not pinned | `control.reaction_wheel` | PyPI |
+
+### 3. VectorNav SDK
+
+Download VectorNav SDK 1.2.0 from VectorNav's website, unzip it (for example
+to `~/vectornav-sdk-1-2-0`) and install its Python package into the venv:
+
+```bash
+pip install ~/vectornav-sdk-1-2-0/python
+```
+
+It builds a C++ extension, so it takes a while.
+
+### 4. Device names (udev rules)
+
+The code opens fixed names like `/dev/rs485` instead of `/dev/ttyUSB0`, because
+the `ttyUSB`/`ttyACM` numbers change every boot. The names come from udev rules
+in `/etc/udev/rules.d/`:
+
+| Rule file | Makes | Matches on |
+| --- | --- | --- |
+| `99-vn100.rules` | `/dev/vn100` | the VN-100's FTDI serial number |
+| `99-rs485.rules` | `/dev/rs485` | the RS485 adapter's FTDI serial number |
+| `99-vesc.rules` | `/dev/vesc_motor1` … `4` | the USB port each VESC is plugged into |
+
+Example rules:
+
+```
+SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="0403", ENV{ID_MODEL_ID}=="6015", ENV{ID_SERIAL_SHORT}=="<serial>", SYMLINK+="vn100", MODE="0666"
+SUBSYSTEM=="tty", ENV{ID_PATH}=="<usb path>", SYMLINK+="vesc_motor1", MODE="0666"
+```
+
+Find the serial number or USB path of a device with
+`udevadm info -q property -n /dev/ttyUSB0`. The VESC rules match the USB port,
+so **each VESC must stay in the same USB port**. Reload after editing:
+
+```bash
+sudo udevadm control --reload-rules && sudo udevadm trigger
+ls -l /dev/rs485 /dev/vn100 /dev/vesc_motor*
+```
+
+### 5. FTDI latency timer
+
+The VN-100 and the RS485 adapter are FTDI chips. By default Linux holds
+received bytes up to 16 ms before passing them on, which slows every reply on
+the bus. Set it to 1 ms on every FTDI adapter with this rule,
+`/etc/udev/rules.d/99-ftdi-latency.rules`:
+
+```
+ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"
+```
+
+```bash
+sudo udevadm control --reload-rules
+sudo udevadm trigger --action=add --subsystem-match=usb-serial
+sudo udevadm settle
+cat /sys/bus/usb-serial/devices/ttyUSB*/latency_timer   # all 1
+```
+
+### 6. Start the nodes at boot (systemd)
+
+The 3 nodes run as systemd services: they start at boot and start again 3 s
+after they stop. The units run the code from the repo with
+`PYTHONPATH=src`, so no `pip install -e` is needed on the rig.
+
+```bash
+cd ~/HIL_Interface/interface_package
+sudo cp systemd/hil-hardware.service systemd/hil-rw-control.service systemd/hil-amb-control.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hil-hardware hil-rw-control hil-amb-control
+```
+
+systemd stops the nodes with SIGINT, the Ctrl+C path that sets the wheels to
+0 A and stops the masses.
+
+To run the hardware node without the RS485 bus (no masses, yaw from the
+VN-100): `sudo systemctl edit hil-hardware`, add
+
+```
+[Service]
+Environment=HW_ARGS=--no-rs485
+```
+
+then `sudo systemctl restart hil-hardware`.
+
+## Laptop (UI only)
+
+The UI needs none of the hardware or control libraries. From
+`interface_package/`:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-ui.txt
+.venv/bin/pip install -e .
+.venv/bin/hil-ui --host 192.168.68.65
+```
+
+The laptop must be on the rig WiFi (192.168.68.x). Without the rig,
+`.venv/bin/python tests/test_ui.py --mock` opens the same window on fake
+hardware (this needs `requirements.txt` too).
+
+## Updating the rig
+
+The rig computer cannot pull from GitHub. Push the commit to it from the
+laptop over ssh, then fast-forward its branch:
+
+```bash
+# on the laptop, in the repo
+git push lunarteam@192.168.68.65:HIL_Interface Interface:refs/heads/laptop-sync
+
+# on the rig
+cd ~/HIL_Interface
+git status                       # must be clean, see below if it is not
+git merge --ff-only laptop-sync
+git branch -d laptop-sync
+sudo systemctl restart hil-hardware hil-rw-control hil-amb-control
+```
+
+If `git status` shows files changed by hand on the rig, check each one has no
+difference to the new commit (`git diff laptop-sync -- <file>`), then drop the
+local copy (`git checkout -- <file>`) before the merge. A file that does
+differ is work that is not in the repo yet: commit it first.
+
+If the update changed `systemd/*.service` or `requirements.txt`, also run
+step 6 (copy the units, `daemon-reload`) or step 2 (`pip install -r`) again
+before the restart.
+
+## Checking the install
+
+On the rig:
+
+```bash
+source ~/HardwareInLoop/HIL_venv/bin/activate
+cd ~/HIL_Interface/interface_package
+python -c "import serial, vectornav; from pyvesc import VESC; print('ok')"
+systemctl status hil-hardware hil-rw-control hil-amb-control   # all active (running)
+PYTHONPATH=src python tests/test_hardware.py --node            # pass / fail of the running node
+```
+
+On the laptop, the 3 lights in the top bar of `hil-ui` turn green.

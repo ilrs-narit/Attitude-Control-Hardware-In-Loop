@@ -17,5 +17,6 @@ pip install -r interface_package/requirements.txt
 pip install -e interface_package
 ```
 
-See each package's Readme for its extra setup (for example the VectorNav SDK and
+Full install and operating guides: [installation](interface_package/docs/installation.md),
+[usage](interface_package/docs/usage.md). See each package's Readme for its extra setup (for example the VectorNav SDK and
 udev rules for `interface_package`).

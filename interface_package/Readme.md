@@ -11,12 +11,21 @@ Python interface for the hardware-in-the-loop rig, installed as `hil_interface`:
 On top of the drivers, `hil_interface/nodes/hardware.py` reads the hardware and
 publishes it over gRPC at 200 Hz, like a ROS 2 node, see [Hardware node](#hardware-node).
 
+## Documentation
+
+| Doc | For |
+| --- | --- |
+| [docs/installation.md](docs/installation.md) | installing the rig computer and the laptop, udev rules, systemd, updating the rig |
+| [docs/usage.md](docs/usage.md) | running a session: the UI, AMB balancing, RW Hover, stopping, faults and what to do |
+| this Readme | developers: the drivers, the node APIs, tests, the client guide |
+
 ## Layout
 
 ```
 interface_package/
 ├── pyproject.toml              # pip install -e makes hil_interface importable
 ├── requirements.txt
+├── docs/                       # installation.md, usage.md
 ├── proto/hardware.proto        # gRPC messages and service of the hardware node
 ├── proto/rw_control.proto      # gRPC messages and service of the RW control node
 ├── proto/amb_control.proto     # gRPC messages and service of the AMB control node
@@ -47,92 +56,6 @@ interface_package/
 
 Imports go one way: `nodes` use `drivers` and `control`, `ui` uses only `grpc_gen`, so the
 laptop running the UI needs none of the hardware or control libraries.
-
-Tested on Ubuntu 24.04 with Python 3.12.
-
-## Requirements
-
-### System packages
-
-```bash
-sudo apt install python3-venv python3-tk git
-```
-
-`python3-tk` is only needed for the test UIs of the drivers (`--ui`).
-
-### Python packages
-
-| Package | Version | Used by | Install from |
-| --- | --- | --- | --- |
-| `pyserial` | 3.5 | `drivers.rs485`, `drivers.vesc` | PyPI |
-| `crccheck` | 1.3.1 | `pyvesc` | PyPI |
-| `pyvesc` | 1.0.5, GitHub commit `d2f2076` | `drivers.vesc` | GitHub, **not PyPI**: the PyPI 1.0.5 has no `VESC` class |
-| `vectornav` | 1.2.0 | `drivers.vn100` | VectorNav SDK download, **not on PyPI** |
-| `grpcio` | 1.84.0 | `nodes`, `ui` | PyPI |
-| `grpcio-tools` | 1.84.0 | regenerating `grpc_gen/` from the proto | PyPI |
-| `numpy`, `numpy-quaternion` | 2.5.4, 2024.0.13 | `common`, `control`, `nodes` | PyPI |
-| `clarabel`, `scipy` | 0.11.1, 1.18.1 | `control.mass_balance` (the MPC) | PyPI |
-| `control`, `proxsuite`, `pdaqp` | 0.10.2, 0.8.2, not pinned | `control.reaction_wheel` | PyPI |
-
-## Install
-
-1. Make the virtual environment in the repo root (all packages share it), install
-   the packages from `requirements.txt` and install `hil_interface` itself in editable mode (code changes apply without
-   reinstalling):
-
-   ```bash
-   cd HardwareInLoop
-   python3 -m venv HIL_venv
-   source HIL_venv/bin/activate
-   pip install -r interface_package/requirements.txt
-   pip install -e interface_package
-   ```
-
-2. Install the VectorNav SDK. Download VectorNav SDK 1.2.0 from VectorNav's
-   website, unzip it (for example to `~/vectornav-sdk-1-2-0`) and install its
-   Python package into the venv:
-
-   ```bash
-   pip install ~/vectornav-sdk-1-2-0/python
-   ```
-
-   This builds a C++ extension, so it takes a while. `pybind11` is pulled in
-   automatically.
-
-3. Check that everything imports:
-
-   ```bash
-   python -c "import serial, vectornav; from pyvesc import VESC; print('ok')"
-   ```
-
-## Device names (udev rules)
-
-The code opens fixed names like `/dev/rs485` instead of `/dev/ttyUSB0`, because
-the `ttyUSB`/`ttyACM` numbers change every boot. The names come from udev rules
-in `/etc/udev/rules.d/`:
-
-| Rule file | Makes | Matches on |
-| --- | --- | --- |
-| `99-vn100.rules` | `/dev/vn100` | the VN-100's FTDI serial number |
-| `99-rs485.rules` | `/dev/rs485` | the RS485 adapter's FTDI serial number |
-| `99-vesc.rules` | `/dev/vesc_motor1` … `4` | the USB port each VESC is plugged into |
-
-Example rules:
-
-```
-SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="0403", ENV{ID_MODEL_ID}=="6015", ENV{ID_SERIAL_SHORT}=="<serial>", SYMLINK+="vn100", MODE="0666"
-SUBSYSTEM=="tty", ENV{ID_PATH}=="<usb path>", SYMLINK+="vesc_motor1", MODE="0666"
-```
-
-On a new machine, find the serial number or USB path of a device with
-`udevadm info -q property -n /dev/ttyUSB0` and put it in the rule. The VESC rules
-match the USB port, so **each VESC must stay in the same USB port**. Reload
-after editing:
-
-```bash
-sudo udevadm control --reload-rules && sudo udevadm trigger
-ls -l /dev/rs485 /dev/vn100 /dev/vesc_motor*
-```
 
 ## Usage
 
@@ -224,7 +147,7 @@ bus thread, as fast as the bus allows          200 Hz timer, never waits for the
 - The 200 Hz timer (`timer_callback`) publishes the newest values. Between two
   bus readings the same value is published again. `MassDistance.header.stamp`
   is the time of the newest servo reading, so a repeated value keeps its age.
-- If the HWT101 has no new reading for `IMU_TIMEOUT` (0.1 s), the node stops
+- If the HWT101 has no new reading for `IMU_TIMEOUT` (0.5 s), the node stops
   instead of publishing old yaw. One bad reply is only skipped.
 - If the bus does not answer at start, the node fails at once.
 
@@ -373,7 +296,7 @@ address without a restart. A goal running on an old control node stops.
 One window, refreshed at 20 Hz, in the glass-cockpit color code: white for
 measured values, magenta for targets and setpoints, green for an engaged
 mode, cyan for what you type in, amber for caution, red for a fault. Fonts:
-Barlow and Barlow Condensed, bundled in `src/hil_interface/fonts/` (SIL Open
+Barlow and Barlow Condensed, bundled in `src/hil_interface/ui/fonts/` (SIL Open
 Font License).
 
 - **Top bar:** rig IP, the 3 ports, **Connect**, a light per node (green
@@ -460,29 +383,8 @@ python -m hil_interface.nodes.amb_control    # from interface_package/, the hard
 
 ### Start at boot (systemd)
 
-On the rig computer (LattePanda) the hardware node and the control nodes run
-as systemd services: they start at boot and start again 3 s after they stop.
-The unit files are in `systemd/`, they expect the repo at
-`~/HIL_Interface` and the venv at `~/HardwareInLoop/HIL_venv` of user
-`lunarteam`. Install once:
-
-```bash
-sudo cp systemd/hil-hardware.service systemd/hil-rw-control.service systemd/hil-amb-control.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now hil-hardware hil-rw-control hil-amb-control
-```
-
-```bash
-systemctl status hil-hardware hil-rw-control hil-amb-control   # running?
-journalctl -u hil-hardware -u hil-rw-control -u hil-amb-control -f
-sudo systemctl restart hil-hardware                   # after a code update
-sudo systemctl stop hil-amb-control hil-rw-control hil-hardware   # to run a node by hand
-```
-
-To run the hardware node without the RS485 bus: `sudo systemctl edit
-hil-hardware`, add `[Service]` and `Environment=HW_ARGS=--no-rs485`, then
-restart it. systemd stops the
-nodes with SIGINT, the Ctrl+C path that sets the wheels to 0 A and stops the masses.
+On the rig the 3 nodes run as systemd services, see
+[docs/installation.md](docs/installation.md#6-start-the-nodes-at-boot-systemd).
 
 ### Changing the proto
 
@@ -519,7 +421,7 @@ hardware, nothing moves. `test_hardware.py` runs the real node and gRPC
 server on fake drivers:
 
 ```bash
-python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs485.py tests/test_common.py tests/test_hardware.py tests/test_rw_control.py tests/test_amb_control.py tests/test_ui.py
+python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs485.py tests/test_common.py tests/test_hardware.py tests/test_rw_control.py tests/test_amb_control.py tests/test_mass_balance.py tests/test_ui.py
 ```
 
 Tests and UIs on the real hardware (the `test_hardware.py` ones need the
@@ -566,32 +468,8 @@ python tools/bench_timing.py --csv bench.csv   # also save every sample
 The sleep test with `SCHED_FIFO` needs root or `CAP_SYS_NICE`, without it that
 part is skipped.
 
-### FTDI latency timer
-
-The VN-100 and the RS485 adapter are FTDI chips. By default the Linux driver
-holds received bytes up to 16 ms before passing them on, which slows every
-reply on the bus. The benchmark prints the value for each port. Set it to 1 ms:
-
-```bash
-echo 1 | sudo tee /sys/bus/usb-serial/devices/ttyUSB0/latency_timer   # until reboot
-```
-
-To keep it after a reboot, install the rule `~/99-ftdi-latency.rules`.
-It sets 1 ms on every FTDI adapter when it is plugged in (the timer belongs to
-the usb-serial device, not the tty, so it cannot go in the tty rules above).
-On a new machine, make `~/99-ftdi-latency.rules` with this line:
-
-```
-ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"
-```
-
-```bash
-sudo cp ~/99-ftdi-latency.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-sudo udevadm trigger --action=add --subsystem-match=usb-serial
-sudo udevadm settle                                       # wait until udev applied it
-cat /sys/bus/usb-serial/devices/ttyUSB*/latency_timer   # all 1
-```
+The FTDI latency timer must be 1 ms for the bus timings above, see
+[docs/installation.md](docs/installation.md#5-ftdi-latency-timer).
 
 ## Client guide
 

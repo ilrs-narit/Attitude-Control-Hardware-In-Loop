@@ -1,6 +1,6 @@
 # RW control node on the rig computer (LattePanda), starts at boot. It
 # reconnects to the hardware node by itself, so either can start first.
-# Install: see Readme.md, "Start at boot (systemd)"
+# Install: see docs/installation.md
 [Unit]
 Description=HIL rig RW control node (gRPC port 50052)
 After=network.target hil-hardware.service

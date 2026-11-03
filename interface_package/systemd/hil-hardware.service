@@ -1,5 +1,5 @@
 # Hardware node on the rig computer (LattePanda), starts at boot.
-# Install: see Readme.md, "Start at boot (systemd)"
+# Install: see docs/installation.md
 [Unit]
 Description=HIL rig hardware node (gRPC port 50051)
 After=network.target

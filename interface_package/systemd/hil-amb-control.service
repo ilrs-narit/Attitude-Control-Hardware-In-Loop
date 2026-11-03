@@ -1,7 +1,7 @@
 # AMB (automatic mass balancing) control node on the rig computer (LattePanda),
 # starts at boot. It reconnects to the hardware node by itself, so either can
 # start first.
-# Install: see Readme.md, "Start at boot (systemd)"
+# Install: see docs/installation.md
 [Unit]
 Description=HIL rig AMB control node (gRPC port 50053)
 After=network.target hil-hardware.service
