@@ -1,0 +1,167 @@
+import json
+import math
+import os
+import unittest
+
+import numpy as np
+
+from hil_interface import mass_balance_control as mb
+
+FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "ctrl_mpc.json")
+D0S = (0.02, 0.2, 0.45)
+
+
+class TestModel(unittest.TestCase):
+    def test_linearization_at_default(self):
+        a, e = mb.mpc_linearize([0.2] * 4, 0.0)
+        self.assertAlmostEqual(e[2, 0], 0.4691696314, places=6)
+        self.assertAlmostEqual(a[0, 2], 1.0)
+        self.assertAlmostEqual(a[1, 3], 1.0)
+        self.assertAlmostEqual(a[2, 0], 0.0, places=9)  # A_base + 4 * 0.2 * A_d ~ 0
+
+    def test_11_state_shape(self):
+        m = mb.mpc_model([0.2] * 4)
+        self.assertEqual((m["ad"].shape, m["bd"].shape, m["gd"].shape), ((11, 11), (11, 4), (11, 2)))
+        self.assertAlmostEqual(m["ad"][7, 7], 0.2)
+        self.assertAlmostEqual(m["bd"][7, 0], 0.8)
+
+    def test_matches_model_init_fixture(self):
+        """The fixture is a real ModelInit_PostBalance run (alpha 0.1, Pf 5 Q). Its d_op
+        is not saved: A_op depends on d through 3 combinations, solved from its entries
+        like the Rust test, then every entry is checked."""
+        with open(FIXTURE) as f:
+            fx = json.load(f)
+        ad = np.array(fx["Ad_op"])
+        self.assertAlmostEqual(fx["alpha"], mb.PRESET_POST_BALANCE["alpha"])
+        r0z = mb.PRESET_POST_BALANCE["r0z"]
+        sum_d = (ad[2, 0] - mb._A_BASE[2, 0] - r0z * mb._A_R0Z[2, 0]) / mb._A_D[0, 2, 0]
+        c = abs(mb._A_D[0, 4, 0])
+        d34 = (sum_d + ad[4, 0] / c) / 2  # d3 + d4
+        d12 = (sum_d - ad[4, 0] / c) / 2
+        t = ad[4, 1] / c / 2
+        d_op = [d12 / 2 - t, d12 / 2 + t, d34 / 2, d34 / 2]
+        m = mb.mpc_model(d_op, post_balance=True)
+        # the fixture's Q11, R and Pf11 are other weights than the hardcoded ones of the
+        # Rust (and so of this port), they are not compared
+        for key, name in (("ad", "Ad_op"), ("bd", "Bd_op"), ("gd", "Gd_op")):
+            np.testing.assert_allclose(m[key], np.array(fx[name]), atol=1e-8, err_msg=name)
+        self.assertEqual(m["n"], fx["N_mpc"])
+
+    def test_bad_weights(self):
+        for w in ({"r": 0.0}, {"q": (1, 2, 3)}, {"qd": -1.0}, {"du_max": float("nan")}):
+            with self.assertRaises(ValueError):
+                mb.MassBalanceMPC([0.2] * 4, weights=w)
+        mb.MassBalanceMPC([0.2] * 4, post_balance=True, weights={"r": 0.0})  # ignored there
+
+    def test_defaults_are_the_rig_ones(self):
+        m = mb.mpc_model([0.2] * 4)
+        np.testing.assert_allclose(np.diag(m["q"]), [50, 50, 25, 25, 50, 0.3, 0.3, 5, 5, 5, 5])
+        self.assertEqual((m["du_max"], m["d_track_tol"]), (0.010, 0.030))
+        np.testing.assert_allclose(m["pf"], m["q"] * 0.3)
+
+
+class TestBatchAndQP(unittest.TestCase):
+    def test_horizon_1(self):
+        ad, bd, gd = np.eye(2), np.array([[1.0], [0.0]]), np.zeros((2, 1))
+        x0 = np.array([1.0, 2.0])
+        m = mb.batch_mats(ad, bd, gd, 1, x0, np.zeros(1), np.array([0.5]))
+        np.testing.assert_array_equal(m["gamma"], bd)
+        np.testing.assert_array_equal(m["x_free"], x0)
+        self.assertEqual((m["d"][0, 0], m["d0"][0]), (1.0, 0.5))
+
+    def test_difference_operator(self):
+        m = mb.batch_mats(np.eye(1), np.eye(1), np.zeros((1, 1)), 3, np.zeros(1), np.zeros(1), np.zeros(1))
+        np.testing.assert_array_equal(m["d"], [[1, 0, 0], [-1, 1, 0], [0, -1, 1]])
+
+    @staticmethod
+    def _scalar(q, r, x0, horizon, lo, hi):
+        model = dict(ad=np.eye(1), bd=np.eye(1), gd=np.zeros((1, 0)), q=np.array([[q]]),
+                     r=np.array([[r]]), pf=np.array([[q]]), n=horizon)
+        return mb.solve_qp(model, np.array([x0]), np.zeros(0), np.zeros(1), np.array([lo]), np.array([hi]))
+
+    def test_tracking_pushes_state_to_zero(self):
+        u0, ok = self._scalar(100.0, 0.01, 1.0, 3, -10.0, 10.0)
+        self.assertTrue(ok)
+        self.assertLess(u0[0], -0.5)
+
+    def test_box_bounds(self):
+        u0, ok = self._scalar(100.0, 0.001, 10.0, 2, -1.0, 1.0)
+        self.assertTrue(ok)
+        self.assertTrue(-1.0 - 1e-6 <= u0[0] <= 1.0 + 1e-6)
+
+
+def run(mpc, steps, rates_and_angles):
+    """Closed loop where the masses reach each target; returns the targets of every step"""
+    out = []
+    d = mpc.d_cmd.copy()
+    for _ in range(steps):
+        d, _ = mpc.step(d, rates_and_angles)
+        out.append(d)
+    return np.array(out)
+
+
+class TestLoop(unittest.TestCase):
+    def test_both_presets_solve(self):
+        for post in (False, True):
+            for d0 in D0S:
+                with self.subTest(post_balance=post, d0=d0):
+                    mpc = mb.MassBalanceMPC([d0] * 4, post_balance=post)
+                    tilt = [math.radians(2), math.radians(-1), 0, 0, 0]
+                    targets, solved = mpc.step([d0] * 4, tilt)
+                    self.assertTrue(solved)
+                    self.assertEqual((mpc.exitflag, mpc.cycle), (1, 1))
+                    self.assertTrue(np.all(np.isfinite(targets)))
+
+    def test_keep_z_rate_and_rail(self):
+        for post in (False, True):
+            for d0 in D0S:
+                with self.subTest(post_balance=post, d0=d0):
+                    mpc = mb.MassBalanceMPC([d0] * 4, post_balance=post)
+                    tilt = [math.radians(5), math.radians(3), 0, 0, 0]
+                    t = run(mpc, 6, tilt)
+                    self.assertEqual(mpc.exitflag, 1)
+                    np.testing.assert_allclose(t.sum(axis=1), 4 * d0, atol=1e-4)
+                    steps = np.abs(np.diff(np.vstack([[d0] * 4, t]), axis=0))
+                    self.assertTrue(np.all(steps <= mpc.model["du_max"] + 1e-6))
+                    self.assertTrue(np.all(t >= mb.D_MIN - 1e-9) and np.all(t <= mb.D_MAX + 1e-9))
+
+    def test_tracking_gate_holds_targets(self):
+        mpc = mb.MassBalanceMPC([0.2] * 4)
+        targets, solved = mpc.step([0.2] * 4, [0.05, 0, 0, 0, 0])
+        far = targets + [0.0, 0.0, 0.0, mpc.model["d_track_tol"] + 0.01]
+        held, solved = mpc.step(far, [0.05, 0, 0, 0, 0])
+        np.testing.assert_array_equal(held, targets)
+        self.assertFalse(solved)
+        self.assertEqual((mpc.exitflag, mpc.cycle), (-99, 2))
+        _, solved = mpc.step(targets, [0.05, 0, 0, 0, 0])  # back in the band
+        self.assertTrue(solved)
+
+    def test_d_start_is_saturated(self):
+        mpc = mb.MassBalanceMPC([0.0, 0.2, 0.6, 0.2])
+        np.testing.assert_allclose(mpc.d_cmd, [mb.D_MIN, 0.2, mb.D_MAX, 0.2])
+
+    def test_diverged_estimate_is_thrown_away(self):
+        mpc = mb.MassBalanceMPC([0.2] * 4)
+        mpc.step([0.2] * 4, [0, 0, 0, 0, 0])
+        before = mpc.x_est.copy()
+        mpc.step(mpc.d_cmd, [math.radians(60), 0, 0, 0, 0])
+        np.testing.assert_array_equal(mpc.x_est, before)
+
+    def test_tilt_is_pushed_against(self):
+        # roll acceleration from the masses is E_op[2] . d, pitch E_op[3] . d
+        for post in (False, True):
+            for axis in (0, 1):
+                for sign in (1, -1):
+                    with self.subTest(post_balance=post, axis=axis, sign=sign):
+                        mpc = mb.MassBalanceMPC([0.2] * 4, post_balance=post)
+                        y = [0.0] * 5
+                        y[axis] = sign * math.radians(3)
+                        t, solved = mpc.step([0.2] * 4, y)
+                        self.assertTrue(solved)
+                        torque = mb._E_OP[2 + axis] @ (t - 0.2)
+                        self.assertLess(sign * torque, 0)
+                        self.assertGreater(abs(torque), 1e-5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -23,8 +23,6 @@ from tests.test_hardware_node import start_mock_node  # isort: skip
 from tests.test_rw_control_node import HOVER, RWNodeTestBase  # isort: skip
 from tests.test_amb_control_node import AMBNodeTestBase  # isort: skip
 
-from unittest import mock
-
 from hil_interface import amb_control_node, rw_control_node
 from hil_interface.grpc_gen import amb_control_pb2, amb_control_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
 from hil_interface.ui_node import AMBClient, RWClient, UINode
@@ -118,7 +116,7 @@ class TestAMBClient(AMBNodeTestBase):
         self.assertEqual(self.client.snapshot()[0].state, amb_control_pb2.AMB_STOP)
 
     def test_refusal_shows_in_the_snapshot(self):
-        self.vn.angles[0] = 0.5  # tilt past the limit
+        self.vn.angles[0] = 0.9  # tilt past the limit
         time.sleep(0.1)
         self.client.execute(amb_control_pb2.AMBGoal())
         deadline = time.time() + 2.0
@@ -144,8 +142,6 @@ def serve(servicer_adder, servicer):
 def run_mock():
     """The window on the hardware node and the control nodes, all on the fake drivers"""
     hw_node, hw_server, hw_host = start_mock_node()
-    # the fake rig sways up to 0.2 rad, past the AMB tilt limit for the real rig
-    mock.patch.object(amb_control_node, "MAX_TILT", math.radians(30)).start()
     rw_node = rw_control_node.RWControlNode(hw_host)
     amb_node = amb_control_node.AMBControlNode(hw_host)
     rw_server, rw_host = serve(rw_control_pb2_grpc.add_RWControlServiceServicer_to_server,

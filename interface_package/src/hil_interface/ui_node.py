@@ -54,6 +54,9 @@ MAX_TORQUE_NM = 0.05  # per wheel, rw_control_node.MAX_TORQUE_NM
 MANUAL_TORQUE_NM = 0.05  # default of each wheel in the Manual torque box
 COMMAND_TIMEOUT = 2.0  # s for one unary command
 STATUS_STALE = 0.5  # s without a goal status while a goal runs before the window says so
+# deg, the VN-100 roll, pitch with the platform balanced by hand on the rig
+# (2026-11-02): the default AMB setpoint, the sensor is not mounted exactly level
+AMB_LEVEL_DEG = (0.41, 0.30)
 
 # per topic: the stub method name and its request message
 TOPICS = {
@@ -449,7 +452,7 @@ class UINode:
         goal_box = W.QGroupBox("Reaction wheel goal")
         goal = W.QGridLayout(goal_box)
         goal.setVerticalSpacing(8)
-        self.hover_button = button("Hover   (0, 0, 0)", self.on_hover, "primary")
+        self.hover_button = button("Hover   (0, 0, yaw now)", self.on_hover, "primary")
         goal.addWidget(self.hover_button, 0, 0, 1, 3)
         self.setpoint_spins = []
         for column, name in enumerate(("Roll", "Pitch", "Yaw")):
@@ -519,20 +522,32 @@ class UINode:
         amb_box = W.QGroupBox("Mass balancing goal")
         amb_goal = W.QGridLayout(amb_box)
         self.amb_spins = []
-        for column, name in enumerate(("Roll", "Pitch")):
+        for column, (name, level) in enumerate(zip(("Roll", "Pitch"), AMB_LEVEL_DEG)):
             amb_goal.addWidget(label(f"{name} (deg)", "muted"), 0, column)
-            widget = spin(-5.0, 5.0, 0.0, decimals=1, width=70)
+            widget = spin(-5.0, 5.0, level, decimals=2, step=0.05, width=70)
             amb_goal.addWidget(widget, 1, column)
             self.amb_spins.append(widget)
+        amb_goal.addWidget(button("Use current", self.on_use_attitude), 1, 2)
+        # the run modes of the mass-balance app, MPC is its default
+        self.amb_mpc = W.QRadioButton("MPC")
+        self.amb_mpc.setChecked(True)
+        self.amb_lqi = W.QRadioButton("LQI")
+        self.amb_post_balance = W.QCheckBox("XY pre-balanced")
+        self.amb_post_balance.setToolTip("MPC: the ModelInit_PostBalance preset of the app")
+        self.amb_lqi.toggled.connect(lambda lqi: self.amb_post_balance.setEnabled(not lqi))
+        mode_row = W.QHBoxLayout()
+        for widget in (self.amb_mpc, self.amb_lqi, self.amb_post_balance):
+            mode_row.addWidget(widget)
+        amb_goal.addLayout(mode_row, 5, 0, 1, 3)
         self.balance_button = button("Balance", self.on_balance, "primary")
-        amb_goal.addWidget(self.balance_button, 2, 0, 1, 2)
-        amb_goal.addWidget(button("AMB Stop", self.on_amb_stop, "danger"), 3, 0, 1, 2)
-        amb_goal.addWidget(label("a mass under 0.05 m: all 4 go to 0.20 m first,\n"
-                                 "then one LQI step per 3.25 s", "muted"), 4, 0, 1, 2)
+        amb_goal.addWidget(self.balance_button, 2, 0, 1, 3)
+        amb_goal.addWidget(button("AMB Stop", self.on_amb_stop, "danger"), 3, 0, 1, 3)
+        amb_goal.addWidget(label("a mass near 0: all 4 go to 0.20 m first, then\n"
+                                 "one step per 2 s (MPC) or 3.25 s (LQI)", "muted"), 4, 0, 1, 3)
         left.addWidget(amb_box)
         amb_status_box, amb_chip, self.amb_status_labels = status_box("AMB status", (
             ("Step", "cycle"), ("Tracking", "tracking"), ("Estimate deg", "estimate"), ("Targets m", "targets"),
-            ("Reason", "reason"), ("Stream", "stream")))
+            ("Still moving", "busy"), ("Reason", "reason"), ("Stream", "stream")))
         left.addWidget(amb_status_box)
         left.addStretch(1)
         self.chips = {"rw": rw_chip, "amb": amb_chip}
@@ -548,7 +563,9 @@ class UINode:
                         ("RW1", "RW2", "RW3", "RW4"), "rpm", min_span=100.0),
             "torque": Plot(pg, graphs.addPlot(row=2, col=0), "Body torque, RW control",
                            ("x", "y", "z"), "mNm", min_span=2.0),
-            "masses": Plot(pg, graphs.addPlot(row=3, col=0), "Mass position  (dashed: AMB target)",
+            "wheel_torque": Plot(pg, graphs.addPlot(row=3, col=0), "Wheel torque, measured (Km x motor current)",
+                                 ("RW1", "RW2", "RW3", "RW4"), "mNm", min_span=2.0),
+            "masses": Plot(pg, graphs.addPlot(row=4, col=0), "Mass position  (dashed: AMB target)",
                            ("M1", "M2", "M3", "M4"), "m", min_span=0.01, setpoints=True),
         }
         self.plots["masses"].item.setLabel("bottom", "s")
@@ -581,19 +598,19 @@ class UINode:
 
         wheels_box = W.QGroupBox("Reaction wheels (#9)")
         wheels = W.QGridLayout(wheels_box)
-        for column, head in enumerate(("", "rpm", "W", "V")):
+        for column, head in enumerate(("", "rpm", "mNm", "W", "V")):
             wheels.addWidget(label(head, "muted", right), 0, column)
         self.wheel_labels = []
         for k in range(4):
             dot = label(f"● RW{k + 1}")
             dot.setStyleSheet(f"color: {SERIES[k]}; font-weight: 600;")
             wheels.addWidget(dot, k + 1, 0)
-            row = [label("---", "value", right) for _ in range(3)]
+            row = [label("---", "value", right) for _ in range(4)]
             for column, widget in enumerate(row, 1):
                 wheels.addWidget(widget, k + 1, column)
             self.wheel_labels.append(row)
         self.rw_stream = label("connecting", "muted")
-        wheels.addWidget(self.rw_stream, 5, 0, 1, 4)
+        wheels.addWidget(self.rw_stream, 5, 0, 1, 5)
         tele_layout.addWidget(wheels_box)
         tele_layout.addStretch(1)
         tabs.addTab(tele, "Telemetry")
@@ -793,17 +810,35 @@ class UINode:
         self.mode_buttons[mode].setChecked(True)
         self._show_mode()
 
+    def on_use_attitude(self):
+        """The roll, pitch of now as the AMB setpoint"""
+        with self.lock:
+            att = self.latest["attitude"]
+        if att is None:
+            self.status.showMessage("Use current: no attitude yet")
+            return
+        for widget, angle in zip(self.amb_spins, (att[1].roll, att[1].pitch)):
+            widget.setValue(math.degrees(angle))
+        self.status.showMessage("AMB setpoint = the roll, pitch of now")
+
     def on_balance(self):
         roll, pitch = (math.radians(widget.value()) for widget in self.amb_spins)
-        self.amb.execute(amb_control_pb2.AMBGoal(roll=roll, pitch=pitch))
-        self.status.showMessage("AMB Balance sent")
+        lqi = self.amb_lqi.isChecked()
+        self.amb.execute(amb_control_pb2.AMBGoal(
+            roll=roll, pitch=pitch, controller=amb_control_pb2.AMB_LQI if lqi else amb_control_pb2.AMB_MPC,
+            post_balance=not lqi and self.amb_post_balance.isChecked(),
+        ))
+        self.status.showMessage(f"AMB Balance sent, {'LQI' if lqi else 'MPC'}")
 
     def on_amb_stop(self):
         self._in_thread("AMB Stop", self.amb.stop)
 
     def on_hover(self):
         self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER))
-        self.setpoint_deg = (0.0, 0.0, 0.0)
+        with self.lock:
+            att = self.latest["attitude"]
+        # the node holds the yaw it has when the goal starts, about this one
+        self.setpoint_deg = (0.0, 0.0, math.nan if att is None else math.degrees(att[1].yaw))
         self.status.showMessage("RW Hover sent")
 
     def on_moveto(self):
@@ -881,11 +916,13 @@ class UINode:
         status, running = self._show_goal("amb", self.amb, lambda state: amb_control_pb2.AMBState.Name(
             state).removeprefix("AMB_"), labels)
         if status is not None:
-            labels["cycle"].setText("centering at 0.20 m" if status.centering else str(status.cycle))
+            controller = amb_control_pb2.AMBController.Name(status.controller).removeprefix("AMB_")
+            labels["cycle"].setText("centering at 0.20 m" if status.centering else f"{controller} {status.cycle}")
             labels["tracking"].setText("yes" if status.tracking else "no, holding targets")
             labels["tracking"].setStyleSheet("" if status.tracking else f"color: {ORANGE};")
             labels["estimate"].setText(f"{math.degrees(status.roll_est):+.2f} {math.degrees(status.pitch_est):+.2f}")
             labels["targets"].setText(" ".join(f"{d:.3f}" for d in status.targets) or "-")
+            labels["busy"].setText(" ".join(f"M{k}" for k in status.busy) or "-")
         return status, running
 
     def _show_rw(self):
@@ -908,6 +945,8 @@ class UINode:
                                     tuple(math.degrees(getattr(att[1], f)) for f in ("roll", "pitch", "yaw")))
                                    + setpoint)
         self.plots["rpm"].add((math.nan,) * 4 if tele is None else tuple(m.rpm for m in tele[1].motors))
+        self.plots["wheel_torque"].add((math.nan,) * 4 if tele is None else
+                                       tuple(1000 * m.torque for m in tele[1].motors))
         self.plots["torque"].add((math.nan,) * 3 if status is None else
                                  tuple(1000 * t for t in (status.torque_x, status.torque_y, status.torque_z)))
         targets = tuple(amb_status.targets) if amb_running and len(amb_status.targets) == 4 else (math.nan,) * 4
@@ -936,7 +975,8 @@ class UINode:
         if latest["rwtele"] is not None:
             msg = latest["rwtele"][1]
             for motor, row in zip(msg.motors, self.wheel_labels):
-                for widget, value, spec in zip(row, (motor.rpm, motor.power, motor.vin), (".0f", ".2f", ".2f")):
+                for widget, value, spec in zip(row, (motor.rpm, 1000 * motor.torque, motor.power, motor.vin),
+                                               (".0f", "+.1f", ".2f", ".2f")):
                     widget.setText(self._fmt(value, spec))
         self.rw_stream.setText(self._stream_text("rwtele", latest["rwtele"], errors["rwtele"])
                                if latest["rwtele"] else errors["rwtele"] or "connecting")

@@ -76,8 +76,8 @@ class TestController(unittest.TestCase):
 
 
 class AMBNodeTestBase(unittest.TestCase):
-    """Hardware node on fake drivers + AMB node + its gRPC server, one LQI
-    step per 0.3 s instead of 3.25"""
+    """Hardware node on fake drivers + AMB node + its gRPC server, one
+    controller step per 0.3 s instead of 2 (MPC) or 3.25 (LQI)"""
 
     def setUp(self):
         self.vn, self.rs, self.rw = FakeVN(), FakeRS(), FakeRW()
@@ -87,7 +87,8 @@ class AMBNodeTestBase(unittest.TestCase):
             patcher = mock.patch.object(hardware_node, name, return_value=fake)
             patcher.start()
             self.addCleanup(patcher.stop)
-        for patcher in (mock.patch("builtins.print"), mock.patch.object(amb_control_node, "PLANT_T", 0.3)):
+        for patcher in (mock.patch("builtins.print"), mock.patch.object(amb_control_node, "PLANT_T", 0.3),
+                        mock.patch.object(amb_control_node, "PLANT_T_MPC", 0.3)):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -154,7 +155,7 @@ class TestGoals(AMBNodeTestBase):
         self.assertTrue(all(mbc.D_MIN <= move[2] <= mbc.D_MAX for move in moves))
 
     def test_mass_near_zero_centers_all_4_first(self):
-        self.rs.positions[1] = 0.01
+        self.rs.positions[1] = 0.005
         time.sleep(0.1)
         stream = self.stub.Execute(BALANCE, timeout=5.0)
         next(stream)
@@ -165,7 +166,7 @@ class TestGoals(AMBNodeTestBase):
         self.assertFalse(status.centering)
 
     def test_centering_that_never_gets_there_stops(self):
-        self.rs.positions[1] = 0.01
+        self.rs.positions[1] = 0.005
         time.sleep(0.1)
         with mock.patch.object(amb_control_node, "CENTER_TIMEOUT", 0.3), \
                 mock.patch.object(self.rs, "servo_move_abs_axis"):  # the masses do not move
@@ -175,6 +176,46 @@ class TestGoals(AMBNodeTestBase):
         self.assertIn("did not reach 0.2 m", status.reason)
         self.assertEqual(status.cycle, 0)
         self.assertEqual({move[1] for move in self.stops_sent()}, {1, 2, 3, 4})
+
+    def test_mpc_by_default_lqi_when_asked(self):
+        for goal, controller in ((BALANCE, amb_control_pb2.AMB_MPC),
+                                 (amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI), amb_control_pb2.AMB_LQI)):
+            with self.subTest(controller=controller):
+                stream = self.stub.Execute(goal, timeout=5.0)
+                status = self.until(stream, lambda s: s.cycle >= 1)
+                stream.cancel()
+                self.assertEqual(status.controller, controller)
+                self.assertEqual(len(status.targets), 4)
+
+    def test_lqi_needs_more_room_to_start_than_mpc(self):
+        self.rs.positions[0] = 0.03  # over the MPC 0.01 m, under the LQI 0.05 m
+        time.sleep(0.1)
+        stream = self.stub.Execute(BALANCE, timeout=5.0)
+        self.assertFalse(next(stream).centering)
+        stream.cancel()
+        time.sleep(0.2)
+        sent = len(self.rs.moves)
+        stream = self.stub.Execute(amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI), timeout=5.0)
+        next(stream)
+        stream.cancel()
+        self.assertEqual(self.rs.moves[sent:sent + 4], [("abs", i, mbc.D0_CENTER, 2880, 64) for i in (1, 2, 3, 4)])
+
+    def test_positive_roll_moves_masses_1_and_4_out(self):
+        # on the rig masses 1 and 4 out lowered the VN-100 roll, see ROLL_SIGN
+        self.vn.angles = [0.05, 0.0, 0.0]
+        self.vn.rates = [0.0, 0.0, 0.0]
+        time.sleep(0.1)
+        stream = self.stub.Execute(amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI, roll=0.0),
+                                   timeout=5.0)
+        status = self.until(stream, lambda s: s.cycle >= 1)
+        stream.cancel()
+        d1, d2, d3, d4 = status.targets
+        self.assertGreater(d1, d2)
+        self.assertGreater(d4, d3)
+        self.assertGreater(status.roll_est, 0)  # shown in the attitude stream frame
+
+    def test_unknown_controller_is_refused(self):
+        self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, amb_control_pb2.AMBGoal(controller=7))
 
     def test_setpoint_past_the_tilt_limit_is_refused(self):
         self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, amb_control_pb2.AMBGoal(roll=1.0))
@@ -188,6 +229,27 @@ class TestGoals(AMBNodeTestBase):
         self.assertEqual(self.node.state, amb_control_pb2.AMB_STOP)
         self.assertEqual(self.node.reason, "goal stream closed")
         self.assertEqual({move[1] for move in self.stops_sent()}, {1, 2, 3, 4})
+
+    def test_mass_still_moving_keeps_its_target_and_the_goal_runs(self):
+        stream = self.stub.Execute(BALANCE, timeout=5.0)
+        self.until(stream, lambda s: s.cycle >= 1)
+        self.rs.move_refusals = 1  # the next move: servo 1 is still moving
+        status = self.until(stream, lambda s: s.cycle >= 2)
+        self.assertEqual(list(status.busy), [1])
+        self.assertEqual(status.state, amb_control_pb2.AMB_BALANCE)
+        status = self.until(stream, lambda s: s.cycle >= 3)
+        stream.cancel()
+        self.assertEqual(list(status.busy), [])
+
+    def test_servo_reply_lost_once_keeps_the_goal_running(self):
+        stream = self.stub.Execute(BALANCE, timeout=5.0)
+        self.until(stream, lambda s: s.cycle >= 1)
+        self.rs.move_fails = 1  # the next move gets no answer
+        status = self.until(stream, lambda s: s.cycle >= 2)
+        self.assertEqual(list(status.busy), [1])
+        status = self.until(stream, lambda s: s.cycle >= 3)
+        stream.cancel()
+        self.assertEqual(status.state, amb_control_pb2.AMB_BALANCE)
 
     def test_stop_command_stops_once_then_nothing(self):
         stream = self.stub.Execute(BALANCE, timeout=5.0)
@@ -210,16 +272,26 @@ class TestFaults(AMBNodeTestBase):
         self.assertEqual({move[1] for move in self.stops_sent()}, {1, 2, 3, 4})
 
     def test_tilt_past_the_limit(self):
-        self.assert_fault_stops(lambda: self.vn.angles.__setitem__(0, 0.5), "tilt")
+        self.assert_fault_stops(lambda: self.vn.angles.__setitem__(0, 0.9), "tilt")
 
     def test_servo_not_answering(self):
         self.assert_fault_stops(lambda: self.rs.answers.__setitem__(2, False), "mass 3: servo did not answer")
+
+    def test_one_missed_servo_read_does_not_stop(self):
+        stream = self.stub.Execute(BALANCE, timeout=5.0)
+        self.until(stream, lambda s: s.cycle >= 1)
+        self.rs.answers[2] = False
+        time.sleep(0.15)
+        self.rs.answers[2] = True
+        status = self.until(stream, lambda s: s.cycle >= 3)
+        stream.cancel()
+        self.assertEqual(status.state, amb_control_pb2.AMB_BALANCE)
 
     def test_mass_off_the_rail(self):
         self.assert_fault_stops(lambda: self.rs.positions.__setitem__(0, 0.6), "mass 1 at 0.600 m")
 
     def test_goal_refused_while_a_fault_is_there(self):
-        self.vn.angles[1] = -0.5
+        self.vn.angles[1] = -0.9
         time.sleep(0.1)
         self.assertIn("tilt", self.assert_refused(grpc.StatusCode.FAILED_PRECONDITION))
 

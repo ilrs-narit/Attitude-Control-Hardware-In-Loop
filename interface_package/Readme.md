@@ -275,6 +275,8 @@ absolute stop to each servo: 2 bus transactions per servo, all 4 in one turn.
   sends it at the start of its next turn, so it never mixes with an IMU read.
   Commands are sent in the order they arrive.
 - A servo that does not answer gives `UNAVAILABLE`, the node keeps running.
+  A servo refuses a move or home while it is still moving to its last target:
+  that gives `FAILED_PRECONDITION`, send it again once the mass stopped.
   `MassGoHome` sends all 4 in one bus turn. If one servo does not answer, the
   others still go home, and the error names the servo that did not answer. If the bus thread does not take the command in `COMMAND_TIMEOUT` (0.5 s)
   it is dropped, never sent late, and the call gives `UNAVAILABLE`.
@@ -359,12 +361,16 @@ One window, dark theme, refreshed at 20 Hz:
 - **Top bar:** rig IP, the 3 ports, **Connect**, a light per node (green
   connected, orange connecting, red no answer) and **STOP ALL**.
 - **Left, mode:** Idle, RW or AMB. Leaving RW or AMB mode sends its Stop first.
-- **Left in Idle and RW mode, RW control (#5, #6):** **Hover** and **Moveto**
-  (roll, pitch, yaw in deg) only work in RW mode. **RW Stop**, the status of
+- **Left in Idle and RW mode, RW control (#5, #6):** **Hover** (roll, pitch
+  0, holds the yaw it has when pressed) and **Moveto** (roll, pitch, yaw in
+  deg) only work in RW mode. The PD uses wheels 1, 3, 4 (`WHEELS` in
+  `rw_control_node.py`): wheel 2 does not turn on the rig. **RW Stop**, the status of
   the running goal (state in color, holding, goal, body torque, the reason of
   a Stop, red for a fault) and **Set gains** for the PD gains (`SetPDGains`).
 - **Left in AMB mode, mass balancing:** **Balance** with the roll and pitch to
-  hold (deg), **AMB Stop**, and the status: centering or the LQI step, tracking, the Kalman
+  hold (deg, default the level reading of the rig, **Use current** takes the
+  roll, pitch of now), MPC or LQI, **XY pre-balanced**, **AMB Stop**, and the
+  status: centering or the controller and its step, tracking, the Kalman
   estimate, the 4 mass targets and the reason of a Stop.
 - **Center, graphs of the last 10 s:** attitude with the goal setpoint
   dashed, wheel rpm, the body torque of the RW control node, and the mass
@@ -387,26 +393,39 @@ hardware node stops, its streams retry once a second.
 ### AMB control node
 
 `amb_control_node.py` (port 50053, `proto/amb_control.proto`) balances the
-platform with the 4 masses: the LQI run mode of the
+platform with the 4 masses, with the 2 run modes of the
 [mass-balance](https://github.com/ratchanonth60/mass-balance) app, ported to
-`mass_balance_control.py` with its weights, quirks included (gains from the
-Ts = 1 s model, the error integrated over the real 3.25 s, the Pinv mass
-solver only). Every 3.25 s it reads roll, pitch and the body rates from the
-attitude stream (the VN-100) and the 4 positions, runs one step and sends the
-4 targets as `SetMassPosition` at the app's speed (2880, about 12 mm/s) and acc 64.
+`mass_balance_control.py` with its weights, quirks included:
+
+- **MPC** (`MassBalanceMPC`, the app's default and the goal's default): the
+  model linearized at the start positions, 11 states with the 4 masses, a
+  constrained QP (Clarabel, like the app) with the rail bounds, `du_max` per
+  step and `keepZ` (the sum of the 4 positions stays what it was at the
+  start). One step per 2 s. **XY pre-balanced** picks the app's
+  `ModelInit_PostBalance` preset.
+- **LQI** (`MassBalanceLQI`): gains from the Ts = 1 s model, the error
+  integrated over the real 3.25 s, the Pinv mass solver only. One step per 3.25 s.
+
+Each step reads roll, pitch and the body rates from the attitude stream
+(VN-100 roll, pitch, HWT101 z) and the 4 positions, and sends the 4 targets
+as `SetMassPosition` at the app's speed (2880, about 1 mm/s) and acc 64.
+Every step is logged to the journal (`journalctl -u hil-amb-control`).
 
 - Zero is where the servo encoders were at power on, like in the app: start
   the rig with the masses at that end of the rails.
-- With a mass under 0.05 m, **Balance** first moves all 4 together to
-  0.20 m (centering, about 17 s from 0, a fault after 60 s), then starts the
-  LQI. The targets stay within 0.001-0.495 m and move at most 0.010 m per step. A mass more than 0.030 m behind its target holds
-  the targets (tracking no).
+- With a mass under the start minimum (MPC 0.01 m, LQI 0.05 m, the app's
+  `INIT_MIN_D`), **Balance** first moves all 4 together to
+  0.20 m (centering, a fault after 240 s), then starts the controller. The targets
+  stay within 0.001-0.495 m and move at most 0.010 m per step. A mass more
+  than 0.030 m behind its target holds the targets (tracking no).
+- The masses move about 1 mm/s at the app's speed, slower than a step: a
+  servo still moving refuses the next target and keeps its last one (busy in
+  the status), like in the app, which never read the replies.
 - The masses have no watchdog in the hardware node (a move runs to its
   target), so every way out of Balance sends `MassStop`: AMB Stop, the goal
   stream closed, and a fault. Faults: no attitude or mass position for 0.5 s,
-  a servo that does not answer, a mass off the rail, a tilt past 10 deg
-  (`MAX_TILT`, tight until the signs of the VN-100 against the MATLAB IMU are
-  checked on the rig), a mass command refused.
+  a servo that does not answer, a mass off the rail, a tilt past 45 deg
+  (`MAX_TILT`, the unbalanced platform leans past 30 deg on the air bearing), a mass command refused.
 
 ```bash
 python -m hil_interface.amb_control_node    # from interface_package/, the hardware node running
@@ -702,6 +721,7 @@ except grpc.RpcError as error:
 | --- | --- | --- |
 | `INVALID_ARGUMENT` | A value is out of range, like a position over 0.5 m or a torque over 0.05 Nm | No |
 | `UNAVAILABLE` | A servo or VESC did not answer, the node was busy for 0.5 s, or the node is not running | Only the servos that answered |
+| `FAILED_PRECONDITION` | A servo refused a move or home: it is still moving to its last target | Only the servos that took it |
 | `DEADLINE_EXCEEDED` | Your `timeout` ran out before the reply came | Maybe, check the streams |
 
 ### Example program
