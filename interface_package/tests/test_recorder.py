@@ -4,11 +4,13 @@
 """
 
 import csv
+import datetime
 import math
 import pathlib
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from hil_interface.grpc_gen import amb_control_pb2, hardware_pb2, rw_control_pb2
 from hil_interface.ui.recorder import COLUMNS, Recorder, make_row
@@ -35,6 +37,20 @@ class TestRecorder(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.recorder = Recorder()
+
+    def test_sessions_started_at_the_same_instant_keep_both_files(self):
+        instant = datetime.datetime(2026, 11, 3, 12, 0, 0)
+        with mock.patch("hil_interface.ui.recorder.datetime.datetime") as clock:
+            clock.now.return_value = instant
+            first = self.recorder.start([], self.dir.name)
+            self.recorder.write(["first run"])
+            self.recorder.stop()
+            second = self.recorder.start([], self.dir.name)
+            self.recorder.write(["second run"])
+            self.recorder.stop()
+        self.assertNotEqual(first, second)
+        self.assertEqual(read(first)[2], [["first run"]])
+        self.assertEqual(read(second)[2], [["second run"]])
 
     def test_rows_without_goals_or_telemetry(self):
         path = self.recorder.start([("PD gains", "wn 0.5")], self.dir.name)

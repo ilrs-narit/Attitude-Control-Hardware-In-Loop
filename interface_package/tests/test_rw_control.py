@@ -14,7 +14,6 @@ import signal
 import subprocess
 import sys
 import time
-import types
 import unittest
 from concurrent import futures
 from unittest import mock
@@ -26,17 +25,10 @@ import quaternion
 # the fakes of the hardware libraries and drivers, imported first
 from tests.test_hardware import FakeRS, FakeRW, FakeVN  # isort: skip
 
-# reaction_wheel_control imports pdaqp, which starts a Julia runtime. Only the
-# explicit MPC uses it, fake it where Julia does not start
-try:
-    import pdaqp  # noqa: F401
-except Exception:
-    sys.modules["pdaqp"] = types.SimpleNamespace(MPQP=None)
-
 from hil_interface.nodes import hardware as hardware_node
 
 from hil_interface.nodes import rw_control as rw_control_node
-from hil_interface.grpc_gen import hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
+from hil_interface.grpc_gen import hardware_pb2, hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
 from hil_interface.nodes.rw_control import LQR_WEIGHTS, MAX_TORQUE_NM, RWControlNode, RWControlServicer
 from hil_interface.common import euler_to_quaternion
 
@@ -310,6 +302,35 @@ for status in stub.Execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER))
             self.execute(HOVER, 1)
         self.assertEqual(caught.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
         self.assertEqual(self.rw.torques, [])
+
+
+class TestStartupCancellationAndSourceAge(unittest.TestCase):
+    def test_cancellation_during_start_does_not_leave_a_goal_running(self):
+        node = mock.Mock()
+        node.start_goal.return_value = 7
+        context = mock.Mock()
+        context.add_callback.return_value = False
+        context.is_active.return_value = False
+        self.assertEqual(list(RWControlServicer(node).Execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_MANUAL), context)), [])
+        node.end_goal.assert_called_once_with(7)
+
+    def test_fresh_arrival_cannot_hide_an_old_or_future_device_read(self):
+        node = RWControlNode.__new__(RWControlNode)
+        messages = {"attitude": hardware_pb2.Attitude(q_w=1),
+                    "rwtele": hardware_pb2.RWTele(motors=[
+                        hardware_pb2.RWMotor(motor_id=k, rpm=1000) for k in range(1, 5)])}
+        now = time.time_ns()
+        for name in messages:
+            for offset in (-10_000_000_000, 10_000_000_000):
+                with self.subTest(topic=name, offset=offset):
+                    for msg in messages.values():
+                        msg.header.stamp.FromNanoseconds(now)
+                    messages[name].header.stamp.FromNanoseconds(now + offset)
+                    node.newest = {key: (msg, time.monotonic()) for key, msg in messages.items()}
+                    self.assertIn(f"stale {name}", node._fault())
+        for msg in messages.values():
+            msg.header.stamp.FromNanoseconds(time.time_ns())
+        self.assertEqual(node._fault(), "")
 
 
 if __name__ == "__main__":

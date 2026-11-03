@@ -12,9 +12,13 @@ sways by itself, Hover, Moveto and Balance run the real controllers on it:
 """
 
 import math
+import queue
 import sys
+import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 from concurrent import futures
 
 import grpc
@@ -26,8 +30,102 @@ from tests.test_amb_control import AMBNodeTestBase  # isort: skip
 from hil_interface.nodes import amb_control as amb_control_node
 
 from hil_interface.nodes import rw_control as rw_control_node
-from hil_interface.grpc_gen import amb_control_pb2, amb_control_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
+from hil_interface.grpc_gen import amb_control_pb2, amb_control_pb2_grpc, hardware_pb2, rw_control_pb2, rw_control_pb2_grpc
 from hil_interface.ui.app import AMBClient, RWClient, UINode
+from hil_interface.ui.recorder import Recorder
+
+
+class TestManualMassCommands(unittest.TestCase):
+    def setUp(self):
+        self.ui = UINode.__new__(UINode)
+        self.ui.stub, self.ui.amb = mock.Mock(), mock.Mock()
+        self.ui.amb.snapshot.return_value = (amb_control_pb2.AMBStatus(), 0, None)
+        self.results = []
+        self.ui._in_thread = lambda text, run: self.results.append(run())
+
+    def test_every_manual_command_waits_for_amb_stop(self):
+        for method in ("SetMassPosition", "SetMassRelative", "MassGoHome", "MassStop"):
+            with self.subTest(method=method):
+                calls = []
+                self.ui.amb.stop.side_effect = lambda **kwargs: calls.append("AMB Stop")
+                getattr(self.ui.stub, method).side_effect = lambda *args, **kwargs: calls.append("hardware")
+                self.ui._command("manual", method, object())
+                self.assertEqual(calls, ["AMB Stop", "hardware"])
+
+    def test_moves_are_refused_if_amb_stop_failed_but_stop_is_still_attempted(self):
+        error = grpc.RpcError()
+        error.code = lambda: grpc.StatusCode.UNAVAILABLE
+        self.ui.amb.stop.side_effect = error
+        for method in ("SetMassPosition", "SetMassRelative", "MassGoHome"):
+            self.ui._command("manual", method, object())
+            getattr(self.ui.stub, method).assert_not_called()
+            self.assertIn("refused", self.results[-1])
+        self.ui._command("stop", "MassStop", object())
+        self.ui.stub.MassStop.assert_called_once()
+        self.assertIn("AMB Stop: UNAVAILABLE", self.results[-1])
+
+    def test_moves_are_refused_if_amb_could_not_stop_the_hardware(self):
+        self.ui.amb.snapshot.return_value = (amb_control_pb2.AMBStatus(reason="Stop command, MassStop failed"), 0, None)
+        self.ui._command("move", "SetMassPosition", object())
+        self.ui.stub.SetMassPosition.assert_not_called()
+        self.assertIn("refused", self.results[-1])
+
+    def test_stop_all_sends_hardware_stop_without_waiting_for_amb(self):
+        self.ui._command("STOP ALL", "MassStop", object(), stop_amb=False)
+        self.ui.stub.MassStop.assert_called_once()
+        self.ui.amb.stop.assert_not_called()
+
+    def test_checked_stop_propagates_failure_after_cancelling_goal(self):
+        client = AMBClient.__new__(AMBClient)
+        client.stub, client.stop_request, client.cancel = mock.Mock(), object(), mock.Mock()
+        client.stub.Stop.side_effect = grpc.RpcError()
+        with self.assertRaises(grpc.RpcError):
+            client.stop(raise_on_error=True)
+        client.cancel.assert_called_once()
+
+    def test_shutdown_stops_manual_mass_moves_and_cleans_up_after_errors(self):
+        for stop_fails in (False, True):
+            with self.subTest(stop_fails=stop_fails):
+                ui = UINode.__new__(UINode)
+                ui.running, ui.streams = True, {}
+                ui.timer, ui.recorder, ui.rw, ui.amb, ui.stub, ui.channel = [mock.Mock() for _ in range(6)]
+                ui.recorder.stop.side_effect = OSError(28, "No space left on device")
+                if stop_fails:
+                    error = grpc.RpcError()
+                    error.code = lambda: grpc.StatusCode.UNAVAILABLE
+                    ui.stub.MassStop.side_effect = error
+                with mock.patch("builtins.print"):
+                    ui._shutdown()
+                ui.stub.MassStop.assert_called_once_with(hardware_pb2.MassStopCommand(), timeout=2.0)
+                ui.rw.close.assert_called_once()
+                ui.amb.close.assert_called_once()
+                ui.channel.close.assert_called_once()
+
+
+class TestRecordingFailure(unittest.TestCase):
+    def test_disk_full_stops_recording_but_attitude_listener_keeps_receiving(self):
+        ui = UINode.__new__(UINode)
+        ui.running, ui.lock = True, threading.Lock()
+        ui.streams, ui.latest, ui.counts, ui.errors = {}, {}, {"attitude": 0}, {}
+        ui.results, ui.recorder, ui.stub = queue.Queue(), Recorder(), mock.Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            ui.recorder.start([], directory)
+            ui._record = mock.Mock(side_effect=OSError(28, "No space left on device"))
+
+            def messages():
+                yield hardware_pb2.Attitude(yaw=1)
+                ui.running = False
+                yield hardware_pb2.Attitude(yaw=2)
+
+            ui.stub.SubscribeAttitude.return_value = messages()
+            with mock.patch("hil_interface.ui.app.time.sleep"):
+                ui._listen("attitude")
+            self.assertFalse(ui.recorder.recording)
+            self.assertEqual(ui.counts["attitude"], 2)
+            self.assertEqual(ui.latest["attitude"][1].yaw, 2)
+            self.assertIsNone(ui.errors["attitude"])
+            self.assertIn("No space left on device", ui.results.get_nowait())
+            ui._record.assert_called_once()
 
 
 class TestRWClient(RWNodeTestBase):

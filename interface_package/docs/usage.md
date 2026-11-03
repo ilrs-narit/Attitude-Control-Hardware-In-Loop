@@ -26,14 +26,17 @@ stop. For installing, see [installation.md](installation.md).
 
 ## Open the UI
 
+First open the SSH tunnel described in [installation](installation.md#6-start-the-nodes-at-boot-systemd).
+The nodes accept local connections by default; the tunnel carries the laptop's traffic.
+
 ```bash
 cd interface_package
-.venv/bin/hil-ui --host 192.168.68.65
+.venv/bin/hil-ui --host 127.0.0.1
 ```
 
 The top bar has a light per node: green connected, orange connecting, red no
-answer. All 3 must be green before you start a mode. If the rig IP changed,
-type it in the top bar and press **Connect** (or Enter).
+answer. All 3 must be green before you start a mode. If the rig IP changes,
+restart the SSH tunnel with the new address; keep the UI host at `127.0.0.1`.
 
 ## The window
 
@@ -125,7 +128,7 @@ the platform.
 Press **Record** in the top bar to start, press it again to stop. While it
 records, the button shows the time and the number of rows. The file is saved
 on the laptop in `~/hil_logs/`, named after the start time, for example
-`~/hil_logs/2026-11-03_113838.csv`.
+`~/hil_logs/2026-11-03_113838_<unique>.csv` (each recording gets its own file).
 
 - **One row per attitude message, 200 Hz**, with the newest wheel, mass, RW
   and AMB data at that moment. A gap in `seq` is a message lost on the WiFi.
@@ -176,14 +179,16 @@ nodes notice within about 2 s and stop by themselves. The wheels also go to
 
 In the **Masses** tab, per mass:
 
-- **Go to**: to a position, m from the zero point (±0.5).
+- **Go to**: to a position, m from the zero point (0–0.495).
 - **Move**: by a distance from where it is, m (negative moves back).
 - **Stop**: stops that mass.
 - **Home all**: sends all 4 to their home position, asks first.
 
-A servo refuses a new target while it is still moving: the status bar says
-`FAILED_PRECONDITION`, send it again once the mass stopped. Do not move masses
-by hand while **Balance** runs.
+Manual mass commands first stop AMB and wait for confirmation. A failed AMB
+stop refuses a move or home; a manual Stop still attempts the hardware stop.
+Relative moves read the current position on the bus and check the resulting
+absolute target against 0–0.495 m. A servo can still refuse a new target while
+moving: retry after it has stopped.
 
 ## When something goes wrong
 

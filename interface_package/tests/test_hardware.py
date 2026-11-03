@@ -164,6 +164,11 @@ class FakeVN:
         self.angles = [0.1, 0.2, 9.9]  # 9.9: the VN yaw, the node must not use it
         self.rates = [0.3, 0.4, 9.9]
         self.closed = False
+        self._sample_stamp_ns = None
+
+    @property
+    def sample_stamp_ns(self):
+        return self._sample_stamp_ns if self._sample_stamp_ns is not None else time.time_ns()
 
     def vn_init(self):
         pass
@@ -235,6 +240,9 @@ class FakeRS:
         elif kind == "home":
             self.positions[index] = 0.0
 
+    def close(self):
+        pass
+
     def servo_move_abs_axis(self, servo_num, dist, speed=3000, acc=255):
         self._command("abs", servo_num, dist, speed, acc)
 
@@ -271,9 +279,9 @@ class FakeRW:
     def RW_motor_init(self):
         self.opened = True
 
-    def feedback(self):
+    def feedback(self, deadline=None):
         self.threads.add(threading.current_thread())
-        time.sleep(self.delay)
+        time.sleep(self.delay if deadline is None else max(0.0, min(self.delay, deadline - time.monotonic())))
         if self.feedback_error is not None:
             raise self.feedback_error
         return [None if f is None else dict(f) for f in self.feedback_values]
@@ -322,6 +330,25 @@ class TestInterfaceNode(NodeTestBase):
         self.assertAlmostEqual(msg.x_rate, 0.3)
         self.assertAlmostEqual(msg.y_rate, 0.4)
         self.assertAlmostEqual(msg.z_rate, math.pi / 2)  # -90 deg/s from the HWT101, z up
+
+    def test_attitude_stamp_keeps_the_age_of_cached_hwt101_yaw(self):
+        node = self.start_node()
+        node.bus_timer.cancel()
+        node.bus_timer.thread.join(1)
+        rate, yaw, _ = node.imu
+        node.imu = rate, yaw, time.monotonic() - 0.25
+        node.timer_callback()
+        message = node.attitude_topic.wait_next(0)
+        age = (time.time_ns() - message.header.stamp.ToNanoseconds()) / 1e9
+        self.assertGreaterEqual(age, 0.24)
+        self.assertLess(age, 0.5)
+
+    def test_attitude_stamp_keeps_the_age_of_cached_vn100_sample(self):
+        node = self.start_node()
+        self.vn._sample_stamp_ns = time.time_ns() - 150_000_000
+        node.timer_callback()
+        message = node.attitude_topic.wait_next(0)
+        self.assertEqual(message.header.stamp.ToNanoseconds(), self.vn._sample_stamp_ns)
 
     def test_attitude_quaternion_is_zyx_of_roll_pitch_yaw(self):
         node = self.start_node()
@@ -449,6 +476,34 @@ class TestInterfaceNode(NodeTestBase):
         self.assertFalse(node.is_alive())
         self.assertTrue(self.vn.closed)
         self.assertTrue(self.rw.closed)
+
+
+class TestMassShutdown(NodeTestBase):
+    def test_close_stops_every_axis_in_both_modes_once(self):
+        node = self.start_node()
+        node.close()
+        expected = [(kind, motor_id, 0) for motor_id in (1, 2, 3, 4) for kind in ("stop_rel", "stop_abs")]
+        self.assertEqual(self.rs.moves, expected)
+        node.close()
+        self.assertEqual(self.rs.moves, expected)
+
+    def test_wheels_are_zeroed_before_mass_stop_transactions(self):
+        node = self.start_node()
+        original = self.rs.servo_stop_relative_axis
+        def stop_axis(*args):
+            self.assertTrue(self.rw.closed)
+            return original(*args)
+        self.rs.servo_stop_relative_axis = stop_axis
+        node.close()
+        self.assertEqual(len(self.rs.moves), 8)
+
+    def test_one_failed_axis_does_not_prevent_other_stops_or_wheel_cleanup(self):
+        node = self.start_node()
+        self.rs.move_fails = 2
+        node.close()
+        self.assertEqual([move[1] for move in self.rs.moves], [2, 2, 3, 3, 4, 4])
+        self.assertTrue(self.rw.closed)
+        self.assertTrue(self.vn.closed)
 
 
 class TestRWTele(NodeTestBase):
@@ -649,16 +704,52 @@ class TestMassCommands(ServerTestBase):
         self.assertEqual(self.rs.moves, [("abs", 2, 0.15, 300, 100)])
 
     def test_unset_speed_and_acc_are_the_defaults(self):
-        self.set_mass(motor_id=1, position=-0.1)
-        self.assertEqual(self.rs.moves, [("abs", 1, -0.1, DEFAULT_SPEED, 255)])
+        self.set_mass(motor_id=1, position=0.1)
+        self.assertEqual(self.rs.moves, [("abs", 1, 0.1, DEFAULT_SPEED, 255)])
 
     def test_relative_sends_the_move_to_the_servo(self):
         self.mass_rel(motor_id=3, distance=-0.02, speed=500, acc=50)
-        self.assertEqual(self.rs.moves, [("rel", 3, -0.02, 500, 50)])
+        self.assertEqual(self.rs.moves, [("abs", 3, 0.3 - 0.02, 500, 50)])
+
+    def test_absolute_negative_and_past_safe_end_are_refused(self):
+        for position in (-0.001, 0.496):
+            self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, motor_id=1, position=position)
+        self.assertEqual(self.rs.moves, [])
+
+    def test_relative_endpoint_uses_fresh_encoder_not_published_cache(self):
+        self.rs.positions[0] = 0.49
+        self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, self.mass_rel, motor_id=1, distance=0.02)
+        self.assertEqual(self.rs.moves, [])
+        self.assertAlmostEqual(self.rs.positions[0], 0.49)
+
+    def test_relative_requires_a_fresh_encoder_answer(self):
+        self.rs.answers[0] = False
+        self.assert_refused(grpc.StatusCode.UNAVAILABLE, self.mass_rel, motor_id=1, distance=0.01)
+        self.assertEqual(self.rs.moves, [])
+
+    def test_mass_lease_expiry_stops_all_and_refuses_more_moves_until_renewed(self):
+        self.stub.MassKeepalive(hardware_pb2.MassKeepaliveCommand(), timeout=2)
+        self.node.mass_lease = time.monotonic() - 1
+        deadline = time.monotonic() + 1
+        while len(self.rs.moves) < 8 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual([(m[0], m[1]) for m in self.rs.moves],
+                         [(kind, i) for i in (1, 2, 3, 4) for kind in ("stop_rel", "stop_abs")])
+        self.assert_refused(grpc.StatusCode.FAILED_PRECONDITION, motor_id=1, position=0.2)
+        self.stub.MassKeepalive(hardware_pb2.MassKeepaliveCommand(), timeout=2)
+        self.set_mass(motor_id=1, position=0.2)
+        self.assertEqual(self.rs.moves[-1][0], "abs")
+
+    def test_stop_all_releases_mass_lease_for_later_manual_moves(self):
+        self.stub.MassKeepalive(hardware_pb2.MassKeepaliveCommand(), timeout=2)
+        self.mass_stop()
+        self.assertIsNone(self.node.mass_lease)
+        self.assertFalse(self.node.mass_lease_expired)
+        self.set_mass(motor_id=1, position=0.2)
 
     def test_relative_unset_speed_and_acc_are_the_defaults(self):
         self.mass_rel(motor_id=4, distance=0.05)
-        self.assertEqual(self.rs.moves, [("rel", 4, 0.05, DEFAULT_SPEED, 255)])
+        self.assertEqual(self.rs.moves, [("abs", 4, 0.4 + 0.05, DEFAULT_SPEED, 255)])
 
     def test_go_home_sends_all_4_home(self):
         self.mass_home()
@@ -724,7 +815,7 @@ class TestMassCommands(ServerTestBase):
         self.mass_home()
         self.set_mass(motor_id=1, position=0.1)
         self.mass_rel(motor_id=1, distance=0.01)
-        self.assertEqual([move[0] for move in self.rs.moves], ["home"] * 4 + ["abs", "rel"])
+        self.assertEqual([move[0] for move in self.rs.moves], ["home"] * 4 + ["abs", "abs"])
 
     def test_reply_stamp_is_when_the_move_was_sent(self):
         before = time.time_ns()
@@ -810,6 +901,19 @@ class TestMassCommands(ServerTestBase):
         self.assertFalse(thread.is_alive(), "the stream did not end, the node stopped publishing")
         self.assertEqual(len(self.rs.moves), 10)
         self.assertAlmostEqual(publish_rate(msgs), 200, delta=30)
+
+
+class TestTorqueReadBudget(NodeTestBase):
+    def test_slow_feedback_cannot_hide_expired_torque(self):
+        node = self.start_node()
+        self.rw.delay = 0.3
+        node.rw_command("torque_control", 0.01, 0.0, 0.0, 0.0)
+        started = time.monotonic()
+        deadline = started + 0.27
+        while self.rw.torques[-1] != (0.0, 0.0, 0.0, 0.0) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(self.rw.torques[-1], (0.0, 0.0, 0.0, 0.0))
+        self.assertLess(time.monotonic() - started, 0.27)
 
 
 class TestRWTorque(ServerTestBase):

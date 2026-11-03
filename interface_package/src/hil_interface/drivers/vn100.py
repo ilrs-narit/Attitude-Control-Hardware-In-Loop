@@ -112,6 +112,11 @@ class VNInterface:
                 f"no VN-100 data for {self.vn_timeout} s, check the cable and power"
             )
 
+    @property
+    def sample_stamp_ns(self):
+        """Acquisition time of the cached sample, including repeated reads."""
+        return round(self._vn_stamp * 1e9)
+
     def vn_read(self):
         """VN-100 attitude reader function, newest sample of the stream.
         Never waits, so the caller's loop sets the pace. A loop faster than

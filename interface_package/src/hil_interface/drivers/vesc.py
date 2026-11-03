@@ -13,7 +13,8 @@ class VESC(_PyVESC):
     until one complete packet decodes or REPLY_TIMEOUT passes.
     """
 
-    REPLY_TIMEOUT = 0.5  # s
+    REPLY_TIMEOUT = 0.5  # s, startup queries
+    read_deadline = None  # monotonic deadline supplied by the hardware owner thread
 
     def __init__(self, *args, **kwargs):
         """Opens the VESC, closes the port and heartbeat again if that fails
@@ -76,13 +77,20 @@ class VESC(_PyVESC):
             self.serial_port.reset_input_buffer()
             self.serial_port.write(data)
             buffer = b""
-            deadline = time.time() + self.REPLY_TIMEOUT
-            while time.time() < deadline:
-                buffer += self.serial_port.read(self.serial_port.in_waiting or 1)
-                response, _ = decode(buffer)
-                if response is not None:
-                    return response
-            return None
+            deadline = time.monotonic() + self.REPLY_TIMEOUT
+            if self.read_deadline is not None:
+                deadline = min(deadline, self.read_deadline)
+            previous_timeout = self.serial_port.timeout
+            try:
+                while time.monotonic() < deadline:
+                    self.serial_port.timeout = max(0.0, deadline - time.monotonic())
+                    buffer += self.serial_port.read(self.serial_port.in_waiting or 1)
+                    response, _ = decode(buffer)
+                    if response is not None:
+                        return response
+                return None
+            finally:
+                self.serial_port.timeout = previous_timeout
 
 
 class VESCInterface:
@@ -116,7 +124,10 @@ class VESCInterface:
         motors = []
         try:
             for port, use in zip(ports, enabled):
-                motors.append(VESC(serial_port=port) if use else None)
+                motor = VESC(serial_port=port) if use else None
+                motors.append(motor)
+                if motor is not None:
+                    motor.serial_port.write_timeout = 0.02
         except Exception:
             # do not leave the ones already opened running their heartbeat
             for motor in motors:
@@ -202,8 +213,11 @@ class VESCInterface:
             tau_four / self.Km,
         )
 
-    def feedback(self):
+    def feedback(self, deadline=None):
         """Reaction wheel feedback reader function
+
+        Args:
+            deadline (float): optional monotonic deadline shared by all four reads
 
         Returns:
             list: one per motor, dict {"rpm": motor rpm (the VESC electrical rpm / pole_pairs),
@@ -213,7 +227,14 @@ class VESCInterface:
         """
         feedback = []
         for motor in self._motors():
-            measurements = None if motor is None else motor.get_measurements()
+            if motor is not None:
+                motor.read_deadline = deadline
+            try:
+                measurements = None if motor is None or (deadline is not None and time.monotonic() >= deadline) \
+                    else motor.get_measurements()
+            finally:
+                if motor is not None:
+                    motor.read_deadline = None
             if measurements is None:
                 feedback.append(None)
                 continue

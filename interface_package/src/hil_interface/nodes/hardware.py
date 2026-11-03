@@ -20,6 +20,7 @@ gRPC worker waits for the result (see InterfaceNode.wait_command).
 
 import argparse
 import math
+import os
 import queue
 import time
 from concurrent import futures
@@ -42,8 +43,10 @@ PUBLISH_PERIOD = 0.005  # s, 200 Hz
 # turn with mass commands too went past 0.1 s on the rig and stopped the node
 IMU_TIMEOUT = 0.5
 COMMAND_TIMEOUT = 0.5  # s a mass or torque command waits for its thread to take it
+MAX_MASS_POSITION = 0.495  # m from encoder zero, same upper rail bound as AMB
 DEFAULT_SPEED = MAX_SPEED  # motor rpm when a mass command has no speed, 3000
 MAX_TORQUE_NM = 0.05  # reaction wheel torque limit, about 5.4 A at Km 0.00925
+MASS_WATCHDOG = 0.5  # s between AMB heartbeats
 TORQUE_WATCHDOG = 0.2  # s a non-zero torque is held without a new torque command, then 0 Nm
 MOTOR_IDS = (1, 2, 3, 4)  # the 4 servos and the 4 reaction wheels
 
@@ -105,9 +108,12 @@ class InterfaceNode:
         self.torque_held = (time.monotonic(), False)
 
         # (future, driver method name, args) per command, run by the owner thread
+        self.mass_lease = None
+        self.mass_lease_expired = False
         self.mass_commands = queue.Queue()  # RSInterface, bus thread
         self.rw_commands = queue.Queue()  # VESCInterface, VESC thread
 
+        self.closed = False
         self.seq = 0  # +1 per publish, the same for every topic
         self.attitude_topic = Topic()
         self.massdist_topic = Topic()
@@ -135,19 +141,36 @@ class InterfaceNode:
 
     def close(self):
         """Stops the threads, sets the wheels to 0 A and closes the devices"""
+        if self.closed:
+            return
+        self.closed = True
         for timer in self.timers:
             timer.cancel()
-        for timer in self.timers:
-            timer.thread.join(timeout=1.0)
-        self.rw.motor_close()  # 0 A, closes the ports and stops the heartbeat threads
-        self.vn.vn_close()
+        self.rw_timer.thread.join(timeout=2.0)
+        try:
+            self.rw.motor_close()  # cut torque before waiting for a slow mass bus
+        finally:
+            for timer in self.timers:
+                if timer is not self.rw_timer:
+                    timer.thread.join(timeout=2.0)
+            if self.rs is not None:
+                if self.bus_timer.is_alive():
+                    print("mass shutdown failed: bus thread is still using the port", flush=True)
+                else:
+                    self._stop_masses()
+                    try:
+                        self.rs.close()
+                    except Exception as error:
+                        print(f"bus close failed: {error!r}", flush=True)
+            self.vn.vn_close()
 
     # ---- RS485 bus: HWT101 + servos, bus thread ----
 
     def bus_callback(self):
         """One turn on the RS485 bus: the queued mass commands, the HWT101,
         then the next servo. The only place that uses self.rs."""
-        self._send_commands(self.mass_commands, self.rs, BUS_ERRORS)
+        self._mass_watchdog()
+        self._send_commands(self.mass_commands, self.rs, (*BUS_ERRORS, ValueError), self._check_mass_move)
         try:
             self.imu = self._read_imu()
         except BUS_ERRORS:
@@ -158,6 +181,47 @@ class InterfaceNode:
         positions[self.next_servo - 1] = math.nan if position is None else position
         self.mass = (positions, time.time_ns())
         self.next_servo = self.next_servo % 4 + 1
+
+    def _stop_masses(self):
+        """Best-effort stop of every axis; caller owns the bus."""
+        for motor_id in MOTOR_IDS:
+            for method in (self.rs.servo_stop_relative_axis, self.rs.servo_stop_abs_axis):
+                try:
+                    method(motor_id, 0)
+                except Exception as error:
+                    print(f"mass {motor_id} stop failed: {error!r}", flush=True)
+
+    def _mass_watchdog(self):
+        if self.mass_lease is not None and time.monotonic() - self.mass_lease > MASS_WATCHDOG:
+            self.mass_lease, self.mass_lease_expired = None, True
+            self._stop_masses()
+
+    def _check_mass_move(self, method, args):
+        """Validate the endpoint on the bus owner, after earlier queued moves."""
+        if method == "mass_keepalive":
+            self.mass_lease, self.mass_lease_expired = time.monotonic(), False
+            return False
+        if method == "mass_release":
+            self.mass_lease, self.mass_lease_expired = None, False
+            return False
+        self._mass_watchdog()
+        if self.mass_lease_expired and method in ("servo_move_abs_axis", "servo_move_relative_axis", "servo_go_home"):
+            raise RefusedError("mass lease expired; send a keepalive or stop all before moving")
+        if method not in ("servo_move_abs_axis", "servo_move_relative_axis"):
+            return
+        motor_id, distance, *_ = args
+        endpoint = distance
+        if method == "servo_move_relative_axis":
+            position = self.rs.servo_position_read_axis(motor_id)
+            if position is None or not math.isfinite(position):
+                raise BUS_ERRORS[0](f"no fresh position from servo {motor_id}")
+            endpoint += position
+        if not 0.0 <= endpoint <= MAX_MASS_POSITION:
+            raise ValueError(f"mass {motor_id} endpoint {endpoint} m, expected 0-{MAX_MASS_POSITION}")
+        if method == "servo_move_relative_axis":
+            # Send the checked endpoint so motion between read and write cannot move it past the rail.
+            self.rs.servo_move_abs_axis(motor_id, endpoint, *args[2:])
+            return False
 
     def queue_mass_command(self, method, *args):
         """Queues one RSInterface servo call for the bus thread, without waiting.
@@ -196,7 +260,11 @@ class InterfaceNode:
             if method == "torque_control":
                 self.torque_held = (time.monotonic(), any(args))
         self._torque_watchdog()
-        self.rw_tele = (self.rw.feedback(), time.time_ns())
+        stamp, nonzero = self.torque_held
+        # Reads share one budget, rather than four independent 0.5 s waits.
+        deadline = min(time.monotonic() + 0.08, stamp + TORQUE_WATCHDOG) if nonzero else time.monotonic() + 0.08
+        self.rw_tele = (self.rw.feedback(deadline=deadline), time.time_ns())
+        self._torque_watchdog()
 
     def _torque_watchdog(self):
         """0 Nm once when a non-zero torque got no new torque command for
@@ -237,14 +305,17 @@ class InterfaceNode:
         """
         stamp_ns = time.time_ns()
         roll, pitch, vn_yaw = self.vn.vn_read()  # rad, yaw comes from the HWT101
+        stamp_ns = min(stamp_ns, self.vn.sample_stamp_ns)
         x_rate, y_rate, vn_z_rate = self.vn.vn_read_rate()  # rad/s
         if self.rs is None:
             # no RS485 bus, see __init__, yaw within +-pi from the start heading
             yaw, z_rate = math.remainder(vn_yaw - self.vn_yaw_zero, math.tau), vn_z_rate
         else:
             z_rate, yaw, imu_time = self.imu
-            if time.monotonic() - imu_time > IMU_TIMEOUT:
+            imu_age = max(0.0, time.monotonic() - imu_time)
+            if imu_age > IMU_TIMEOUT:
                 raise TimeoutError(f"no HWT101 reading for {IMU_TIMEOUT} s, check the RS485 bus")
+            stamp_ns = min(stamp_ns, time.time_ns() - round(imu_age * 1e9))
         positions, mass_stamp_ns = self.mass
         rw_feedback, rw_stamp_ns = self.rw_tele
         self.seq += 1
@@ -349,7 +420,7 @@ class InterfaceNode:
         return future
 
     @staticmethod
-    def _send_commands(commands, device, recoverable=()):
+    def _send_commands(commands, device, recoverable=(), check=None):
         """Runs every queued call on device, only from the thread that owns it
 
         Args:
@@ -357,6 +428,7 @@ class InterfaceNode:
             device: self.rs (bus thread) or self.rw (VESC thread)
             recoverable (tuple): errors that only fail that call, any other
                 error also stops the thread, like a failed read does
+            check (callable): owner-thread validation; False means it handled the call
 
         Returns:
             list: (method name, args) of every call the device took
@@ -370,7 +442,8 @@ class InterfaceNode:
             if not future.set_running_or_notify_cancel():
                 continue  # the caller stopped waiting, a late command would surprise it
             try:
-                getattr(device, method)(*args)
+                if check is None or check(method, args) is not False:
+                    getattr(device, method)(*args)
             except recoverable as error:
                 future.set_exception(error)  # one bad reply, the caller hears about it
             except BaseException as error:
@@ -450,6 +523,10 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
         calls = [("servo_go_home", motor_id) for motor_id in MOTOR_IDS]
         return self._run_mass_commands(context, calls, "went home")
 
+    def MassKeepalive(self, request, context):
+        """Enable or renew the automatic mass-control lease."""
+        return self._run_mass_commands(context, [("mass_keepalive", 0)], "renewed")
+
     def MassStop(self, request, context):
         """Unary: stops one mass, or all 4 when motor_id is 0.
 
@@ -461,7 +538,8 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
         if request.acc > MAX_ACC:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"acc {request.acc}, expected 0-{MAX_ACC}")
         motor_ids = (request.motor_id,) if request.motor_id else MOTOR_IDS
-        calls = [
+        calls = [("mass_release", 0)] if request.motor_id == 0 else []
+        calls += [
             (method, motor_id, request.acc)  # acc 0: stops at once, like the driver
             for motor_id in motor_ids
             for method in ("servo_stop_relative_axis", "servo_stop_abs_axis")
@@ -485,6 +563,8 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
         dist = getattr(request, dist_field)
         speed = request.speed or DEFAULT_SPEED  # proto3 sends 0 when the field is not set
         acc = request.acc or MAX_ACC
+        if dist_field == "position" and not 0 <= dist <= MAX_MASS_POSITION:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"position {dist} m, expected 0-{MAX_MASS_POSITION}")
         if not abs(dist) <= MAX_DIST_M:  # also catches NaN
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{dist_field} {dist} m, expected +-{MAX_DIST_M}")
         if speed > MAX_SPEED:
@@ -517,6 +597,8 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
                 for _, other in pending:
                     other.cancel()  # the bus thread is stuck, none of them may go late
                 context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+            except ValueError as error:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
             except BUS_ERRORS as error:
                 last_error = error
                 refused_only = refused_only and isinstance(error, RefusedError)
@@ -571,7 +653,7 @@ def main():
 
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=GRPC_WORKERS))
     hardware_pb2_grpc.add_HardwareServiceServicer_to_server(HardwareServicer(node), server)
-    server.add_insecure_port(f"[::]:{GRPC_PORT}")
+    server.add_insecure_port(f"{os.environ.get('HIL_BIND_ADDRESS', '127.0.0.1')}:{GRPC_PORT}")
     server.start()
     print(f"gRPC on port {GRPC_PORT}, Ctrl+C to stop")
 

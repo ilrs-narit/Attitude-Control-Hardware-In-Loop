@@ -66,9 +66,12 @@ class GoalClient:
                 if stream is self.stream and error.code() != grpc.StatusCode.CANCELLED:
                     self.error = f"{error.code().name}: {error.details()}"
 
-    def stop(self):
+    def stop(self, raise_on_error=False):
         """Stop command, blocks up to COMMAND_TIMEOUT. If the node does not
         answer, the goal stream is cancelled, which stops it too.
+
+        Args:
+            raise_on_error (bool): propagate RPC failures so dependent commands can be refused
 
         Returns:
             str: what happened, for the status line
@@ -77,6 +80,8 @@ class GoalClient:
             status = self.stub.Stop(self.stop_request, timeout=COMMAND_TIMEOUT)
         except grpc.RpcError as error:
             self.cancel()
+            if raise_on_error:
+                raise
             return f"{self.NAME} Stop: {error.code().name}, goal stream cancelled"
         with self.lock:
             self.status, self.arrival = status, time.monotonic()

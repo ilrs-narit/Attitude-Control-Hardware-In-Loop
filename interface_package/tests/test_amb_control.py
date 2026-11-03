@@ -5,6 +5,7 @@ of test_hardware.py, the AMB node connects to it like on the rig.
     python -m unittest tests/test_amb_control.py -v
 """
 
+import threading
 import time
 import unittest
 from concurrent import futures
@@ -21,7 +22,7 @@ from hil_interface.nodes import amb_control as amb_control_node
 from hil_interface.nodes import hardware as hardware_node
 from hil_interface.control import mass_balance as mbc
 from hil_interface.nodes.amb_control import AMBControlNode, AMBControlServicer
-from hil_interface.grpc_gen import amb_control_pb2, amb_control_pb2_grpc, hardware_pb2_grpc
+from hil_interface.grpc_gen import amb_control_pb2, amb_control_pb2_grpc, hardware_pb2, hardware_pb2_grpc
 from hil_interface.common import SERVER_OPTIONS
 
 BALANCE = amb_control_pb2.AMBGoal()
@@ -296,6 +297,59 @@ class TestFaults(AMBNodeTestBase):
         self.vn.angles[1] = -0.9
         time.sleep(0.1)
         self.assertIn("tilt", self.assert_refused(grpc.StatusCode.FAILED_PRECONDITION))
+
+
+class TestStartupCancellationAndSourceAge(unittest.TestCase):
+    def test_cancellation_during_start_does_not_leave_a_goal_running(self):
+        node = mock.Mock()
+        node.start_goal.return_value = 7
+        context = mock.Mock()
+        context.add_callback.return_value = False
+        context.is_active.return_value = False
+        self.assertEqual(list(AMBControlServicer(node).Execute(amb_control_pb2.AMBGoal(), context)), [])
+        node.end_goal.assert_called_once_with(7)
+
+    def test_failed_mass_keepalive_stops_or_refuses_the_goal(self):
+        for starting in (True, False):
+            with self.subTest(starting=starting):
+                node = AMBControlNode.__new__(AMBControlNode)
+                node.lock = threading.Lock()
+                node.goal = 0
+                node.state = amb_control_pb2.AMB_STOP if starting else amb_control_pb2.AMB_BALANCE
+                node._fault = mock.Mock(return_value="")
+                node.hardware = mock.Mock()
+                error = grpc.RpcError()
+                error.code = lambda: grpc.StatusCode.UNAVAILABLE
+                error.details = lambda: "hardware away"
+                node.hardware.MassKeepalive.side_effect = error
+                if starting:
+                    with self.assertRaises(amb_control_node.GoalRefused):
+                        node.start_goal((0, 0))
+                else:
+                    node._step()
+                self.assertEqual(node.state, amb_control_pb2.AMB_STOP)
+                self.assertIn("MassKeepalive", node.reason)
+                node.hardware.MassStop.assert_called_once()
+                node.hardware.SetMassPosition.assert_not_called()
+
+    def test_fresh_arrival_cannot_hide_an_old_or_future_device_read(self):
+        node = AMBControlNode.__new__(AMBControlNode)
+        node.d_good, node.nan_since = [0.2] * 4, {}
+        messages = {"attitude": hardware_pb2.Attitude(q_w=1),
+                    "masses": hardware_pb2.MassDistance(dist_one=0.2, dist_two=0.2,
+                                                       dist_three=0.2, dist_four=0.2)}
+        now = time.time_ns()
+        for name in messages:
+            for offset in (-10_000_000_000, 10_000_000_000):
+                with self.subTest(topic=name, offset=offset):
+                    for msg in messages.values():
+                        msg.header.stamp.FromNanoseconds(now)
+                    messages[name].header.stamp.FromNanoseconds(now + offset)
+                    node.newest = {key: (msg, time.monotonic()) for key, msg in messages.items()}
+                    self.assertIn(f"stale {name}", node._fault())
+        for msg in messages.values():
+            msg.header.stamp.FromNanoseconds(time.time_ns())
+        self.assertEqual(node._fault(), "")
 
 
 if __name__ == "__main__":

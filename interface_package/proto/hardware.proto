@@ -66,6 +66,9 @@ message MassRelativeCommand {
 
 message MassGoHomeCommand {}   // homes all 4 masses
 
+// Refresh the automatic mass-control lease; expires after 0.5 s without a refresh.
+message MassKeepaliveCommand {}
+
 message MassStopCommand {
     uint32 motor_id = 1;    // 1-4, 0 (unset): all 4
     uint32 acc = 2;         // deceleration, 0-255, 0 (unset): stops at once
@@ -87,6 +90,7 @@ message MassCommandReply {
 }
 
 service HardwareService {
+    rpc MassKeepalive(MassKeepaliveCommand) returns (MassCommandReply);
     rpc SubscribeAttitude(AttitudeSubscribeRequest) returns (stream Attitude);
 
     rpc SubscribeMassDist(MassDistSubscribeRequest) returns (stream MassDistance);

@@ -11,6 +11,9 @@ StartLimitIntervalSec=0
 User=lunarteam
 WorkingDirectory=/home/lunarteam/HIL_Interface/interface_package
 Environment=PYTHONPATH=src
+Environment=HIL_BIND_ADDRESS=127.0.0.1
+IPAddressDeny=any
+IPAddressAllow=localhost
 ExecStart=/home/lunarteam/HardwareInLoop/HIL_venv/bin/python -u -m hil_interface.nodes.amb_control
 # SIGINT runs the Ctrl+C path, which stops a running goal (MassStop)
 KillSignal=SIGINT

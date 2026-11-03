@@ -119,6 +119,10 @@ class MassGoHomeCommand(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
 
+class MassKeepaliveCommand(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
 class MassStopCommand(_message.Message):
     __slots__ = ("motor_id", "acc")
     MOTOR_ID_FIELD_NUMBER: _ClassVar[int]

@@ -92,6 +92,10 @@ class RSInterface:
         self._port = serial.Serial(portname, baudrate, timeout=REPLY_TIMEOUT_S, exclusive=True)
         self._last_reply = 0.0  # time.monotonic of the last reply
 
+    def close(self):
+        """Release the exclusive bus port after its owner thread stops."""
+        self._port.close()
+
     def _transact(self, request, reply_len, guard=b""):
         """Sends one request and reads its reply, after BUS_SILENT_S of bus
         silence since the last reply

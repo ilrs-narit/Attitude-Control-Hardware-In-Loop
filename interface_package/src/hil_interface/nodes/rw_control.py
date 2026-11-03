@@ -24,6 +24,7 @@ Threads:
 """
 
 import math
+import os
 import threading
 import time
 from concurrent import futures
@@ -323,6 +324,10 @@ class RWControlNode:
             newest = self.newest[name]
             if newest is None or now - newest[1] > STREAM_TIMEOUT:
                 return f"no {name} from the hardware node for {STREAM_TIMEOUT} s"
+            # The nodes share the rig clock; a repeated publish is not a new device read.
+            source_age = time.time() - newest[0].header.stamp.ToNanoseconds() / 1e9
+            if abs(source_age) > STREAM_TIMEOUT:
+                return f"stale {name} from the hardware node, source age {source_age:.3f} s"
 
         att = self.newest["attitude"][0]
         if not (abs(att.roll) <= MAX_TILT and abs(att.pitch) <= MAX_TILT):  # also catches NaN
@@ -401,7 +406,9 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
         except GoalRefused as error:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
         # runs when the stream ends for any reason, a cancel by the client too
-        context.add_callback(lambda: self.node.end_goal(goal))
+        if not context.add_callback(lambda: self.node.end_goal(goal)):
+            self.node.end_goal(goal)  # cancellation may have happened inside start_goal
+            return
 
         seq = 0
         while context.is_active():
@@ -447,7 +454,7 @@ def main():
     node = RWControlNode()
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8), options=SERVER_OPTIONS)
     rw_control_pb2_grpc.add_RWControlServiceServicer_to_server(RWControlServicer(node), server)
-    server.add_insecure_port(f"[::]:{GRPC_PORT}")
+    server.add_insecure_port(f"{os.environ.get('HIL_BIND_ADDRESS', '127.0.0.1')}:{GRPC_PORT}")
     server.start()
     print(f"gRPC on port {GRPC_PORT}, hardware node at {HARDWARE_HOST}, Ctrl+C to stop")
 

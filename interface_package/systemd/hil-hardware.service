@@ -9,6 +9,10 @@ StartLimitIntervalSec=0
 User=lunarteam
 WorkingDirectory=/home/lunarteam/HIL_Interface/interface_package
 Environment=PYTHONPATH=src
+# Remote access requires an explicit bind address and operator IP allowlist.
+Environment=HIL_BIND_ADDRESS=127.0.0.1
+IPAddressDeny=any
+IPAddressAllow=localhost
 # --no-rs485 runs without the RS485 bus (no masses, yaw from the VN-100):
 # sudo systemctl edit hil-hardware, then Environment=HW_ARGS=--no-rs485
 Environment=HW_ARGS=

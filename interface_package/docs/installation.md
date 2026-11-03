@@ -137,6 +137,25 @@ sudo systemctl enable --now hil-hardware hil-rw-control hil-amb-control
 systemd stops the nodes with SIGINT, the Ctrl+C path that sets the wheels to
 0 A and stops the masses.
 
+The nodes bind to `127.0.0.1` by default. The service units also restrict
+network traffic to loopback. For a laptop UI, keep this default and open an
+authenticated, encrypted SSH tunnel from the laptop (leave it running):
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 50051:127.0.0.1:50051 -L 50052:127.0.0.1:50052 -L 50053:127.0.0.1:50053 \
+  lunarteam@192.168.68.65
+# in another laptop terminal
+hil-ui --host 127.0.0.1
+```
+
+Do not expose the raw gRPC ports to the LAN: they have no authentication.
+`HIL_BIND_ADDRESS` overrides the bind address for a deliberately isolated
+deployment; it does not add authentication or encryption. The systemd network
+rules require cgroup BPF support; the loopback bind remains the default even
+without that support. Restart the three nodes together after upgrading the
+mass keepalive protocol. Hardware and control nodes run on the same rig clock.
+
 To run the hardware node without the RS485 bus (no masses, yaw from the
 VN-100): `sudo systemctl edit hil-hardware`, add
 

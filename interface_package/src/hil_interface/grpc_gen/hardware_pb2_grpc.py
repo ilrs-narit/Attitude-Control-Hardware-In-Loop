@@ -34,6 +34,11 @@ class HardwareServiceStub:
         Args:
             channel: A grpc.Channel.
         """
+        self.MassKeepalive = channel.unary_unary(
+                '/hil.hardware.v1.HardwareService/MassKeepalive',
+                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassKeepaliveCommand.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
+                _registered_method=True)
         self.SubscribeAttitude = channel.unary_stream(
                 '/hil.hardware.v1.HardwareService/SubscribeAttitude',
                 request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.AttitudeSubscribeRequest.SerializeToString,
@@ -78,6 +83,12 @@ class HardwareServiceStub:
 
 class HardwareServiceServicer:
     """Missing associated documentation comment in .proto file."""
+
+    def MassKeepalive(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
 
     def SubscribeAttitude(self, request, context):
         """Missing associated documentation comment in .proto file."""
@@ -142,6 +153,11 @@ class HardwareServiceServicer:
 
 def add_HardwareServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
+            'MassKeepalive': grpc.unary_unary_rpc_method_handler(
+                    servicer.MassKeepalive,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassKeepaliveCommand.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.SerializeToString,
+            ),
             'SubscribeAttitude': grpc.unary_stream_rpc_method_handler(
                     servicer.SubscribeAttitude,
                     request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.AttitudeSubscribeRequest.FromString,
@@ -192,6 +208,33 @@ def add_HardwareServiceServicer_to_server(servicer, server):
  # This class is part of an EXPERIMENTAL API.
 class HardwareService:
     """Missing associated documentation comment in .proto file."""
+
+    @staticmethod
+    def MassKeepalive(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.hardware.v1.HardwareService/MassKeepalive',
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassKeepaliveCommand.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.MassCommandReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
 
     @staticmethod
     def SubscribeAttitude(request,

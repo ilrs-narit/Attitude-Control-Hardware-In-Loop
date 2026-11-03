@@ -13,6 +13,12 @@ publishes it over gRPC at 200 Hz, like a ROS 2 node, see [Hardware node](#hardwa
 
 ## Documentation
 
+Nodes now listen on localhost by default. For a laptop UI, use the SSH tunnel
+in [installation](docs/installation.md#6-start-the-nodes-at-boot-systemd) and
+connect the UI to `127.0.0.1`; direct LAN examples below require an explicitly
+isolated deployment with `HIL_BIND_ADDRESS` configured. Upgrade hardware and
+AMB nodes together for the new `MassKeepalive` RPC.
+
 | Doc | For |
 | --- | --- |
 | [docs/installation.md](docs/installation.md) | installing the rig computer and the laptop, udev rules, systemd, updating the rig |
@@ -125,6 +131,9 @@ Ctrl+C stops it and closes the hardware. Port `50051` (`GRPC_PORT`).
 
 Every message has a `header`: `stamp` (when the hardware was read) and `seq`
 (+1 per tick, the same for both topics, a gap means a lost message).
+For attitude, the stamp belongs to the oldest sensor component used in that
+message. Republishing cached readings does not make them fresh. The control
+nodes check acquisition age as well as transport arrival time.
 
 ### How it works
 
@@ -193,7 +202,7 @@ print(reply.stamp.ToDatetime())
 | Field | Range | Unset (0) |
 | --- | --- | --- |
 | `motor_id` | 1-4 | refused |
-| `position` (absolute) | m, +-0.5 from the zero point | 0 m |
+| `position` (absolute) | m, 0–0.495 from the zero point | 0 m |
 | `distance` (relative) | m, +-0.5 per command, negative moves backward | no move |
 | `speed` | motor rpm, 0-3000 | 3000 |
 | `acc` | 0-255 | 255 |
@@ -206,9 +215,9 @@ absolute stop to each servo: 2 bus transactions per servo, all 4 in one turn.
 
 - The reply comes when the servo took the command, not when the mass got
   there. Watch `SubscribeMassDist` for that.
-- Out of range values are refused with `INVALID_ARGUMENT` and nothing moves,
-  the driver would clamp them silently. A relative move only checks its own
-  distance, not where the mass ends up.
+- Out of range values are refused with `INVALID_ARGUMENT` and nothing moves.
+  Absolute endpoints must be within 0–0.495 m. Relative moves read a fresh
+  encoder position on the bus, check the endpoint, and send that absolute target.
 - The gRPC thread never uses the bus. It queues the command and the bus thread
   sends it at the start of its next turn, so it never mixes with an IMU read.
   Commands are sent in the order they arrive.
@@ -376,8 +385,10 @@ Every step is logged to the journal (`journalctl -u hil-amb-control`).
 - The masses move about 1 mm/s at the app's speed, slower than a step: a
   servo still moving refuses the next target and keeps its last one (busy in
   the status), like in the app, which never read the replies.
-- The masses have no watchdog in the hardware node (a move runs to its
-  target), so every way out of Balance sends `MassStop`: AMB Stop, the goal
+- AMB sends `MassKeepalive` before starting and every active tick. The hardware
+  node stops all masses if that lease is not refreshed for 0.5 s. Manual moves
+  without a lease still run to their target. Every way out of Balance also
+  sends `MassStop`: AMB Stop, the goal
   stream closed, and a fault. Faults: no attitude or mass position for 0.5 s,
   a servo that does not answer, a mass off the rail, a tilt past 45 deg
   (`MAX_TILT`, the unbalanced platform leans past 30 deg on the air bearing), a mass command refused.

@@ -32,6 +32,7 @@ Threads:
 """
 
 import math
+import os
 import threading
 import time
 from concurrent import futures
@@ -186,6 +187,10 @@ class AMBControlNode:
             fault = self._fault()
             if fault:
                 raise GoalRefused(fault)
+            error = self._keepalive()
+            if error:
+                self._stop(error)
+                raise GoalRefused(error)
             d_now = list(self.d_good)
             self.kind, self.post_balance = kind, post_balance
             self.control = None
@@ -289,6 +294,10 @@ class AMBControlNode:
         if fault:
             self._stop(fault)
             return
+        error = self._keepalive()
+        if error:
+            self._stop(error)
+            return
         now = time.monotonic()
         d_now = list(self.d_good)
         if self.control is None:  # centering
@@ -317,6 +326,14 @@ class AMBControlNode:
               f"busy {self.busy}", flush=True)
         if error:
             self._stop(error)
+
+    def _keepalive(self):
+        """Refreshes the hardware mass lease while Balance runs. Caller holds self.lock."""
+        try:
+            self.hardware.MassKeepalive(hardware_pb2.MassKeepaliveCommand(), timeout=COMMAND_TIMEOUT)
+        except grpc.RpcError as error:
+            return f"MassKeepalive: {error.code().name} {error.details()}"
+        return ""
 
     def _move_masses(self, targets):
         """Sends the 4 targets as absolute moves. A mass that does not take
@@ -357,6 +374,10 @@ class AMBControlNode:
             newest = self.newest[name]
             if newest is None or now - newest[1] > STREAM_TIMEOUT:
                 return f"no {name} from the hardware node for {STREAM_TIMEOUT} s"
+            # The nodes share the rig clock; a repeated publish is not a new device read.
+            source_age = time.time() - newest[0].header.stamp.ToNanoseconds() / 1e9
+            if abs(source_age) > STREAM_TIMEOUT:
+                return f"stale {name} from the hardware node, source age {source_age:.3f} s"
 
         att = self.newest["attitude"][0]
         if not (abs(att.roll) <= MAX_TILT and abs(att.pitch) <= MAX_TILT):  # also catches NaN
@@ -417,7 +438,9 @@ class AMBControlServicer(amb_control_pb2_grpc.AMBControlServiceServicer):
         except GoalRefused as error:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
         # runs when the stream ends for any reason, a cancel by the client too
-        context.add_callback(lambda: self.node.end_goal(goal))
+        if not context.add_callback(lambda: self.node.end_goal(goal)):
+            self.node.end_goal(goal)  # cancellation may have happened inside start_goal
+            return
 
         seq = 0
         while context.is_active():
@@ -443,7 +466,7 @@ def main():
     node = AMBControlNode()
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8), options=SERVER_OPTIONS)
     amb_control_pb2_grpc.add_AMBControlServiceServicer_to_server(AMBControlServicer(node), server)
-    server.add_insecure_port(f"[::]:{GRPC_PORT}")
+    server.add_insecure_port(f"{os.environ.get('HIL_BIND_ADDRESS', '127.0.0.1')}:{GRPC_PORT}")
     server.start()
     print(f"gRPC on port {GRPC_PORT}, hardware node at {HARDWARE_HOST}, Ctrl+C to stop")
 

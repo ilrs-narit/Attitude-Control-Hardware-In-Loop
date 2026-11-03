@@ -1,10 +1,8 @@
 """Attitude control for the reaction wheel rig: PD, LQR, online MPC and explicit MPC."""
 import math
-import proxsuite
 import control as ct
 import numpy as np
 import quaternion
-from pdaqp import MPQP
 
 class ReactionWheelControl:
     """Attitude controllers for the 4 reaction wheel pyramid.
@@ -252,6 +250,8 @@ class ReactionWheelControl:
             N: horizon length in steps.
             u_max, u_min: wheel torque limits [Nm], +-0.05 by default.
         """
+        import proxsuite
+
         _, P, Ad, Bd = self.LQR_gain_calculation(Q_matrix, R_matrix)
         H, F = self._condensed_matrices(Ad, Bd, Q_matrix, R_matrix, P, N)
 
@@ -278,6 +278,8 @@ class ReactionWheelControl:
             N: horizon length in steps, 3 by default.
             u_max, u_min: wheel torque limits [Nm], +-0.05 by default.
         """
+        from pdaqp import MPQP
+
         _, P, Ad, Bd = self.LQR_gain_calculation(Q_matrix, R_matrix)
         H, F = self._condensed_matrices(Ad, Bd, Q_matrix, R_matrix, P, N)
 

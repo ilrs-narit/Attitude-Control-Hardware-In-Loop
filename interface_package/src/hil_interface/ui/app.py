@@ -546,7 +546,7 @@ class UINode:
             grid.addWidget(button("Stop", lambda _=False, i=k: self.on_stop(i), "danger"), 0, 3)
             speed = spin(0, 3000, DEFAULT_SPEED, width=60)
             acc = spin(0, 255, 255, width=50)
-            absolute = spin(-0.5, 0.5, 0.0, decimals=3, step=0.01, width=60)
+            absolute = spin(0, 0.495, 0.0, decimals=3, step=0.01, width=60)
             relative = spin(-0.5, 0.5, 0.01, decimals=3, step=0.01, width=60)
             for column, (text, widget) in enumerate((("speed rpm", speed), ("acc", acc))):
                 grid.addWidget(label(text, "muted"), 1, column * 2)
@@ -651,7 +651,14 @@ class UINode:
                         self.counts[topic] += 1
                         self.errors[topic] = None
                     if topic == "attitude" and self.recorder.recording:
-                        self._record(msg)
+                        try:
+                            self._record(msg)
+                        except OSError as error:
+                            try:
+                                self.recorder.stop()
+                            except OSError:
+                                pass  # preserve the original write failure if closing also fails
+                            self.results.put(f"Recording stopped: {error}")
             except (grpc.RpcError, ValueError) as error:  # ValueError: Connect closed this channel
                 if not self.running:
                     return
@@ -680,10 +687,14 @@ class UINode:
 
     def on_record(self, on):
         if not on:
-            path, rows = self.recorder.stop()
+            try:
+                path, rows = self.recorder.stop()
+                result = f"Recording saved: {path}, {rows} rows"
+            except OSError as error:
+                result = f"Recording not saved completely: {error}"
             self.record_button.setText("Record")
             self.record_button.setStyleSheet("")
-            self.status.showMessage(f"Recording saved: {path}, {rows} rows")
+            self.status.showMessage(result)
             return
         notes = [("rig", self.ip_edit.text()), ("PD gains", self.pd_gains_set),
                  ("LQR weights", self.lqr_weights_set), ("columns", "angles in deg, rates in deg/s, torques in Nm, "
@@ -701,6 +712,10 @@ class UINode:
         if self.recorder.recording:
             seconds = int(time.monotonic() - self.recorder.started)
             self.record_button.setText(f"REC {seconds // 60:02d}:{seconds % 60:02d}  {self.recorder.rows} rows")
+        else:
+            self.record_button.setChecked(False)
+            self.record_button.setText("Record")
+            self.record_button.setStyleSheet("")
 
     # commands, one thread each
 
@@ -709,16 +724,27 @@ class UINode:
         self.status.showMessage(f"{text} ...")
         threading.Thread(target=lambda: self.results.put(run()), daemon=True).start()
 
-    def _command(self, text, method, request):
+    def _command(self, text, method, request, stop_amb=True):
         """One unary command to the hardware node"""
-        stub = self.stub
+        stub, amb = self.stub, self.amb
 
         def run():
+            warning = ""
+            if stop_amb:
+                try:
+                    amb.stop(raise_on_error=True)
+                    status = amb.snapshot()[0]
+                    if status is None or status.state != amb_control_pb2.AMB_STOP or "MassStop failed" in status.reason:
+                        warning = "AMB did not confirm the masses stopped"
+                except grpc.RpcError as error:
+                    warning = f"AMB Stop: {error.code().name}"
+                if warning and method != "MassStop":
+                    return f"{text}: refused, {warning}"
             try:
                 getattr(stub, method)(request, timeout=COMMAND_TIMEOUT)
             except grpc.RpcError as error:
                 return f"{text}: refused, {error.code().name}: {error.details()}"
-            return f"{text}: sent"
+            return f"{text}: sent" + (f", {warning}" if warning else "")
 
         self._in_thread(text, run)
 
@@ -738,7 +764,7 @@ class UINode:
 
     def on_stop_all(self):
         """No question first: AMB, all 4 masses and the wheels stop at once"""
-        self._command("STOP ALL masses", "MassStop", hardware_pb2.MassStopCommand())
+        self._command("STOP ALL masses", "MassStop", hardware_pb2.MassStopCommand(), stop_amb=False)
         for client in (self.rw, self.amb):
             threading.Thread(target=lambda c=client: self.results.put(c.stop()), daemon=True).start()
 
@@ -1055,9 +1081,16 @@ class UINode:
             return
         self.running = False
         self.timer.stop()
-        self.recorder.stop()
+        try:
+            self.recorder.stop()
+        except OSError as error:
+            print(f"Recording not saved completely: {error}")
         self.rw.close()
         self.amb.close()
+        try:
+            self.stub.MassStop(hardware_pb2.MassStopCommand(), timeout=COMMAND_TIMEOUT)
+        except grpc.RpcError as error:
+            print(f"Shutdown MassStop failed: {error.code().name}")
         for stream in list(self.streams.values()):
             stream.cancel()
         self.channel.close()

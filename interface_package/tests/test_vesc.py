@@ -152,6 +152,7 @@ class FakeSerial:
 
     port = "/dev/fake"
     is_open = True
+    timeout = 0.05
 
     def __init__(self, reply, chunk=5):
         self.reply, self.chunk, self.sent = reply, chunk, []
@@ -209,6 +210,15 @@ class TestReliableRead(unittest.TestCase):
         self.assertIsNone(vesc.write(self.request(), num_read_bytes=3))
         with self.assertRaises(TimeoutError):
             vesc.get_firmware_version()
+
+    def test_owner_deadline_bounds_a_missing_reply_and_restores_port_timeout(self):
+        vesc = self.make_vesc(b"")
+        vesc.read_deadline = time.monotonic() + 0.025
+        previous = vesc.serial_port.timeout
+        started = time.monotonic()
+        self.assertIsNone(vesc.write(self.request(), num_read_bytes=3))
+        self.assertLess(time.monotonic() - started, 0.1)
+        self.assertEqual(vesc.serial_port.timeout, previous)
 
     def test_write_without_read_only_sends(self):
         vesc = self.make_vesc(VERSION_REPLY)

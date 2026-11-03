@@ -10,6 +10,7 @@ import csv
 import datetime
 import math
 import pathlib
+import tempfile
 import threading
 import time
 
@@ -105,13 +106,18 @@ class Recorder:
         directory = pathlib.Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         now = datetime.datetime.now()
-        path = directory / f"{now:%Y-%m-%d_%H%M%S}.csv"
-        file = open(path, "w", newline="")
-        file.write(f"# HIL rig recording, started {now.isoformat(timespec='seconds')}\n")
-        for name, value in notes:
-            file.write(f"# {name}: {value}\n")
-        writer = csv.writer(file)
-        writer.writerow(COLUMNS)
+        file = tempfile.NamedTemporaryFile(mode="w", prefix=f"{now:%Y-%m-%d_%H%M%S}_",
+                                           suffix=".csv", dir=directory, delete=False, newline="")
+        path = pathlib.Path(file.name)
+        try:
+            file.write(f"# HIL rig recording, started {now.isoformat(timespec='seconds')}\n")
+            for name, value in notes:
+                file.write(f"# {name}: {value}\n")
+            writer = csv.writer(file)
+            writer.writerow(COLUMNS)
+        except OSError:
+            file.close()
+            raise
         with self.lock:
             self.file, self.writer, self.path = file, writer, path
             self.rows, self.started = 0, time.monotonic()

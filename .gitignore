@@ -2,6 +2,7 @@
 HIL_venv/
 venv/
 .venv/
+.dev/
 env/
 
 # Byte-compiled / cache
