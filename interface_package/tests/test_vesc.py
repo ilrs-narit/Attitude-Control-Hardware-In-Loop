@@ -56,6 +56,7 @@ class SimulatedVESC:
             rpm=self._rpm,
             v_in=v_in,
             avg_input_current=abs(self._current),
+            avg_motor_current=self._current,
         )
 
     def __exit__(self, *args):
@@ -91,10 +92,11 @@ RealVESC = vesc_interface.VESC  # vesc_interface.VESC gets patched by the tests
 POLE_PAIRS = 7  # VESCInterface.pole_pairs
 
 
-def make_measurements(rpm, v_in, current_in=0.0):
+def make_measurements(rpm, v_in, current_in=0.0, current_motor=0.0):
     """VESC measurements of a motor turning at rpm: the VESC reports electrical
     rpm, rpm * pole pairs, like the real one"""
-    return types.SimpleNamespace(rpm=rpm * POLE_PAIRS, v_in=v_in, avg_input_current=current_in)
+    return types.SimpleNamespace(rpm=rpm * POLE_PAIRS, v_in=v_in, avg_input_current=current_in,
+                                 avg_motor_current=current_motor)
 
 
 class VESCInterfaceTestBase(unittest.TestCase):
@@ -280,12 +282,12 @@ class TestDisabledMotors(VESCInterfaceTestBase):
     def test_control_feedback_and_close_skip_disabled(self):
         self.hil.RW_motor_init([False, True, False, False])
         two = self.hil.RW_motor_two
-        two.get_measurements.return_value = make_measurements(5, 6, 7)
+        two.get_measurements.return_value = make_measurements(5, 6, 7, 2)
         self.hil.current_control(1, 2, 3, 4)
         two.set_current.assert_called_once_with(2)
         self.assertEqual(
             self.hil.feedback(),
-            [None, {"rpm": 5, "watt": 42, "v_in": 6}, None, None],
+            [None, {"rpm": 5, "watt": 42, "v_in": 6, "I_in": 7, "torque": 2 * self.hil.Km}, None, None],
         )
         self.hil.motor_close()
         two.__exit__.assert_called_once_with(None, None, None)
@@ -299,15 +301,15 @@ class TestFeedback(VESCInterfaceTestBase):
         motors = self.init_motors()
         for motor in motors:
             motor.get_measurements.return_value = types.SimpleNamespace(
-                rpm=7000, v_in=24.0, avg_input_current=0.0
+                rpm=7000, v_in=24.0, avg_input_current=0.0, avg_motor_current=0.0
             )  # electrical rpm straight from the VESC
         self.assertEqual([f["rpm"] for f in self.hil.feedback()], [1000.0] * 4)
 
-    def test_returns_rpm_watt_v_in_per_motor(self):
+    def test_returns_rpm_watt_v_in_current_torque_per_motor(self):
         motors = self.init_motors()
         for i, motor in enumerate(motors):
             motor.get_measurements.return_value = make_measurements(
-                1000 * (i + 1), 24.0 + i, 0.5 * (i + 1)
+                1000 * (i + 1), 24.0 + i, 0.5 * (i + 1), -2.0 * (i + 1)
             )
         feedback = self.hil.feedback()
         self.assertEqual(len(feedback), 4)
@@ -318,6 +320,8 @@ class TestFeedback(VESCInterfaceTestBase):
                     "rpm": 1000 * (i + 1),
                     "watt": (24.0 + i) * 0.5 * (i + 1),
                     "v_in": 24.0 + i,
+                    "I_in": 0.5 * (i + 1),
+                    "torque": self.hil.Km * -2.0 * (i + 1),  # signed, from the motor current
                 },
             )
 

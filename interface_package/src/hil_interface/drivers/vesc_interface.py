@@ -207,8 +207,9 @@ class VESCInterface:
 
         Returns:
             list: one per motor, dict {"rpm": motor rpm (the VESC electrical rpm / pole_pairs),
-                "watt": W (v_in * input current), "v_in": V}, or None for a motor that
-                did not respond or is disabled
+                "watt": W (v_in * input current), "v_in": V, "I_in": A input current,
+                "torque": Nm the motor makes, Km * motor current}, or None for a motor
+                that did not respond or is disabled
         """
         feedback = []
         for motor in self._motors():
@@ -224,6 +225,7 @@ class VESCInterface:
                     "watt": v_in * current_in,
                     "v_in": v_in,
                     "I_in": current_in,
+                    "torque": self.Km * measurements.avg_motor_current,
                 }
             )
 

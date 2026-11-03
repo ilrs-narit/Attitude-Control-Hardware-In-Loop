@@ -36,6 +36,7 @@ message RWMotor {
     double rpm = 2;         // motor rpm (VESC electrical rpm / 7 pole pairs), NaN: this VESC did not answer
     double power = 3;       // W, v_in * input current
     double vin = 4;         // V, input voltage
+    double torque = 5;      // Nm the motor makes, Km x the measured motor current
 }
 
 message RWTele{
@@ -93,7 +94,8 @@ service HardwareService {
     rpc SubscribeRWTele(RWTeleSubscribeRequest) returns (stream RWTele);
 
     // the mass commands return once the servo took the command, not when the
-    // mass got there: watch SubscribeMassDist for that
+    // mass got there: watch SubscribeMassDist for that. A servo still moving
+    // refuses a move or home: FAILED_PRECONDITION, send it again once it stopped
 
     // moves one mass to a position from the zero point
     rpc SetMassPosition(MassPositionCommand) returns (MassCommandReply);

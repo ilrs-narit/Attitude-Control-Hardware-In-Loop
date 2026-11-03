@@ -26,7 +26,7 @@ from concurrent import futures
 
 import grpc
 
-from .drivers.rs_interface import MAX_ACC, MAX_DIST_M, MAX_SPEED, BUS_ERRORS, RSInterface
+from .drivers.rs_interface import MAX_ACC, MAX_DIST_M, MAX_SPEED, BUS_ERRORS, RefusedError, RSInterface
 from .drivers.vesc_interface import VESCInterface
 from .drivers.vn_interface import VNInterface
 from .grpc_gen import hardware_pb2, hardware_pb2_grpc
@@ -37,7 +37,10 @@ GRPC_PORT = 50051
 # the UI 3 make 7, the rest is for the unary commands (torques at 200 Hz)
 GRPC_WORKERS = 32
 PUBLISH_PERIOD = 0.005  # s, 200 Hz
-IMU_TIMEOUT = 0.1  # s without a new HWT101 reading before the node stops
+# s without a new HWT101 reading before the node stops. Not 0.1: on the shared
+# bus a read now and then fails (a late servo frame, 50 ms reply timeout), a
+# turn with mass commands too went past 0.1 s on the rig and stopped the node
+IMU_TIMEOUT = 0.5
 COMMAND_TIMEOUT = 0.5  # s a mass or torque command waits for its thread to take it
 DEFAULT_SPEED = MAX_SPEED  # motor rpm when a mass command has no speed, 3000
 MAX_TORQUE_NM = 0.05  # reaction wheel torque limit, about 5.4 A at Km 0.00925
@@ -170,13 +173,18 @@ class InterfaceNode:
         return self._queue(self.mass_commands, method, args)
 
     def _read_imu(self):
-        """HWT101 reader function
+        """HWT101 reader function, in the frame of the VN-100 roll and pitch
+
+        The HWT101 counts about z up, the VN-100 body frame has z down (NED):
+        on the rig the HWT101 z rate was -1.00 x the VN-100 one (2026-11-02),
+        and mixing the two made the RW yaw loop push away from its goal. So
+        both signs are flipped here, the attitude stream has one frame.
 
         Returns:
             tuple: (z rate rad/s, yaw rad, time.monotonic of the reading)
         """
-        yaw_rate_deg, yaw_deg = self.rs.yaw_imu_read()  # deg/s, deg
-        return math.radians(yaw_rate_deg), math.radians(yaw_deg), time.monotonic()
+        yaw_rate_deg, yaw_deg = self.rs.yaw_imu_read()  # deg/s, deg, z up
+        return -math.radians(yaw_rate_deg), -math.radians(yaw_deg), time.monotonic()
 
     # ---- VESCs: reaction wheels, VESC thread ----
 
@@ -287,18 +295,20 @@ class InterfaceNode:
 
         Args:
             motor_id (int): 1-4
-            feedback (dict): {"rpm", "watt", "v_in"}, None if the VESC did not answer
+            feedback (dict): {"rpm", "watt", "v_in", "torque"}, None if the VESC did not answer
 
         Returns:
             hardware_pb2.RWMotor: NaN values if the VESC did not answer
         """
         if feedback is None:
-            return hardware_pb2.RWMotor(motor_id=motor_id, rpm=math.nan, power=math.nan, vin=math.nan)
+            return hardware_pb2.RWMotor(motor_id=motor_id, rpm=math.nan, power=math.nan, vin=math.nan,
+                                        torque=math.nan)
         return hardware_pb2.RWMotor(
             motor_id=motor_id,
             rpm=feedback["rpm"],
             power=feedback["watt"],
             vin=feedback["v_in"],
+            torque=feedback["torque"],
         )
 
     # ---- command queue, shared by the bus and the VESC thread ----
@@ -488,7 +498,8 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
         them in one turn. A servo that does not answer does not stop the others.
 
         Args:
-            context (grpc.ServicerContext): aborted with UNAVAILABLE on an error
+            context (grpc.ServicerContext): aborted with FAILED_PRECONDITION when
+                every failed servo refused (still moving), UNAVAILABLE on another error
             calls (list): (RSInterface method, motor_id, *args) per command
             done (str): what the others did, for the error, like "went home"
 
@@ -498,7 +509,7 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
         if self.node.rs is None:
             context.abort(grpc.StatusCode.UNAVAILABLE, "the node runs without the RS485 bus (--no-rs485)")
         pending = [(call[1], self.node.queue_mass_command(*call)) for call in calls]
-        failed = []
+        failed, refused_only = [], True
         for motor_id, future in pending:
             try:
                 stamp_ns = self.node.wait_command(future)
@@ -508,11 +519,13 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
                 context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
             except BUS_ERRORS as error:
                 last_error = error
+                refused_only = refused_only and isinstance(error, RefusedError)
                 if motor_id not in failed:
                     failed.append(motor_id)
         if failed:
             others = "" if len({call[1] for call in calls}) == 1 else f", the others {done}"
-            context.abort(grpc.StatusCode.UNAVAILABLE, f"servo {failed} failed ({last_error}){others}")
+            code = grpc.StatusCode.FAILED_PRECONDITION if refused_only else grpc.StatusCode.UNAVAILABLE
+            context.abort(code, f"servo {failed} failed ({last_error}){others}")
 
         reply = hardware_pb2.MassCommandReply()
         reply.stamp.FromNanoseconds(stamp_ns)

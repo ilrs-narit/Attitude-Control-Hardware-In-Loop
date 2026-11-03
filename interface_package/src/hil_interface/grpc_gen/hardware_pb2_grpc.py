@@ -99,7 +99,8 @@ class HardwareServiceServicer:
 
     def SetMassPosition(self, request, context):
         """the mass commands return once the servo took the command, not when the
-        mass got there: watch SubscribeMassDist for that
+        mass got there: watch SubscribeMassDist for that. A servo still moving
+        refuses a move or home: FAILED_PRECONDITION, send it again once it stopped
 
         moves one mass to a position from the zero point
         """
@@ -130,8 +131,9 @@ class HardwareServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def SetRWTorque(self, request, context):
-        """torque of the 4 reaction wheels at once, held until the next command or
-        until the node stops (0 A). Any torque over 0.05 Nm refuses the whole command
+        """torque of the 4 reaction wheels at once, held until the next command, at
+        most 0.2 s (TORQUE_WATCHDOG): then 0 Nm, send again faster than that to keep
+        it. 0 A when the node stops. Any torque over 0.05 Nm refuses the whole command
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

@@ -36,6 +36,11 @@ class InvalidResponseError(IOError):
     """A reply was short or broken, or the servo refused the command"""
 
 
+class RefusedError(InvalidResponseError):
+    """The servo answered status 0 to a move or home, it does that while it is
+    still moving to its last target"""
+
+
 BUS_ERRORS = (NoResponseError, InvalidResponseError)
 
 
@@ -114,6 +119,29 @@ class RSInterface:
         self._last_reply = time.monotonic()
         return reply
 
+    def _realign(self, reply, header):
+        """A frame a servo sent by itself ("move complete") can come in just
+        before a reply and shift it, seen on the rig: fb 01 f3 60 03 0e ... for
+        the IMU, 04 f4 00 f3 fb for a servo, or a whole one, fb 03 f5 02 f5
+        read as the reply of servo 4. Moves the reply to the first place its
+        header could start and reads the bytes still missing.
+
+        Args:
+            reply (bytes): what came, as long as the reply should be
+            header (bytes): the first bytes of the expected reply
+
+        Returns:
+            bytes: the realigned reply, or reply as it was when no header starts in it
+        """
+        buf = reply
+        for _ in range(2):  # the second time with the bytes after a whole stray frame
+            for start in range(1, len(buf)):
+                if header.startswith(buf[start:start + len(header)]):
+                    frame = buf[start:]
+                    return frame[:len(reply)] + self._port.read(max(0, len(reply) - len(frame)))
+            buf += self._port.read(len(reply))
+        return reply
+
     def _servo_address(self, servo_num):
         """Motor address lookup function
 
@@ -157,14 +185,10 @@ class RSInterface:
             return len(frame) == reply_len and frame[:3] == header and _sum8(frame[:-1]) == frame[-1:]
 
         if not valid(reply):
-            # a frame a servo sent by itself ("stop complete") came in with the
-            # reply and shifted it, seen on the rig: 04 f4 00 f3 fb. The reply
-            # is in what came and what follows
-            more = reply + self._port.read(reply_len)
-            start = more.find(header)
-            if start < 0 or not valid(more[start:start + reply_len]):
-                raise InvalidResponseError(f"bad reply from servo {servo_num}: {more.hex(' ')}")
-            reply = more[start:start + reply_len]
+            realigned = self._realign(reply, header)
+            if not valid(realigned):
+                raise InvalidResponseError(f"bad reply from servo {servo_num}: {reply.hex(' ')}")
+            reply = realigned
         return reply[3:-1]
 
     def _servo_command(self, servo_num, data, refused_ok=False):
@@ -179,11 +203,12 @@ class RSInterface:
         Raises:
             ValueError: servo_num is not 1-4
             NoResponseError: the servo did not answer
-            InvalidResponseError: the reply is broken, or the servo refused
+            InvalidResponseError: the reply is broken
+            RefusedError: the servo refused, it is still moving
         """
         status = self._servo_request(servo_num, data, 5)[0]
         if status == 0 and not refused_ok:
-            raise InvalidResponseError(f"servo {servo_num} refused the command")
+            raise RefusedError(f"servo {servo_num} refused the command, still moving?")
 
     @staticmethod
     def _clamp(value, low, high):
@@ -236,12 +261,16 @@ class RSInterface:
         reply = self._transact(request + _crc16(request), reply_len, IMU_GUARD)
         if not reply:
             raise NoResponseError("no answer from the IMU")
-        if (
-            len(reply) != reply_len
-            or reply[:3] != bytes([self._imu_addr, 3, 2 * count])
-            or _crc16(reply[:-2]) != reply[-2:]
-        ):
-            raise InvalidResponseError(f"bad IMU reply: {reply.hex(' ')}")
+        header = bytes([self._imu_addr, 3, 2 * count])
+
+        def valid(frame):
+            return len(frame) == reply_len and frame[:3] == header and _crc16(frame[:-2]) == frame[-2:]
+
+        if not valid(reply):
+            realigned = self._realign(reply, header)
+            if not valid(realigned):
+                raise InvalidResponseError(f"bad IMU reply: {reply.hex(' ')}")
+            reply = realigned
         return [int.from_bytes(reply[i:i + 2], "big") for i in range(3, 3 + 2 * count, 2)]
 
     def yaw_imu_read(self):

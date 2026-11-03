@@ -98,7 +98,7 @@ from hil_interface.hardware_node import (  # noqa: E402
     HardwareServicer,
     InterfaceNode,
 )
-from hil_interface.drivers.rs_interface import MAX_DIST_M, BUS_ERRORS  # noqa: E402
+from hil_interface.drivers.rs_interface import MAX_DIST_M, BUS_ERRORS, RefusedError  # noqa: E402
 from hil_interface.grpc_gen import hardware_pb2, hardware_pb2_grpc  # noqa: E402
 
 # per topic: the stub method name and its request message
@@ -184,14 +184,17 @@ class FakeRS:
 
     def __init__(self):
         self.delay = 0.001  # s per transaction
-        self.yaw_rate_deg = 90.0
-        self.yaw_deg = 45.0
+        # as the HWT101 reads them, z up: the node flips them into the VN-100
+        # frame (z down), the attitude stream has yaw 45 deg, z rate 90 deg/s
+        self.yaw_rate_deg = -90.0
+        self.yaw_deg = -45.0
         self.yaw_step = 0.0  # deg added to the yaw on every read, to see new readings
         self.positions = [0.1, 0.2, 0.3, 0.4]  # m
         self.answers = [True, True, True, True]
         self.imu_fails = 0  # the next reads that fail
         self.imu_dead = False  # every read fails
         self.move_fails = 0  # the next moves that get no answer
+        self.move_refusals = 0  # the next moves the servo refuses, still moving
         # per command sent: ("abs" or "rel", servo_num, dist, speed, acc), ("home", servo_num)
         # or ("stop_rel" or "stop_abs", servo_num, acc)
         self.moves = []
@@ -220,6 +223,9 @@ class FakeRS:
         if self.move_fails > 0:
             self.move_fails -= 1
             raise BUS_ERRORS[0]("no answer from the servo")
+        if self.move_refusals > 0:
+            self.move_refusals -= 1
+            raise RefusedError(f"servo {move[1]} refused the command, still moving?")
         self.moves.append(move)
         kind, index = move[0], move[1] - 1  # the mass gets there at once
         if kind == "abs":
@@ -252,7 +258,7 @@ class FakeRW:
     def __init__(self):
         self.delay = 0.002  # s for the 4 VESCs
         self.feedback_values = [
-            {"rpm": 1000.0 * i, "watt": 1.5 * i, "v_in": 24.0} for i in (1, 2, 3, 4)
+            {"rpm": 1000.0 * i, "watt": 1.5 * i, "v_in": 24.0, "torque": 0.01 * i} for i in (1, 2, 3, 4)
         ]  # None in a slot: that VESC did not answer
         self.feedback_error = None  # raised by feedback when set, like a pulled USB cable
         self.torque_error = None  # raised by torque_control when set
@@ -312,10 +318,10 @@ class TestInterfaceNode(NodeTestBase):
         msg = collect(node.attitude_topic, 0.05)[-1]
         self.assertAlmostEqual(msg.roll, 0.1)
         self.assertAlmostEqual(msg.pitch, 0.2)
-        self.assertAlmostEqual(msg.yaw, math.pi / 4)  # 45 deg from the HWT101
+        self.assertAlmostEqual(msg.yaw, math.pi / 4)  # -45 deg from the HWT101, z up
         self.assertAlmostEqual(msg.x_rate, 0.3)
         self.assertAlmostEqual(msg.y_rate, 0.4)
-        self.assertAlmostEqual(msg.z_rate, math.pi / 2)  # 90 deg/s from the HWT101
+        self.assertAlmostEqual(msg.z_rate, math.pi / 2)  # -90 deg/s from the HWT101, z up
 
     def test_attitude_quaternion_is_zyx_of_roll_pitch_yaw(self):
         node = self.start_node()
@@ -403,10 +409,19 @@ class TestInterfaceNode(NodeTestBase):
         time.sleep(0.2)
         self.assertTrue(node.is_alive())
 
+    def test_imu_failing_for_0_2_s_does_not_stop_the_node(self):
+        # seen on the rig: a turn with mass commands and a failed read took over 0.1 s
+        node = self.start_node()
+        self.rs.imu_dead = True
+        time.sleep(0.2)
+        self.rs.imu_dead = False
+        time.sleep(0.2)
+        self.assertTrue(node.is_alive())
+
     def test_silent_imu_stops_the_node(self):
         node = self.start_node()
         self.rs.imu_dead = True
-        deadline = time.time() + 1.0
+        deadline = time.time() + 2.0
         while node.is_alive() and time.time() < deadline:
             time.sleep(0.01)
         self.assertFalse(node.is_alive())
@@ -449,6 +464,7 @@ class TestRWTele(NodeTestBase):
         self.assertEqual([m.rpm for m in msg.motors], [1000.0, 2000.0, 3000.0, 4000.0])
         self.assertEqual([m.power for m in msg.motors], [1.5, 3.0, 4.5, 6.0])
         self.assertEqual([m.vin for m in msg.motors], [24.0] * 4)
+        self.assertEqual([m.torque for m in msg.motors], [0.01, 0.02, 0.03, 0.04])
 
     def test_vesc_that_does_not_answer_is_nan(self):
         self.rw.feedback_values[1] = None
@@ -459,6 +475,7 @@ class TestRWTele(NodeTestBase):
         self.assertTrue(math.isnan(motor.rpm))
         self.assertTrue(math.isnan(motor.power))
         self.assertTrue(math.isnan(motor.vin))
+        self.assertTrue(math.isnan(motor.torque))
 
     def test_nan_before_the_first_reading(self):
         self.rw.delay = 0.05  # the first feedback arrives only after a while
@@ -684,6 +701,13 @@ class TestMassCommands(ServerTestBase):
         self.assertEqual(caught.exception.code(), grpc.StatusCode.UNAVAILABLE)
         self.assertEqual(caught.exception.details(), "servo [1] failed (no answer from the servo), the others stopped")
         self.assertEqual([move[1] for move in self.rs.moves], [2, 2, 3, 3, 4, 4])
+
+    def test_refused_move_is_failed_precondition(self):
+        self.rs.move_refusals = 1
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.set_mass(motor_id=1, position=0.1)
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("refused the command, still moving?", caught.exception.details())
 
     def test_stop_one_servo_without_answer_names_only_it(self):
         self.rs.move_fails = 1

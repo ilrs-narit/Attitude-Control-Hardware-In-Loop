@@ -58,16 +58,18 @@ class MassDistance(_message.Message):
     def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., dist_one: _Optional[float] = ..., dist_two: _Optional[float] = ..., dist_three: _Optional[float] = ..., dist_four: _Optional[float] = ...) -> None: ...
 
 class RWMotor(_message.Message):
-    __slots__ = ("motor_id", "rpm", "power", "vin")
+    __slots__ = ("motor_id", "rpm", "power", "vin", "torque")
     MOTOR_ID_FIELD_NUMBER: _ClassVar[int]
     RPM_FIELD_NUMBER: _ClassVar[int]
     POWER_FIELD_NUMBER: _ClassVar[int]
     VIN_FIELD_NUMBER: _ClassVar[int]
+    TORQUE_FIELD_NUMBER: _ClassVar[int]
     motor_id: int
     rpm: float
     power: float
     vin: float
-    def __init__(self, motor_id: _Optional[int] = ..., rpm: _Optional[float] = ..., power: _Optional[float] = ..., vin: _Optional[float] = ...) -> None: ...
+    torque: float
+    def __init__(self, motor_id: _Optional[int] = ..., rpm: _Optional[float] = ..., power: _Optional[float] = ..., vin: _Optional[float] = ..., torque: _Optional[float] = ...) -> None: ...
 
 class RWTele(_message.Message):
     __slots__ = ("header", "motors")

@@ -123,7 +123,7 @@ class FakeBus:
         else:
             self._reply = self._answer(request) or b""
         self.imu_swallows_next = 0xFF in request + self._reply
-        if self.late:
+        if self.late and len(request) > len(IMU_GUARD):  # the guard gets no reply
             self._reply, self.late = self.late + self._reply, b""
         if self.corrupt and self._reply:
             self._reply = bytes([self._reply[0] ^ 1]) + self._reply[1:]
@@ -227,6 +227,12 @@ class TestImu(RSInterfaceTestBase):
         self.bus.corrupt = True
         with self.assertRaises(rs_interface.InvalidResponseError):
             self.rs.yaw_imu_read()
+
+    def test_reply_shifted_by_a_late_servo_frame_is_found(self):
+        # on the rig: fb 01 f3 60 03 0e ..., a servo frame came first
+        self.bus.late = bytes.fromhex("fb01f3")
+        self.bus.imu_words = [0, 0, 0, 0, 0, 0, 8192]
+        self.assertEqual(self.rs.yaw_imu_read(), [0.0, 45.0])
 
     def test_late_frame_in_the_buffer_is_dropped(self):
         # an MKS servo sends "move complete" by itself, it must not be taken
@@ -382,6 +388,13 @@ class TestStopAndHome(RSInterfaceTestBase):
         self.bus.late = bytes.fromhex("04f400f3")
         self.servos[3]._pos = 0x201E
         self.assertAlmostEqual(self.rs.servo_position_read_axis(4), AXIS_SIGN * 0x201E / COUNTS_PER_REV * PITCH_M)
+
+    def test_reply_after_a_whole_frame_of_another_servo_is_found(self):
+        # on the rig: fb 03 f5 02 f5, the "move complete" of servo 3, read as
+        # the reply of servo 4
+        self.bus.late = bytes.fromhex("fb03f502f5")
+        self.rs.servo_move_abs_axis(4, 0.01)
+        self.assertEqual(self.servos[3].commands[-1][0], 0xF5)
 
     def test_garbage_without_the_reply_raises(self):
         self.servos[3].answers = False
