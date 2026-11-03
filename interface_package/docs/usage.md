@@ -87,12 +87,15 @@ magenta setpoint on the attitude indicator.
 ### 2. Hold the attitude (RW)
 
 1. Press **RW** (AMB can stay on).
-2. **Hover** holds roll, pitch 0 and the yaw the rig has when you press it.
-   **Moveto** drives to the roll, pitch, yaw (deg) you type.
+2. **Hover** drives roll, pitch and yaw to 0. Yaw 0 is the heading the HWT101
+   had at power on: far from it, the wheels work hard, and a wheel that
+   reaches 7000 rpm stops RW (`wheel N at … rpm`). **Moveto** drives to the
+   roll, pitch, yaw (deg) you type.
 3. The status turns to **holding** once the error stays under 1° for 1 s.
 
-The PD runs on wheels 1, 3, 4: wheel 2 does not turn on the rig and is left
-out (`WHEELS` in `nodes/rw_control.py`).
+The PD runs on all 4 wheels. If a wheel is broken, leave it out with `WHEELS`
+in `nodes/rw_control.py`, for example `(1, 3, 4)`: the other 3 still reach
+all 3 axes.
 
 **With AMB on, use the same roll and pitch for both.** Hover holds (0, 0)
 while the AMB default holds (0.41°, 0.30°): the two fight each other. Either

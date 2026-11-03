@@ -306,10 +306,10 @@ Font License).
   gravity torque off the wheels. Switching one off sends its Stop, **Idle**
   switches both off. The panels of the modes that are on show, the column
   scrolls when both are.
-- **Left with RW on (or Idle), RW control (#5, #6):** **Hover** (roll, pitch
-  0, holds the yaw it has when pressed) and **Moveto** (roll, pitch, yaw in
-  deg) only work in RW mode. The PD uses wheels 1, 3, 4 (`WHEELS` in
-  `nodes/rw_control.py`): wheel 2 does not turn on the rig. **RW Stop**, the status of
+- **Left with RW on (or Idle), RW control (#5, #6):** **Hover** (roll, pitch,
+  yaw 0) and **Moveto** (roll, pitch, yaw in
+  deg) only work in RW mode. The PD uses the wheels in `WHEELS`
+  (`nodes/rw_control.py`), all 4 by default. **RW Stop**, the status of
   the running goal (state in color, holding, goal, body torque, the reason of
   a Stop, red for a fault) and **Set gains** for the PD gains (`SetPDGains`).
 - **Left with AMB on, mass balancing:** **Balance** with the roll and pitch to

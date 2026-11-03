@@ -313,7 +313,7 @@ class UINode:
         goal_box = W.QGroupBox("Reaction wheel goal")
         goal = W.QGridLayout(goal_box)
         goal.setVerticalSpacing(8)
-        self.hover_button = button("Hover   (0, 0, yaw now)", self.on_hover, "primary")
+        self.hover_button = button("Hover   (0, 0, 0)", self.on_hover, "primary")
         goal.addWidget(self.hover_button, 0, 0, 1, 3)
         self.setpoint_spins = []
         for column, name in enumerate(("Roll", "Pitch", "Yaw")):
@@ -725,10 +725,7 @@ class UINode:
 
     def on_hover(self):
         self.rw.execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER))
-        with self.lock:
-            att = self.latest["attitude"]
-        # the node holds the yaw it has when the goal starts, about this one
-        self.setpoint_deg = (0.0, 0.0, math.nan if att is None else math.degrees(att[1].yaw))
+        self.setpoint_deg = (0.0, 0.0, 0.0)
         self.status.showMessage("RW Hover sent")
 
     def on_moveto(self):

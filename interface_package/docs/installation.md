@@ -62,7 +62,7 @@ Later updates go the same way, see [Updating the rig](#updating-the-rig).
 | `grpcio`, `grpcio-tools` | 1.84.0 | every node, regenerating `grpc_gen/` | PyPI |
 | `numpy`, `numpy-quaternion` | 2.5.4, 2024.0.13 | `common`, `control`, `nodes` | PyPI |
 | `clarabel`, `scipy` | 0.11.1, 1.18.1 | `control.mass_balance` (the AMB MPC) | PyPI |
-| `control`, `proxsuite`, `pdaqp` | 0.10.2, 0.8.2, not pinned | `control.reaction_wheel` | PyPI |
+| `control`, `proxsuite`, `pdaqp` | 0.10.2, 0.8.1, 0.7.1 | `control.reaction_wheel` | PyPI |
 
 ### 3. VectorNav SDK
 

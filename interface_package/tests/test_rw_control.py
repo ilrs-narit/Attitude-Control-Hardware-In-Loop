@@ -20,6 +20,7 @@ from concurrent import futures
 from unittest import mock
 
 import grpc
+import numpy as np
 
 # the fakes of the hardware libraries and drivers, imported first
 from tests.test_hardware import FakeRS, FakeRW, FakeVN  # isort: skip
@@ -107,20 +108,28 @@ class TestGoals(RWNodeTestBase):
         self.assertLessEqual(max(wheel), MAX_TORQUE_NM)  # no tolerance, the hardware node has none
         self.assertAlmostEqual(max(wheel), MAX_TORQUE_NM)  # the fake rig needs more, so scaled to the limit
 
-    def test_hover_holds_the_yaw_of_now(self):
-        # the fake rig is at yaw 45 deg: Hover keeps it, roll and pitch go to 0
+    def test_hover_goes_to_zero_on_every_axis(self):
+        # the fake rig is at yaw 45 deg: Hover drives yaw back to 0 too
         stream, _ = self.execute(HOVER, 5)
         stream.cancel()
-        expected = euler_to_quaternion(0.0, 0.0, math.radians(45))
+        expected = euler_to_quaternion(0.0, 0.0, 0.0)
         self.assertAlmostEqual(abs((self.node.q_d.conjugate() * expected).w), 1.0)
 
-    def test_wheel_2_gets_no_torque(self):
-        # wheel 2 does not turn on the rig, see WHEELS
-        stream, statuses = self.execute(HOVER, 20)
+    def test_every_wheel_gets_torque(self):
+        stream, _ = self.execute(HOVER, 20)
         stream.cancel()
-        self.assertEqual({torques[1] for torques in self.rw.torques}, {0.0})
-        self.assertTrue(any(abs(torques[0]) > 0 for torques in self.rw.torques))
-        self.assertGreater(abs(statuses[-1].torque_y), 0)  # the other 3 still turn the body about y
+        for k in range(4):
+            self.assertTrue(any(abs(torques[k]) > 0 for torques in self.rw.torques), f"wheel {k + 1}")
+
+    def test_a_wheel_left_out_gets_no_torque(self):
+        # WHEELS = (1, 3, 4): wheel 2 gets 0, the other 3 still make the body torque
+        control = self.node.control
+        control.use_wheels((1, 3, 4))
+        self.addCleanup(control.use_wheels, (1, 2, 3, 4))
+        for body in np.eye(3) * 0.01:
+            wheels = control._inverse_torque_map(*body)
+            self.assertEqual(wheels[1], 0.0)
+            np.testing.assert_allclose(control._map_matrix @ wheels, body, atol=1e-12)
 
     def test_cancelled_stream_stops_the_wheels(self):
         stream, _ = self.execute(HOVER, 5)

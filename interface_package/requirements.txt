@@ -12,5 +12,5 @@ numpy-quaternion==2024.0.13
 clarabel==0.11.1
 scipy==1.18.1
 control==0.10.2
-proxsuite==0.8.2
-pdaqp  # ponytail: not pinned, take the version from the rig venv (pip show pdaqp on latte)
+proxsuite==0.8.1
+pdaqp==0.7.1

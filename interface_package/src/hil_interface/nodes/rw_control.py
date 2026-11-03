@@ -5,11 +5,11 @@ out) and a gRPC server for the UI (goals in, status out). Runs the PD
 controller of ReactionWheelControl at 200 Hz. Run it from interface_package/,
 with the hardware node running:
 
-    python -m hil_interface.nodes.rw_control
+    python -m hil_interface.rw_control_node
 
 States, see the state machine slide:
     Stop     wheel torques 0 once, then nothing is sent, the wheels coast
-    Hover    drives to roll, pitch 0 and holds the yaw it had at the start, holding once settled
+    Hover    drives to roll, pitch, yaw 0, holding once settled
     Moveto   drives to the goal setpoint, holding once settled
     Manual   the 4 goal wheel torques, sent every step as they are, no controller
 
@@ -32,9 +32,9 @@ import grpc
 import numpy as np
 import quaternion
 
-from ..grpc_gen import hardware_pb2, hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
-from ..common import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion
-from ..control.reaction_wheel import ReactionWheelControl
+from .grpc_gen import hardware_pb2, hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
+from .node import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion
+from .reaction_wheel_control import ReactionWheelControl
 
 GRPC_PORT = 50052
 HARDWARE_HOST = "localhost:50051"
@@ -48,10 +48,6 @@ RECONNECT_PERIOD = 1.0  # s between tries when the hardware node is not there
 SETTLE_ANGLE = math.radians(1.0)  # rad, attitude error under it counts as settled
 SETTLE_RATE = math.radians(0.5)  # rad/s, body rate under it counts as settled
 SETTLE_TIME = 1.0  # s settled before Holding
-# the PD splits the torque over these wheels. Wheel 2 does not turn on the rig
-# (2026-11-02: 0 rpm at 0.045 Nm, its VESC answers and takes 2.3 W, wheel 1
-# made 1509 rpm), the other 3 still reach all 3 axes. (1, 2, 3, 4) once fixed
-WHEELS = (1, 3, 4)
 
 STOP, HOVER, MOVETO, MANUAL = (rw_control_pb2.RW_STOP, rw_control_pb2.RW_HOVER, rw_control_pb2.RW_MOVETO,
                                rw_control_pb2.RW_MANUAL)
@@ -83,7 +79,6 @@ class RWControlNode:
         self.channel = grpc.insecure_channel(host)
         self.hardware = hardware_pb2_grpc.HardwareServiceStub(self.channel)
         self.control = ReactionWheelControl(sf=round(1 / CONTROL_PERIOD))
-        self.control.use_wheels(WHEELS)
 
         self.lock = threading.Lock()
         self.state = STOP
@@ -139,8 +134,7 @@ class RWControlNode:
 
         Args:
             state: HOVER, MOVETO or MANUAL
-            q_d (quaternion.quaternion): goal attitude, Moveto. Hover takes
-                roll, pitch 0 and the yaw of now
+            q_d (quaternion.quaternion): goal attitude, Hover and Moveto
             manual_u (sequence): 4 wheel torques [Nm] within MAX_TORQUE_NM, Manual
 
         Returns:
@@ -153,9 +147,6 @@ class RWControlNode:
             fault = self._fault()
             if fault:
                 raise GoalRefused(fault)
-            if state == HOVER:
-                # hold the heading it has: the HWT101 yaw 0 is wherever it pointed at power on
-                q_d = euler_to_quaternion(0.0, 0.0, self.newest["attitude"][0].yaw)
             self.goal += 1
             self.state, self.q_d = state, q_d
             if manual_u is not None:
@@ -259,6 +250,7 @@ class RWControlNode:
             u = np.asarray(self.control.PD_controller(q_c, w_c, self.q_d, [0.0, 0.0, 0.0]), float)
             # scale all 4 by the same factor, so the body torque keeps its direction
             u *= min(1.0, MAX_TORQUE_NM / max(np.abs(u).max(), 1e-12))
+            print(f"u= {u}")
         # x * (0.05 / x) can round 1 ulp over 0.05, the hardware node would refuse it
         np.clip(u, -MAX_TORQUE_NM, MAX_TORQUE_NM, out=u)
         try:
@@ -338,7 +330,7 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
         """Server stream: runs one goal and streams its status until it ends"""
         q_d = manual_u = None
         if request.state == HOVER:
-            pass  # start_goal takes the yaw of now
+            q_d = euler_to_quaternion(0.0, 0.0, 0.0)
         elif request.state == MANUAL:
             manual_u = (request.torque_motor1, request.torque_motor2, request.torque_motor3, request.torque_motor4)
             # the same check as the hardware node, so a goal it would refuse never starts
