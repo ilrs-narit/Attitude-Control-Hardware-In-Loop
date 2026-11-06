@@ -39,11 +39,22 @@ message AMBStatus {
     bool centering = 10;         // true: the masses go to 0.20 m first, the controller starts when they are there
     repeated uint32 busy = 11;   // masses that did not take the last targets (still moving, or a broken reply), they go on to their old one
     AMBController controller = 12;
+    bool zeroing = 13;           // moving all 4 to encoder position 0, no balance controller running
+    bool homing = 14;            // Home all: MKS go-home command 0x91
 }
 
 message AMBStopRequest {}
+message AMBZeroRequest {}  // move to encoder position 0, without re-zeroing the encoders
+message AMBHomeRequest {}
 
 service AMBControlService {
+    // Stops balancing, sends the driver's go-home command to all 4 motors.
+    rpc HomeAll(AMBHomeRequest) returns (stream AMBStatus);
+
+    // Stops balancing, moves all 4 masses to absolute position 0 and streams
+    // status until there. Stop, faults or stream cancellation stop the move.
+    rpc ZeroMasses(AMBZeroRequest) returns (stream AMBStatus);
+
     // runs one goal and streams its status at 10 Hz. With a mass under the
     // controller's start minimum (MPC 0.01 m, LQI 0.05 m), all 4 go to 0.20 m
     // first (centering). The stream ends after

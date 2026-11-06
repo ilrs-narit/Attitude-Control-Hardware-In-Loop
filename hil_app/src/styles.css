@@ -1,0 +1,464 @@
+:root {
+  --bg: #f4f5f7;
+  --card: #ffffff;
+  --fg: #1c1f24;
+  --muted: #6b7280;
+  --line: #d6d9de;
+  --accent: #2563eb;
+  --ok: #16a34a;
+  --warn: #b45309;
+  --stop: #dc2626;
+  --goal: #c026d3;
+  --sky: #5b8fd6;
+  --ground: #9a6b3f;
+  --mark: #facc15;
+  /* chart series, validated palette slots 1-4 (dataviz validator, light on #ffffff) */
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --series-3: #1baf7a;
+  --series-4: #eda100;
+  --footer: calc(64px + 54px + 24px + max(env(safe-area-inset-bottom), 16px));
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  font-size: 16px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111317;
+    --card: #1b1e24;
+    --fg: #e6e8eb;
+    --muted: #9aa1ab;
+    --line: #2e333b;
+    --accent: #3b82f6;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --goal: #e879f9;
+    --sky: #2f5a94;
+    --ground: #6b4a2b;
+    /* the same slots stepped for the dark surface (validated on #1b1e24) */
+    --series-1: #3987e5;
+    --series-2: #d95926;
+    --series-3: #199e70;
+    --series-4: #c98500;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  padding: 0 16px var(--footer);
+}
+
+h2 {
+  font-size: 1rem;
+  margin: 0;
+}
+
+/* ---- header: link, nodes, what runs ---- */
+
+header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg);
+  padding: calc(env(safe-area-inset-top) + 10px) 0 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 1100px;
+  margin: 0 auto;
+}
+
+.dot {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--stop);
+  flex: none;
+}
+
+.dot.ok,
+.chip.up .dot {
+  background: var(--ok);
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.8rem;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+
+.chip .dot {
+  width: 8px;
+  height: 8px;
+  background: var(--muted);
+}
+
+.stale-flag {
+  color: var(--stop);
+  font-weight: 600;
+}
+
+/* ---- layout ---- */
+
+main {
+  max-width: 1100px;
+  margin: 0 auto;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* unfolded (Fold main screen, laptop): two columns of cards */
+@media (min-width: 760px) {
+  .panel:not([hidden]) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    align-items: start;
+  }
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+}
+
+.row.center {
+  align-items: center;
+}
+
+.wrap {
+  flex-wrap: wrap;
+}
+
+.grow {
+  flex: 1;
+}
+
+.right {
+  text-align: right;
+}
+
+.self-end {
+  align-self: end;
+}
+
+.grid3,
+.grid4 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+
+.grid4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+/* grid items default to min-width: auto, an input's size would push the page wider than the phone */
+.grid3 > *,
+.grid4 > * {
+  min-width: 0;
+}
+
+/* ---- controls ---- */
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.seg label {
+  flex-direction: row;
+  align-items: center;
+  color: var(--fg);
+  font-size: 1rem;
+  min-height: 44px;
+  padding-right: 8px;
+}
+
+input,
+textarea,
+button {
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px;
+  min-width: 0;
+  width: 100%;
+}
+
+.seg input {
+  width: auto;
+}
+
+textarea {
+  font-family: ui-monospace, monospace;
+  font-size: 0.75rem;
+}
+
+button {
+  min-height: 48px;
+  cursor: pointer;
+  width: auto;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+button.danger {
+  border-color: var(--stop);
+  color: var(--stop);
+}
+
+.wide {
+  width: 100%;
+}
+
+/* hold-to-run: no long-press menu, no text selection, no scroll stealing the press */
+button.hold {
+  min-height: 72px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  border: 2px dashed var(--accent);
+  font-weight: 600;
+}
+
+button.hold.held {
+  background: var(--accent);
+  color: #fff;
+  border-style: solid;
+}
+
+/* ---- readouts and status ---- */
+
+.readout b {
+  display: block;
+  font-size: 1.25rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.readout small {
+  display: block;
+  font-variant-numeric: tabular-nums;
+}
+
+.goal {
+  color: var(--goal);
+}
+
+.status {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.status dt {
+  color: var(--muted);
+}
+
+.status dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.state {
+  font-weight: 700;
+  padding-left: 6px;
+  border-left: 4px solid var(--muted);
+}
+
+.state[data-state="STOP"] {
+  border-color: var(--stop);
+}
+
+.state[data-state="HOVER"],
+.state[data-state="MOVETO"],
+.state[data-state="BALANCE"] {
+  border-color: var(--ok);
+}
+
+.state[data-state="MANUAL"] {
+  border-color: var(--warn);
+}
+
+.good {
+  color: var(--ok);
+}
+
+.warn {
+  color: var(--warn);
+}
+
+.fault {
+  color: var(--stop);
+  font-weight: 600;
+}
+
+.muted {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.small {
+  font-size: 0.85rem;
+}
+
+code {
+  word-break: break-all;
+}
+
+canvas {
+  width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+
+/* ---- graphs ---- */
+
+.chart {
+  width: 100%;
+  min-height: 160px;
+}
+
+.chart .u-legend {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+/* the goal lines are named in the card title ("dashed: ..."), time needs no row */
+.chart .u-legend .goal,
+.chart .u-legend .time {
+  display: none;
+}
+
+.numbers {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.numbers th,
+.numbers td {
+  text-align: right;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.numbers th:first-child {
+  text-align: left;
+}
+
+.key {
+  display: inline-block;
+  width: 10px;
+  height: 3px;
+  margin-right: 6px;
+  vertical-align: middle;
+  border-radius: 2px;
+}
+
+.key.s1 {
+  background: var(--series-1);
+}
+.key.s2 {
+  background: var(--series-2);
+}
+.key.s3 {
+  background: var(--series-3);
+}
+.key.s4 {
+  background: var(--series-4);
+}
+
+/* ---- footer: STOP ALL and the tabs, on every tab ---- */
+
+footer {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+  /* WebView may report no inset over Android gesture navigation: keep the
+     tabs off the gesture handle anyway */
+  padding: 8px 16px max(env(safe-area-inset-bottom), 16px);
+}
+
+.stop {
+  display: block;
+  width: 100%;
+  max-width: 1100px;
+  margin: 0 auto;
+  min-height: 64px;
+  background: var(--stop);
+  border-color: var(--stop);
+  color: #fff;
+  font-size: 1.4rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+nav {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  max-width: 1100px;
+  margin: 6px auto 0;
+}
+
+nav button {
+  border: none;
+  background: none;
+  min-height: 48px;
+  color: var(--muted);
+  border-radius: 0;
+  border-top: 3px solid transparent;
+}
+
+nav button[aria-selected="true"] {
+  color: var(--fg);
+  font-weight: 600;
+  border-top-color: var(--accent);
+}
+
+[hidden] {
+  display: none !important;
+}

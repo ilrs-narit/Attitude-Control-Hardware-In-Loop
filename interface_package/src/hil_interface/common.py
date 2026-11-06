@@ -2,14 +2,19 @@
 a fixed rate in its own thread, Topic holds the newest message for the gRPC
 streams, like a ROS timer and a ROS topic with depth 1. euler_to_quaternion
 is the one attitude convention of the rig. SERVER_OPTIONS are the gRPC
-server options of the control nodes.
+server options of the control nodes; serve starts a node's gRPC servers.
 
-    from hil_interface.common import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion
+    from hil_interface.common import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion, serve
 """
 
+import hmac
+import os
 import threading
 import time
+from concurrent import futures
+from pathlib import Path
 
+import grpc
 import quaternion
 
 # the server pings every client each second and drops one that does not answer
@@ -23,6 +28,80 @@ SERVER_OPTIONS = [
     ("grpc.http2.ping_timeout_ms", 1000),
     ("grpc.http2.max_pings_without_data", 0),
 ]
+
+# the TLS server of a node listens on its port + this (50061 hardware, 50062
+# RW, 50063 AMB), next to the plain one on loopback
+TLS_PORT_OFFSET = 10
+
+
+class TokenAuth(grpc.ServerInterceptor):
+    """Refuses every call without `authorization: Bearer <token>`"""
+
+    def __init__(self, token):
+        self._expected = f"Bearer {token}".encode()
+        self._deny = grpc.unary_unary_rpc_method_handler(
+            lambda request, context: context.abort(grpc.StatusCode.UNAUTHENTICATED, "token rejected"))
+
+    def intercept_service(self, continuation, handler_call_details):
+        sent = dict(handler_call_details.invocation_metadata or ()).get("authorization", "")
+        if hmac.compare_digest(sent.encode(), self._expected):
+            return continuation(handler_call_details)
+        return self._deny
+
+
+def tls_files(directory):
+    """(server credentials, token) from cert.pem, key.pem and token in
+    directory (tools/tls_setup.sh makes them), None without the directory"""
+    if not directory:
+        return None
+    path = Path(directory)
+    try:
+        cert = (path / "cert.pem").read_bytes()
+        key = (path / "key.pem").read_bytes()
+        token = (path / "token").read_text().strip()
+    except OSError as error:
+        print(f"no TLS server: {error}", flush=True)
+        return None
+    if len(token) < 16:
+        print(f"no TLS server: the token in {path} is shorter than 16 characters", flush=True)
+        return None
+    return grpc.ssl_server_credentials([(key, cert)]), token
+
+
+def serve(add_servicer, port, workers=8, options=None):
+    """Starts a node's gRPC servers and returns them.
+
+    The plain one on HIL_BIND_ADDRESS:port (127.0.0.1 by default) is for the
+    other nodes and the SSH tunnel of the laptop UI. When HIL_TLS_DIR holds the
+    TLS files, a second one on HIL_TLS_ADDRESS (default every interface) at
+    port + TLS_PORT_OFFSET is for the phone app: encrypted, and every call
+    needs the token. Both get the same options, so a client that drops off
+    the WiFi ends its goal the same way.
+
+    Args:
+        add_servicer (callable): adds the node's one servicer to a server
+        port (int): the node's plain port
+    """
+    def server(interceptors=()):
+        s = grpc.server(futures.ThreadPoolExecutor(max_workers=workers),
+                        interceptors=interceptors, options=options)
+        add_servicer(s)
+        return s
+
+    plain = server()
+    plain.add_insecure_port(f"{os.environ.get('HIL_BIND_ADDRESS', '127.0.0.1')}:{port}")
+    servers = [plain]
+    tls = tls_files(os.environ.get("HIL_TLS_DIR"))
+    if tls:
+        credentials, token = tls
+        secure = server([TokenAuth(token)])
+        address = f"{os.environ.get('HIL_TLS_ADDRESS', '0.0.0.0')}:{port + TLS_PORT_OFFSET}"
+        secure.add_secure_port(address, credentials)
+        servers.append(secure)
+        print(f"TLS gRPC on {address}, token needed", flush=True)
+    for s in servers:
+        s.start()
+    return servers
 
 
 class Timer:

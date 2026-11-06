@@ -12,7 +12,9 @@ Environment=PYTHONPATH=src
 # Remote access requires an explicit bind address and operator IP allowlist.
 Environment=HIL_BIND_ADDRESS=127.0.0.1
 IPAddressDeny=any
-IPAddressAllow=localhost
+# the phone app's TLS port (port + 10, token needed) from the rig's WiFi only
+Environment=HIL_TLS_DIR=/home/lunarteam/.config/hil-tls
+IPAddressAllow=localhost 192.168.68.0/22
 # --no-rs485 runs without the RS485 bus (no masses, yaw from the VN-100):
 # sudo systemctl edit hil-hardware, then Environment=HW_ARGS=--no-rs485
 Environment=HW_ARGS=

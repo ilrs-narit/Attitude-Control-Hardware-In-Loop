@@ -1,0 +1,116 @@
+//! The HIL rig app: the reaction wheels, mass balancing and the telemetry of
+//! the rig computer.
+//!
+//! - `link`: connect / disconnect, the shared `Rig` state, goal streams
+//!   - `link::tls`: TLS to the nodes' token ports, the pinned rig certificate
+//!   - `link::gate`: thins the node streams out for the page
+//! - `nodes::hardware`: the telemetry streams, the mass stop
+//! - `nodes::rw`: RW goals, Stop, gains, the Manual deadman
+//! - `nodes::amb`: the Balance goal and its Stop
+//!
+//! The Rust side owns the gRPC streams; the page gets them through Tauri
+//! channels at `link::gate::SHOW_PERIOD`, not at the node's 200 Hz.
+
+mod link;
+mod nodes;
+
+use nodes::{amb, hardware, rw};
+
+use serde::Serialize;
+use tauri::State;
+
+/// The node protos, from ../../interface_package/proto (build.rs)
+mod pb {
+    pub mod hardware {
+        tonic::include_proto!("hil.hardware.v1");
+    }
+    pub mod rw {
+        tonic::include_proto!("hil.rw_control.v1");
+    }
+    pub mod amb {
+        tonic::include_proto!("hil.amb_control.v1");
+    }
+}
+
+/// A gRPC error as the page shows it. A node's refusal (its fault reason)
+/// and a link failure (link::tls) are sentences already; the rest
+/// keep their code.
+fn status_text(e: tonic::Status) -> String {
+    use tonic::Code;
+    match e.code() {
+        Code::FailedPrecondition | Code::InvalidArgument | Code::Unavailable => {
+            e.message().to_owned()
+        }
+        Code::DeadlineExceeded => "the node did not answer in time".into(),
+        Code::Unauthenticated => "the rig refused the token, check it in Settings".into(),
+        code => format!("{code:?}: {}", e.message()),
+    }
+}
+
+/// What STOP ALL did, one line per part
+#[derive(Serialize)]
+struct StopAll {
+    ok: bool,
+    lines: Vec<String>,
+}
+
+/// STOP ALL, no question first: the masses, RW and AMB stop at once, each
+/// with its own timeout so one hung node does not hold up the others. A
+/// Stop without an answer cancels that goal stream (rw::stop, amb::stop).
+#[tauri::command]
+async fn stop_all(rig: State<'_, link::Rig>) -> Result<StopAll, String> {
+    let (masses, rw, amb) =
+        tokio::join!(hardware::stop_masses(&rig), rw::stop(&rig), amb::stop(&rig));
+    let results = [masses, rw, amb];
+    let ok = results.iter().all(Result::is_ok);
+    let lines = results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|e| e))
+        .collect();
+    Ok(StopAll { ok, lines })
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(link::Rig::default())
+        .invoke_handler(tauri::generate_handler![
+            link::has_token,
+            link::forget_rig,
+            link::connect,
+            link::disconnect,
+            link::link_state,
+            hardware::watch_attitude,
+            hardware::watch_wheels,
+            hardware::watch_masses,
+            rw::rw_execute,
+            rw::rw_stop,
+            rw::manual_alive,
+            rw::set_pd_gains,
+            rw::set_lqr_weights,
+            amb::amb_execute,
+            amb::amb_stop,
+            stop_all
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_is_the_reason() {
+        let refused =
+            tonic::Status::failed_precondition("no attitude from the hardware node for 0.1 s");
+        assert_eq!(
+            status_text(refused),
+            "no attitude from the hardware node for 0.1 s"
+        );
+        assert_eq!(
+            status_text(tonic::Status::internal("boom")),
+            "Internal: boom"
+        );
+    }
+}

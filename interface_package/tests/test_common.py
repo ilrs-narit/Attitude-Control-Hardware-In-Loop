@@ -1,15 +1,23 @@
-"""Tests for hil_interface/common.py (Timer, Topic), no hardware:
+"""Tests for hil_interface/common.py (Timer, Topic, serve), no hardware:
     python -m unittest tests/test_common.py -v
 """
 
 import math
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
+import grpc
+
 from hil_interface.grpc_gen import hardware_pb2
-from hil_interface.common import Timer, Topic, euler_to_quaternion
+from hil_interface.common import TLS_PORT_OFFSET, Timer, Topic, euler_to_quaternion, serve
 
 
 def make_msg(seq):
@@ -103,6 +111,72 @@ class TestEulerToQuaternion(unittest.TestCase):
         q = euler_to_quaternion(0.0, 0.0, math.radians(270))  # w would be cos(135 deg) < 0
         self.assertGreaterEqual(q.w, 0)
         self.assertAlmostEqual(q.z, -math.sin(math.radians(45)))  # the same as yaw -90 deg
+
+
+def echo_servicer(server):
+    """A unary Ping and a streaming Count, raw bytes"""
+    server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("test.Echo", {
+        "Ping": grpc.unary_unary_rpc_method_handler(lambda request, context: b"pong"),
+        "Count": grpc.unary_stream_rpc_method_handler(lambda request, context: iter([b"1", b"2"])),
+    }),))
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl for tools/tls_setup.sh")
+class TestServe(unittest.TestCase):
+    """The phone-app TLS server needs the token, the plain loopback one does not"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        setup = Path(__file__).parents[1] / "tools" / "tls_setup.sh"
+        subprocess.run([str(setup), self.dir], check=True, capture_output=True)
+        self.token = Path(self.dir, "token").read_text().strip()
+        self.port = free_port()
+        env = {"HIL_TLS_DIR": self.dir, "HIL_BIND_ADDRESS": "127.0.0.1", "HIL_TLS_ADDRESS": "127.0.0.1"}
+        with mock.patch.dict(os.environ, env):
+            self.servers = serve(echo_servicer, self.port)
+        credentials = grpc.ssl_channel_credentials(Path(self.dir, "cert.pem").read_bytes())
+        self.tls = grpc.secure_channel(f"127.0.0.1:{self.port + TLS_PORT_OFFSET}", credentials,
+                                       options=[("grpc.ssl_target_name_override", "hil-rig")])
+
+    def tearDown(self):
+        self.tls.close()
+        for server in self.servers:
+            server.stop(None)
+        shutil.rmtree(self.dir)
+
+    def call(self, method, metadata=()):
+        if method == "Count":
+            return list(self.tls.unary_stream("/test.Echo/Count")(b"", metadata=metadata, timeout=5))
+        return self.tls.unary_unary("/test.Echo/Ping")(b"", metadata=metadata, timeout=5)
+
+    def test_the_token_lets_calls_through(self):
+        bearer = (("authorization", f"Bearer {self.token}"),)
+        self.assertEqual(self.call("Ping", bearer), b"pong")
+        self.assertEqual(self.call("Count", bearer), [b"1", b"2"])
+
+    def test_no_or_wrong_token_is_refused(self):
+        for method in ("Ping", "Count"):
+            for metadata in ((), (("authorization", "Bearer wrong"),), (("authorization", self.token),)):
+                with self.subTest(method=method, metadata=metadata):
+                    with self.assertRaises(grpc.RpcError) as caught:
+                        self.call(method, metadata)
+                    self.assertEqual(caught.exception.code(), grpc.StatusCode.UNAUTHENTICATED)
+
+    def test_plain_loopback_port_needs_no_token(self):
+        with grpc.insecure_channel(f"127.0.0.1:{self.port}") as plain:
+            self.assertEqual(plain.unary_unary("/test.Echo/Ping")(b"", timeout=5), b"pong")
+
+    def test_no_tls_dir_no_tls_server(self):
+        with mock.patch.dict(os.environ, {"HIL_TLS_DIR": ""}):
+            servers = serve(echo_servicer, free_port())
+        self.assertEqual(len(servers), 1)
+        servers[0].stop(None)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,9 @@ def attitude_indicator_class():
             super().__init__()
             self.setMinimumSize(270, 300)
             self.state = None  # roll, pitch, yaw (deg), None before the first message
-            self.target = None  # roll, pitch, yaw (deg, yaw may be NaN), None without a goal
+            self.target = (
+                None  # roll, pitch, yaw (deg, yaw may be NaN), None without a goal
+            )
 
         def set_state(self, roll, pitch, yaw, target=None):
             """New attitude and target (deg), redraws"""
@@ -74,14 +76,20 @@ def attitude_indicator_class():
                 p.drawLine(QPointF(-half, y), QPointF(half, y))
                 if deg % 10 == 0:
                     for x in (-half - 22, half + 4):
-                        p.drawText(QRectF(x, y - 8, 18, 16), Qt.AlignmentFlag.AlignCenter, str(abs(deg)))
+                        p.drawText(
+                            QRectF(x, y - 8, 18, 16),
+                            Qt.AlignmentFlag.AlignCenter,
+                            str(abs(deg)),
+                        )
             p.restore()
 
             if self.target is not None:
                 t_roll, t_pitch = self.target[0], self.target[1]
                 p.save()
                 p.translate(c)
-                p.rotate(-t_roll)  # where the horizon is at the target: bring the white line onto it
+                p.rotate(
+                    -t_roll
+                )  # where the horizon is at the target: bring the white line onto it
                 p.translate(0, t_pitch * ppd)
                 pen = QtGui.QPen(QtGui.QColor(TARGET), 2.5, Qt.PenStyle.DashLine)
                 p.setPen(pen)
@@ -103,20 +111,35 @@ def attitude_indicator_class():
             p.rotate(-roll)
             p.setBrush(QtGui.QColor(TEXT))
             p.setPen(Qt.PenStyle.NoPen)
-            p.drawPolygon(QtGui.QPolygonF([QPointF(0, -r + 2), QPointF(-7, -r + 14), QPointF(7, -r + 14)]))
+            p.drawPolygon(
+                QtGui.QPolygonF(
+                    [QPointF(0, -r + 2), QPointF(-7, -r + 14), QPointF(7, -r + 14)]
+                )
+            )
             p.restore()
             if self.target is not None:
                 p.save()
                 p.translate(c)
                 p.rotate(-self.target[0])
                 p.setBrush(QtGui.QColor(TARGET))
-                p.drawPolygon(QtGui.QPolygonF([QPointF(0, -r - 4), QPointF(-6, -r - 15), QPointF(6, -r - 15)]))
+                p.drawPolygon(
+                    QtGui.QPolygonF(
+                        [QPointF(0, -r - 4), QPointF(-6, -r - 15), QPointF(6, -r - 15)]
+                    )
+                )
                 p.restore()
 
             # the rig symbol, fixed: wings and a center dot
             wing = r * 0.42
             for pen_color, width in (("#101010", 7), ("#ffd23f", 4)):
-                p.setPen(QtGui.QPen(QtGui.QColor(pen_color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.setPen(
+                    QtGui.QPen(
+                        QtGui.QColor(pen_color),
+                        width,
+                        Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap,
+                    )
+                )
                 p.drawLine(c + QPointF(-wing, 0), c + QPointF(-wing * 0.35, 0))
                 p.drawLine(c + QPointF(-wing * 0.35, 0), c + QPointF(-wing * 0.35, 9))
                 p.drawLine(c + QPointF(wing * 0.35, 0), c + QPointF(wing, 0))
@@ -140,11 +163,17 @@ def attitude_indicator_class():
                     continue
                 x = tape.center().x() + (deg - yaw) * ppd_tape
                 p.setPen(QtGui.QPen(QtGui.QColor(MUTED), 1.2))
-                p.drawLine(QPointF(x, tape.top()), QPointF(x, tape.top() + (10 if deg % 30 == 0 else 5)))
+                p.drawLine(
+                    QPointF(x, tape.top()),
+                    QPointF(x, tape.top() + (10 if deg % 30 == 0 else 5)),
+                )
                 if deg % 30 == 0:
                     p.setPen(QtGui.QColor(TEXT))
-                    p.drawText(QRectF(x - 20, tape.top() + 11, 40, 18), Qt.AlignmentFlag.AlignCenter,
-                               str((deg + 180) % 360 - 180))
+                    p.drawText(
+                        QRectF(x - 20, tape.top() + 11, 40, 18),
+                        Qt.AlignmentFlag.AlignCenter,
+                        str((deg + 180) % 360 - 180),
+                    )
             if self.target is not None and not math.isnan(self.target[2]):
                 off = (self.target[2] - yaw + 180) % 360 - 180
                 x = tape.center().x() + max(-r, min(r, off * ppd_tape))

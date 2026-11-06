@@ -5,6 +5,7 @@ of test_hardware.py, the AMB node connects to it like on the rig.
     python -m unittest tests/test_amb_control.py -v
 """
 
+import math
 import threading
 import time
 import unittest
@@ -29,18 +30,11 @@ BALANCE = amb_control_pb2.AMBGoal()
 
 
 class TestController(unittest.TestCase):
-    def test_gains_match_the_matlab_initlqr_run(self):
-        # fixtures/ctrl_lqr.json of the mass-balance repo: Kx, Ki that InitLQR.m
-        # saved for Qx diag(100, 100, 50, 50, 25), Qi diag(1, 1), R 50
-        kx, ki = mbc.lqi_gains((100, 100, 50, 50, 25), (1, 1), 50)
-        expected_kx = np.zeros((3, 5))
-        expected_kx[0, 0] = expected_kx[1, 1] = 0.893378893030061
-        expected_kx[0, 2] = expected_kx[1, 3] = 1.8130007824498204
-        expected_kx[2, 4] = 0.6285491871535126
-        expected_ki = np.zeros((3, 2))
-        expected_ki[0, 0] = expected_ki[1, 1] = 0.06955448651271395
-        np.testing.assert_allclose(kx, expected_kx, atol=1e-9)
-        np.testing.assert_allclose(ki, expected_ki, atol=1e-9)
+    def test_lqi_uses_mass_torque_and_the_real_control_period(self):
+        kx, ki, ku = mbc.lqi_gains()
+        self.assertEqual((kx.shape, ki.shape, ku.shape), ((3, 5), (3, 2), (3, 3)))
+        # A constant 1 rad/s must advance roll by the real elapsed seconds.
+        self.assertEqual((mbc.AD_OP @ [0, 0, 1, 0, 0])[0], 3.25)
 
     def test_bad_weights_are_refused(self):
         for qx, qi, r in (((1,) * 5, (1, 1), 0.0), ((1,) * 5, (-1, 1), 1.0), ((float("nan"),) * 5, (1, 1), 1.0)):
@@ -144,6 +138,126 @@ class AMBNodeTestBase(unittest.TestCase):
         return [move for move in self.rs.moves if move[0].startswith("stop")]
 
 
+class TestHomeAll(AMBNodeTestBase):
+    def test_home_all_stops_balance_then_uses_home_commands_for_all_four(self):
+        old = self.stub.Execute(BALANCE, timeout=5.0)
+        self.until(old, lambda s: s.cycle >= 1)
+        sent = len(self.rs.moves)
+        stream = self.stub.HomeAll(amb_control_pb2.AMBHomeRequest(), timeout=5.0)
+        status = self.until(stream, lambda s: s.state == amb_control_pb2.AMB_STOP)
+        moves = self.rs.moves[sent:]
+        self.assertTrue(moves[0][0].startswith("stop"))
+        self.assertEqual([m for m in moves if m[0] == "home"], [("home", i) for i in (1, 2, 3, 4)])
+        self.assertFalse(any(m[0] == "abs" for m in moves))
+        self.assertEqual(status.reason, "Home all complete")
+        self.assertIsNone(self.node.control)
+        old.cancel()
+
+    def test_cancel_stops_homing(self):
+        with mock.patch.object(self.rs, "servo_go_home"):
+            stream = self.stub.HomeAll(amb_control_pb2.AMBHomeRequest(), timeout=5.0)
+            status = self.until(stream, lambda s: s.homing)
+            self.assertTrue(status.zeroing)
+            stream.cancel()
+            deadline = time.monotonic() + 2
+            while self.node.state != amb_control_pb2.AMB_STOP:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertFalse(self.node.homing)
+
+    def test_failed_home_stops_all_motors(self):
+        error = grpc.RpcError()
+        error.code = lambda: grpc.StatusCode.UNAVAILABLE
+        error.details = lambda: "servo home failed"
+        with mock.patch.object(self.node.hardware, "MassGoHome", side_effect=error):
+            with self.assertRaises(grpc.RpcError):
+                next(self.stub.HomeAll(amb_control_pb2.AMBHomeRequest(), timeout=5.0))
+        self.assertEqual(self.node.state, amb_control_pb2.AMB_STOP)
+        self.assertEqual({m[1] for m in self.stops_sent()}, {1, 2, 3, 4})
+
+
+class TestZeroing(AMBNodeTestBase):
+    def test_stops_balance_before_sending_four_absolute_zeros(self):
+        old = self.stub.Execute(BALANCE, timeout=5.0)
+        self.until(old, lambda s: s.cycle >= 1)
+        sent = len(self.rs.moves)
+        stream = self.stub.ZeroMasses(amb_control_pb2.AMBZeroRequest(), timeout=5.0)
+        status = self.until(stream, lambda s: s.state == amb_control_pb2.AMB_STOP)
+        moves = self.rs.moves[sent:]
+        self.assertTrue(moves[0][0].startswith("stop"))
+        self.assertEqual([m for m in moves if m[0] == "abs"],
+                         [("abs", i, 0.0, 2880, 64) for i in (1, 2, 3, 4)])
+        self.assertEqual(status.reason, "masses at zero")
+        self.assertEqual(status.cycle, 0)
+        self.assertEqual(list(status.targets), [0.0] * 4)
+        self.assertIsNone(self.node.control)
+        old.cancel()
+
+    def test_cancel_stops_zeroing_without_starting_a_balance_controller(self):
+        with mock.patch.object(self.rs, "servo_move_abs_axis"):
+            stream = self.stub.ZeroMasses(amb_control_pb2.AMBZeroRequest(), timeout=5.0)
+            status = self.until(stream, lambda s: s.zeroing)
+            self.assertFalse(status.centering)
+            self.assertIsNone(self.node.control)
+            sent = len(self.stops_sent())
+            stream.cancel()
+            deadline = time.monotonic() + 2
+            while self.node.state != amb_control_pb2.AMB_STOP:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertGreater(len(self.stops_sent()), sent)
+
+    def test_zeroing_times_out_if_masses_do_not_move(self):
+        with mock.patch.object(self.rs, "servo_move_abs_axis"), \
+                mock.patch.object(amb_control_node, "ZERO_TIMEOUT", 0.3):
+            stream = self.stub.ZeroMasses(amb_control_pb2.AMBZeroRequest(), timeout=5.0)
+            status = self.until(stream, lambda s: s.state == amb_control_pb2.AMB_STOP)
+        self.assertIn("did not reach zero", status.reason)
+
+    def test_stop_command_ends_zeroing(self):
+        with mock.patch.object(self.rs, "servo_move_abs_axis"):
+            stream = self.stub.ZeroMasses(amb_control_pb2.AMBZeroRequest(), timeout=5.0)
+            self.until(stream, lambda s: s.zeroing)
+            status = self.stub.Stop(amb_control_pb2.AMBStopRequest(), timeout=2.0)
+        self.assertEqual(status.state, amb_control_pb2.AMB_STOP)
+        self.assertFalse(status.zeroing)
+        self.assertEqual(status.reason, "Stop command")
+        stream.cancel()
+
+    def test_tilt_fault_stops_zeroing(self):
+        with mock.patch.object(self.rs, "servo_move_abs_axis"):
+            stream = self.stub.ZeroMasses(amb_control_pb2.AMBZeroRequest(), timeout=5.0)
+            self.until(stream, lambda s: s.zeroing)
+            self.vn.angles[0] = math.radians(46)
+            status = self.until(stream, lambda s: s.state == amb_control_pb2.AMB_STOP)
+        self.assertIn("tilt roll", status.reason)
+        self.assertFalse(status.zeroing)
+
+    def test_busy_servo_is_retried_until_it_reaches_zero(self):
+        error = grpc.RpcError()
+        error.code = lambda: grpc.StatusCode.FAILED_PRECONDITION
+        error.details = lambda: "servo 1 still moving"
+        move = self.node.hardware.SetMassPosition
+        with mock.patch.object(self.node.hardware, "SetMassPosition", wraps=move,
+                               side_effect=[error] + [mock.DEFAULT] * 7):
+            stream = self.stub.ZeroMasses(amb_control_pb2.AMBZeroRequest(), timeout=5.0)
+            status = self.until(stream, lambda s: s.state == amb_control_pb2.AMB_STOP)
+        self.assertEqual(status.reason, "masses at zero")
+        self.assertEqual(self.rs.positions, [0.0] * 4)
+
+    def test_zeroing_is_refused_when_the_stop_failed(self):
+        error = grpc.RpcError()
+        error.code = lambda: grpc.StatusCode.UNAVAILABLE
+        error.details = lambda: "hardware offline"
+        with mock.patch.object(self.node.hardware, "MassStop", side_effect=error):
+            with self.assertRaises(grpc.RpcError) as caught:
+                next(self.stub.ZeroMasses(amb_control_pb2.AMBZeroRequest(), timeout=5.0))
+            self.assertEqual(caught.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            reason = caught.exception.details()
+        self.assertIn("MassStop failed", reason)
+        self.assertFalse(any(m[0] == "abs" for m in self.rs.moves))
+
+
 class TestGoals(AMBNodeTestBase):
     def test_each_step_moves_the_4_masses_at_the_app_speed(self):
         stream = self.stub.Execute(BALANCE, timeout=5.0)
@@ -205,6 +319,7 @@ class TestGoals(AMBNodeTestBase):
 
     def test_positive_roll_moves_masses_1_and_4_out(self):
         # on the rig masses 1 and 4 out lowered the VN-100 roll, see ROLL_SIGN
+        self.rs.positions = [0.2] * 4
         self.vn.angles = [0.05, 0.0, 0.0]
         self.vn.rates = [0.0, 0.0, 0.0]
         time.sleep(0.1)

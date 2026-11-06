@@ -81,9 +81,10 @@ What happens:
 - Then the controller takes one step every 2 s (MPC) or 3.25 s (LQI). The
   status shows the step, the 4 mass targets (dashed in the masses graph) and
   the estimate.
-- **busy** next to a mass means it is still moving and kept its last target,
-  this is normal. **tracking no** means a mass is more than 3 cm behind its
-  target, the targets wait for it.
+- **busy** next to a mass means it is still moving and kept its last target.
+  **tracking no** means a mass is more than 1 mm behind its target; the
+  targets and error integral wait for it. Target travel is limited to about
+  1 mm/s (2 mm per MPC step, 3.25 mm per LQI step).
 
 Balancing is slow: give it several minutes. Watch roll and pitch move to the
 magenta setpoint on the attitude indicator.

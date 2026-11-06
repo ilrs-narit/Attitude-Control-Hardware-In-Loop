@@ -20,7 +20,6 @@ gRPC worker waits for the result (see InterfaceNode.wait_command).
 
 import argparse
 import math
-import os
 import queue
 import time
 from concurrent import futures
@@ -31,7 +30,7 @@ from ..drivers.rs485 import MAX_ACC, MAX_DIST_M, MAX_SPEED, BUS_ERRORS, RefusedE
 from ..drivers.vesc import VESCInterface
 from ..drivers.vn100 import VNInterface
 from ..grpc_gen import hardware_pb2, hardware_pb2_grpc
-from ..common import Timer, Topic, euler_to_quaternion
+from ..common import Timer, Topic, euler_to_quaternion, serve
 
 GRPC_PORT = 50051
 # each open stream holds one worker: the RW control node 2, the AMB node 2 and
@@ -651,10 +650,8 @@ def main():
     if args.no_rs485:
         print("no RS485 bus: yaw and z rate from the VN-100, mass commands refused")
 
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=GRPC_WORKERS))
-    hardware_pb2_grpc.add_HardwareServiceServicer_to_server(HardwareServicer(node), server)
-    server.add_insecure_port(f"{os.environ.get('HIL_BIND_ADDRESS', '127.0.0.1')}:{GRPC_PORT}")
-    server.start()
+    servicer = HardwareServicer(node)
+    servers = serve(lambda server: hardware_pb2_grpc.add_HardwareServiceServicer_to_server(servicer, server), GRPC_PORT, workers=GRPC_WORKERS)
     print(f"gRPC on port {GRPC_PORT}, Ctrl+C to stop")
 
     try:
@@ -663,7 +660,8 @@ def main():
     except KeyboardInterrupt:
         print("Shutting down")
     finally:
-        server.stop(0.5)
+        for server in servers:
+            server.stop(0.5)
         node.close()
 
 

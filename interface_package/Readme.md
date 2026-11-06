@@ -359,16 +359,17 @@ hardware node stops, its streams retry once a second.
 `nodes/amb_control.py` (port 50053, `proto/amb_control.proto`) balances the
 platform with the 4 masses, with the 2 run modes of the
 [mass-balance](https://github.com/ratchanonth60/mass-balance) app, ported to
-`control/mass_balance.py` with its weights, quirks included:
+`control/mass_balance.py` with its geometry and weights:
 
 - **MPC** (`MassBalanceMPC`, the app's default and the goal's default): the
   model linearized at the start positions, 11 states with the 4 masses, a
   constrained QP (Clarabel, like the app) with the rail bounds, `du_max` per
   step and `keepZ` (the sum of the 4 positions stays what it was at the
-  start). One step per 2 s. **XY pre-balanced** picks the app's
-  `ModelInit_PostBalance` preset.
-- **LQI** (`MassBalanceLQI`): gains from the Ts = 1 s model, the error
-  integrated over the real 3.25 s, the Pinv mass solver only. One step per 3.25 s.
+  start). The continuous plant is discretized at its real 2 s period,
+  predicting constant-speed mass travel. **XY pre-balanced** picks the app's
+  `ModelInit_PostBalance` preset; use it only after balancing near the setpoint.
+- **LQI** (`MassBalanceLQI`): gains include the torque of the measured mass
+  positions and their travel over the real 3.25 s period, with the Pinv mass solver.
 
 Each step reads roll, pitch and the body rates from the attitude stream
 (VN-100 roll, pitch, HWT101 z) and the 4 positions, and sends the 4 targets
@@ -380,8 +381,9 @@ Every step is logged to the journal (`journalctl -u hil-amb-control`).
 - With a mass under the start minimum (MPC 0.01 m, LQI 0.05 m, the app's
   `INIT_MIN_D`), **Balance** first moves all 4 together to
   0.20 m (centering, a fault after 240 s), then starts the controller. The targets
-  stay within 0.001-0.495 m and move at most 0.010 m per step. A mass more
-  than 0.030 m behind its target holds the targets (tracking no).
+  stay within 0.001-0.495 m and move at most 2 mm per MPC step or 3.25 mm per
+  LQI step, based on the observed 1 mm/s travel speed. A mass more than 1 mm
+  behind its target holds the targets and error integral (tracking no).
 - The masses move about 1 mm/s at the app's speed, slower than a step: a
   servo still moving refuses the next target and keeps its last one (busy in
   the status), like in the app, which never read the replies.

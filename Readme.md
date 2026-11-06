@@ -1,11 +1,13 @@
 # HardwareInLoop
 
-Software for the hardware-in-the-loop rig. Each folder is its own Python package
-with its own `pyproject.toml`, `requirements.txt` and `Readme.md`:
+Software for the hardware-in-the-loop rig. Each folder has its own `Readme.md`:
 
-| Package | Import name | What it is |
-|---|---|---|
-| [`interface_package`](interface_package/Readme.md) | `hil_interface` | drivers for the reaction wheels, VN-100 IMU and RS485 servos, and the gRPC hardware node |
+| Folder | What it is |
+| --- | --- |
+| [`interface_package`](interface_package/Readme.md) | Python package `hil_interface`: drivers for the reaction wheels, VN-100 IMU and RS485 servos, the gRPC nodes, the PyQt UI |
+| [`hil_app`](hil_app/Readme.md) | operator app for desktop and Android (Tauri: Rust + TypeScript), talks to the nodes over TLS with a token |
+
+The Python setup below is for `interface_package`; `hil_app` has its own build steps.
 
 All packages share one virtual environment in the repo root:
 

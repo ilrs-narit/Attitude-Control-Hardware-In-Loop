@@ -12,6 +12,7 @@ hardware node running:
 States:
     Stop      masses stopped once, then nothing is sent
     Balance   the controller moves the masses to hold the roll, pitch setpoint
+              or ZeroMasses moves all four to their existing encoder zero
 
 A goal is a server stream (Execute): cancelling it stops the masses. The masses
 have no watchdog in the hardware node, a move runs to its target, so every way
@@ -32,10 +33,8 @@ Threads:
 """
 
 import math
-import os
 import threading
 import time
-from concurrent import futures
 
 import grpc
 
@@ -49,7 +48,7 @@ from ..control.mass_balance import (
     MassBalanceLQI,
     MassBalanceMPC,
 )
-from ..common import SERVER_OPTIONS, Timer, Topic
+from ..common import SERVER_OPTIONS, Timer, Topic, serve
 
 GRPC_PORT = 50053
 HARDWARE_HOST = "localhost:50051"
@@ -66,6 +65,8 @@ MASS_ACC = 64
 START_MIN_D = {"mpc": INIT_MIN_D_MPC, "lqi": 0.05}
 CENTER_TOL = 0.003  # m, centering is done when every mass is this close to D0_CENTER
 CENTER_TIMEOUT = 240.0  # s for centering, the masses move about 1 mm/s at MASS_SPEED on the rig
+ZERO_TOL = 0.0005  # m, encoder zero reached within 0.5 mm
+ZERO_TIMEOUT = 600.0  # s, enough for a full 495 mm rail at about 1 mm/s
 RAIL_MARGIN = 0.01  # m, a mass reading past [-margin, D_MAX + margin] is a fault
 # rad, roll or pitch past it is a fault. On the air bearing the unbalanced
 # platform leans on its stop past 30 deg (33.5 seen) while the masses move,
@@ -120,6 +121,8 @@ class AMBControlNode:
         self.kind = "mpc"  # controller of the goal, a CONTROLLERS value
         self.post_balance = False  # MPC model preset
         self.control = None  # MassBalanceMPC or MassBalanceLQI of the goal, None while centering
+        self.zeroing = False
+        self.homing = False
         self.center_deadline = 0.0  # time.monotonic centering must be done by
         self.next_step = 0.0  # time.monotonic of the next controller step
         self.tracking = True
@@ -168,7 +171,7 @@ class AMBControlNode:
 
     # ---- goals, from the gRPC workers ----
 
-    def start_goal(self, setpoint, kind="mpc", post_balance=False):
+    def start_goal(self, setpoint, kind="mpc", post_balance=False, zero_masses=False, home_all=False):
         """Starts a Balance goal with a new controller, it replaces the one running.
         With a mass under START_MIN_D, all 4 go to D0_CENTER first
 
@@ -176,6 +179,8 @@ class AMBControlNode:
             setpoint (tuple): roll, pitch to hold (rad)
             kind (str): "mpc" or "lqi", see CONTROLLERS
             post_balance (bool): MPC only, the "XY pre-balanced" model preset
+            zero_masses (bool): stop balancing and move all four to absolute zero
+            home_all (bool): use the driver's go-home command instead of absolute moves
 
         Returns:
             int: the goal id, for end_goal and to match the statuses
@@ -184,9 +189,14 @@ class AMBControlNode:
             GoalRefused: a fault is there now, or a centering move was refused
         """
         with self.lock:
+            zero_masses = zero_masses or home_all
             fault = self._fault()
             if fault:
                 raise GoalRefused(fault)
+            if zero_masses:
+                self._stop("moving masses to zero")
+                if "MassStop failed" in self.reason:
+                    raise GoalRefused(self.reason)
             error = self._keepalive()
             if error:
                 self._stop(error)
@@ -194,18 +204,21 @@ class AMBControlNode:
             d_now = list(self.d_good)
             self.kind, self.post_balance = kind, post_balance
             self.control = None
-            if min(d_now) < START_MIN_D[kind]:
-                error = self._move_masses([D0_CENTER] * 4)
+            self.zeroing = zero_masses
+            self.homing = home_all
+            if zero_masses or min(d_now) < START_MIN_D[kind]:
+                center = 0.0 if zero_masses else D0_CENTER
+                error = self._home_masses() if home_all else self._move_masses([center] * 4)
                 if error:
                     self._stop(error)
                     raise GoalRefused(f"centering: {error}")
-                self.center_deadline = time.monotonic() + CENTER_TIMEOUT
+                self.center_deadline = time.monotonic() + (ZERO_TIMEOUT if zero_masses else CENTER_TIMEOUT)
             else:
                 self.control = self._new_controller(d_now)
             self.goal += 1
             self.state, self.setpoint = BALANCE, setpoint
             self.next_step = time.monotonic()  # the first step on the next tick
-            self.tracking, self.targets, self.reason = True, [], ""
+            self.tracking, self.targets, self.reason = True, [0.0] * 4 if zero_masses else [], ""
             return self.goal
 
     def _new_controller(self, d_now):
@@ -244,6 +257,8 @@ class AMBControlNode:
         """
         print(f"goal {self.goal} stopped: {reason}", flush=True)
         self.state, self.reason = STOP, reason
+        self.zeroing = False
+        self.homing = False
         try:
             self.hardware.MassStop(hardware_pb2.MassStopCommand(motor_id=0), timeout=COMMAND_TIMEOUT)
         except grpc.RpcError as error:
@@ -265,7 +280,9 @@ class AMBControlNode:
             roll_est=ROLL_SIGN * x_est[0],  # back in the attitude stream frame
             pitch_est=PITCH_SIGN * x_est[1],
             targets=self.targets,
-            centering=self.state == BALANCE and self.control is None,
+            centering=self.state == BALANCE and self.control is None and not self.zeroing,
+            zeroing=self.zeroing,
+            homing=self.homing,
             busy=self.busy,
             controller=next(k for k, v in CONTROLLERS.items() if v == self.kind),
         )
@@ -300,6 +317,17 @@ class AMBControlNode:
             return
         now = time.monotonic()
         d_now = list(self.d_good)
+        if self.zeroing:
+            if max(abs(d) for d in d_now) <= ZERO_TOL:
+                self._stop("Home all complete" if self.homing else "masses at zero")
+            elif now > self.center_deadline:
+                self._stop(f"zeroing: the masses did not reach zero in {ZERO_TIMEOUT:.0f} s")
+            elif self.busy and now >= self.next_step:
+                self.next_step = now + PLANT_T_MPC
+                error = self._move_masses(self.targets)
+                if error:
+                    self._stop(error)
+            return
         if self.control is None:  # centering
             if max(abs(d - D0_CENTER) for d in d_now) <= CENTER_TOL:
                 self.control = self._new_controller(d_now)
@@ -361,6 +389,15 @@ class AMBControlNode:
                     self.busy.append(motor_id)
                     continue
                 return f"SetMassPosition {motor_id}: {error.code().name} {error.details()}"
+        return ""
+
+    def _home_masses(self):
+        """Reuse the hardware node's MKS 0x91 home command for all four motors."""
+        self.busy = []
+        try:
+            self.hardware.MassGoHome(hardware_pb2.MassGoHomeCommand(), timeout=COMMAND_TIMEOUT)
+        except grpc.RpcError as error:
+            return f"Home all: {error.code().name} {error.details()}"
         return ""
 
     def _fault(self):
@@ -427,6 +464,16 @@ class AMBControlServicer(amb_control_pb2_grpc.AMBControlServiceServicer):
 
     def Execute(self, request, context):
         """Server stream: runs one goal and streams its status until it ends"""
+        return self._execute(request, context)
+
+    def ZeroMasses(self, request, context):
+        """Absolute zero moves use the same lease, faults and cancellation as Balance."""
+        return self._execute(amb_control_pb2.AMBGoal(), context, zero_masses=True)
+
+    def HomeAll(self, request, context):
+        return self._execute(amb_control_pb2.AMBGoal(), context, home_all=True)
+
+    def _execute(self, request, context, zero_masses=False, home_all=False):
         setpoint = (request.roll, request.pitch)
         if request.controller not in CONTROLLERS:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"controller {request.controller}, expected AMB_MPC or AMB_LQI")
@@ -434,7 +481,8 @@ class AMBControlServicer(amb_control_pb2_grpc.AMBControlServiceServicer):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT,
                           f"setpoint {setpoint} rad, expected within +-{MAX_TILT:.3f}")
         try:
-            goal = self.node.start_goal(setpoint, CONTROLLERS[request.controller], request.post_balance)
+            goal = self.node.start_goal(setpoint, CONTROLLERS[request.controller], request.post_balance,
+                                        zero_masses, home_all)
         except GoalRefused as error:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
         # runs when the stream ends for any reason, a cancel by the client too
@@ -464,10 +512,8 @@ class AMBControlServicer(amb_control_pb2_grpc.AMBControlServiceServicer):
 def main():
     """Runs the node and its gRPC server until Ctrl+C"""
     node = AMBControlNode()
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8), options=SERVER_OPTIONS)
-    amb_control_pb2_grpc.add_AMBControlServiceServicer_to_server(AMBControlServicer(node), server)
-    server.add_insecure_port(f"{os.environ.get('HIL_BIND_ADDRESS', '127.0.0.1')}:{GRPC_PORT}")
-    server.start()
+    servicer = AMBControlServicer(node)
+    servers = serve(lambda server: amb_control_pb2_grpc.add_AMBControlServiceServicer_to_server(servicer, server), GRPC_PORT, options=SERVER_OPTIONS)
     print(f"gRPC on port {GRPC_PORT}, hardware node at {HARDWARE_HOST}, Ctrl+C to stop")
 
     try:
@@ -476,7 +522,8 @@ def main():
     except KeyboardInterrupt:
         print("Shutting down")
     finally:
-        server.stop(0.5)
+        for server in servers:
+            server.stop(0.5)
         node.close()
 
 

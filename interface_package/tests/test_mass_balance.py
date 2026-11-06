@@ -4,6 +4,7 @@ import os
 import unittest
 
 import numpy as np
+from scipy.integrate import solve_ivp
 
 from hil_interface.control import mass_balance as mb
 
@@ -12,6 +13,26 @@ D0S = (0.02, 0.2, 0.45)
 
 
 class TestModel(unittest.TestCase):
+    def test_zero_torque_preserves_angle_and_integrates_rate(self):
+        m = mb.mpc_model([0.2] * 4)
+        x = np.zeros(11)
+        x[:4] = [math.radians(5), math.radians(-3), 0.01, -0.02]
+        x[7:] = 0.2
+        future = m["ad"] @ x + m["bd"] @ np.full(4, 0.2)
+        np.testing.assert_allclose(future[:2], x[:2] + mb.PLANT_T_MPC * x[2:4], atol=1e-12)
+        np.testing.assert_allclose(future[2:4], x[2:4], atol=1e-12)
+
+    def test_moving_mass_prediction_matches_constant_speed_motion(self):
+        m = mb.mpc_model([0.2] * 4)
+        x = np.zeros(11)
+        x[7:] = 0.2
+        target = np.array([0.202, 0.198, 0.198, 0.202])
+        future = m["ad"] @ x + m["bd"] @ target
+        acceleration = mb._E_OP[2:4] @ (target - 0.2)
+        np.testing.assert_allclose(future[:2], acceleration * mb.PLANT_T_MPC ** 2 / 6, atol=1e-12)
+        np.testing.assert_allclose(future[2:4], acceleration * mb.PLANT_T_MPC / 2, atol=1e-12)
+        np.testing.assert_allclose(future[7:], target, atol=1e-12)
+
     def test_linearization_at_default(self):
         a, e = mb.mpc_linearize([0.2] * 4, 0.0)
         self.assertAlmostEqual(e[2, 0], 0.4691696314, places=6)
@@ -22,17 +43,14 @@ class TestModel(unittest.TestCase):
     def test_11_state_shape(self):
         m = mb.mpc_model([0.2] * 4)
         self.assertEqual((m["ad"].shape, m["bd"].shape, m["gd"].shape), ((11, 11), (11, 4), (11, 2)))
-        self.assertAlmostEqual(m["ad"][7, 7], 0.2)
-        self.assertAlmostEqual(m["bd"][7, 0], 0.8)
+        self.assertAlmostEqual(m["ad"][7, 7], 0.0)
+        self.assertAlmostEqual(m["bd"][7, 0], 1.0)
 
-    def test_matches_model_init_fixture(self):
-        """The fixture is a real ModelInit_PostBalance run (alpha 0.1, Pf 5 Q). Its d_op
-        is not saved: A_op depends on d through 3 combinations, solved from its entries
-        like the Rust test, then every entry is checked."""
+    def test_continuous_geometry_matches_model_init_fixture(self):
+        """Keep the original geometry fixture; its undiscretized Ad is not a valid discrete plant."""
         with open(FIXTURE) as f:
             fx = json.load(f)
         ad = np.array(fx["Ad_op"])
-        self.assertAlmostEqual(fx["alpha"], mb.PRESET_POST_BALANCE["alpha"])
         r0z = mb.PRESET_POST_BALANCE["r0z"]
         sum_d = (ad[2, 0] - mb._A_BASE[2, 0] - r0z * mb._A_R0Z[2, 0]) / mb._A_D[0, 2, 0]
         c = abs(mb._A_D[0, 4, 0])
@@ -40,12 +58,10 @@ class TestModel(unittest.TestCase):
         d12 = (sum_d - ad[4, 0] / c) / 2
         t = ad[4, 1] / c / 2
         d_op = [d12 / 2 - t, d12 / 2 + t, d34 / 2, d34 / 2]
-        m = mb.mpc_model(d_op, post_balance=True)
-        # the fixture's Q11, R and Pf11 are other weights than the hardcoded ones of the
-        # Rust (and so of this port), they are not compared
-        for key, name in (("ad", "Ad_op"), ("bd", "Bd_op"), ("gd", "Gd_op")):
-            np.testing.assert_allclose(m[key], np.array(fx[name]), atol=1e-8, err_msg=name)
-        self.assertEqual(m["n"], fx["N_mpc"])
+        a, e = mb.mpc_linearize(d_op, r0z)
+        np.testing.assert_allclose(a, ad[:5, :5], atol=1e-8)
+        np.testing.assert_allclose(e, ad[:5, 7:], atol=1e-8)
+        self.assertEqual(mb.N_MPC, fx["N_mpc"])
 
     def test_bad_weights(self):
         for w in ({"r": 0.0}, {"q": (1, 2, 3)}, {"qd": -1.0}, {"du_max": float("nan")}):
@@ -56,7 +72,7 @@ class TestModel(unittest.TestCase):
     def test_defaults_are_the_rig_ones(self):
         m = mb.mpc_model([0.2] * 4)
         np.testing.assert_allclose(np.diag(m["q"]), [50, 50, 25, 25, 50, 0.3, 0.3, 5, 5, 5, 5])
-        self.assertEqual((m["du_max"], m["d_track_tol"]), (0.010, 0.030))
+        self.assertEqual((m["du_max"], m["d_track_tol"]), (0.002, 0.001))
         np.testing.assert_allclose(m["pf"], m["q"] * 0.3)
 
 
@@ -101,6 +117,45 @@ def run(mpc, steps, rates_and_angles):
 
 
 class TestLoop(unittest.TestCase):
+    def test_closed_loop_converges_with_masses_moving_at_real_speed(self):
+        cases = ((mb.MassBalanceMPC([0.2] * 4), mb.PLANT_T_MPC, 3.0, 0.0),
+                 (mb.MassBalanceMPC([0.2] * 4, post_balance=True), mb.PLANT_T_MPC, 0.1, -0.007),
+                 (mb.MassBalanceLQI([0.2] * 4), mb.PLANT_T, 5.0, 0.0))
+        for control, dt, angle, r0z in cases:
+            with self.subTest(controller=type(control).__name__, r0z=r0z):
+                d = np.full(4, 0.2)
+                x = np.array([math.radians(angle), -math.radians(angle) / 2, 0, 0, 0])
+                a, e = mb.mpc_linearize(d, r0z)
+                tail = []
+                for _ in range(120):
+                    targets, solved = control.step(d, x)
+                    self.assertTrue(solved)
+                    self.assertLessEqual(np.max(abs(targets - d)), mb.MASS_TRAVEL_SPEED * dt + 1e-7)
+                    # Integrate the continuous plant independently of the discrete predictor.
+                    start = d.copy()
+                    x = solve_ivp(lambda t, y: a @ y + e @ (start + (targets - start) * t / dt),
+                                  (0, dt), x, rtol=1e-9, atol=1e-12).y[:, -1]
+                    d = targets
+                    self.assertLess(np.max(abs(np.degrees(x[:2]))), 6)
+                    tail.append(np.degrees(x[:2]))
+                self.assertLess(np.max(abs(np.array(tail[-20:]))), 0.02)
+
+    def test_waiting_for_masses_does_not_wind_up_integral(self):
+        for control in (mb.MassBalanceMPC([0.2] * 4), mb.MassBalanceLQI([0.2] * 4)):
+            control.step([0.2] * 4, [0.05, 0, 0, 0, 0])
+            integral = control.e_int.copy()
+            targets = control.d_cmd.copy()
+            held, tracking = control.step(targets + 0.04, [0.05, 0, 0, 0, 0])
+            self.assertFalse(tracking)
+            np.testing.assert_array_equal(held, targets)
+            np.testing.assert_array_equal(control.e_int, integral)
+
+    def test_lqi_first_target_respects_start_position_and_speed(self):
+        d0 = np.array([0.189, 0.191, 0.191, 0.190])
+        control = mb.MassBalanceLQI(d0)
+        targets, _ = control.step(d0, [0.01, 0, 0, 0, 0])
+        self.assertLessEqual(np.max(abs(targets - d0)), 0.001 * mb.PLANT_T + 1e-9)
+
     def test_both_presets_solve(self):
         for post in (False, True):
             for d0 in D0S:

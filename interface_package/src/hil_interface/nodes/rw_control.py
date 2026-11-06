@@ -24,17 +24,15 @@ Threads:
 """
 
 import math
-import os
 import threading
 import time
-from concurrent import futures
 
 import grpc
 import numpy as np
 import quaternion
 
 from ..grpc_gen import hardware_pb2, hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
-from ..common import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion
+from ..common import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion, serve
 from ..control.reaction_wheel import ReactionWheelControl
 
 GRPC_PORT = 50052
@@ -452,10 +450,8 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
 def main():
     """Runs the node and its gRPC server until Ctrl+C"""
     node = RWControlNode()
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8), options=SERVER_OPTIONS)
-    rw_control_pb2_grpc.add_RWControlServiceServicer_to_server(RWControlServicer(node), server)
-    server.add_insecure_port(f"{os.environ.get('HIL_BIND_ADDRESS', '127.0.0.1')}:{GRPC_PORT}")
-    server.start()
+    servicer = RWControlServicer(node)
+    servers = serve(lambda server: rw_control_pb2_grpc.add_RWControlServiceServicer_to_server(servicer, server), GRPC_PORT, options=SERVER_OPTIONS)
     print(f"gRPC on port {GRPC_PORT}, hardware node at {HARDWARE_HOST}, Ctrl+C to stop")
 
     try:
@@ -464,7 +460,8 @@ def main():
     except KeyboardInterrupt:
         print("Shutting down")
     finally:
-        server.stop(0.5)
+        for server in servers:
+            server.stop(0.5)
         node.close()
 
 

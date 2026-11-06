@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <title>HIL rig</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="row center">
+        <span id="link-dot" class="dot"></span>
+        <span id="link-text" class="grow">not connected</span>
+        <span id="stale" class="stale-flag" hidden>status stale</span>
+      </div>
+      <div class="row chips" aria-label="nodes">
+        <span class="chip" id="node-hardware"><i class="dot"></i>HW</span>
+        <span class="chip" id="node-rw"><i class="dot"></i>RW</span>
+        <span class="chip" id="node-amb"><i class="dot"></i>AMB</span>
+        <span id="engaged" class="muted grow right"></span>
+      </div>
+    </header>
+
+    <main>
+      <!-- Fly: the attitude and the two goals -->
+      <section class="panel" id="tab-fly" role="tabpanel" aria-labelledby="nav-fly">
+        <div class="card">
+          <canvas id="horizon" width="320" height="200" aria-label="attitude indicator"></canvas>
+          <div class="grid3 readout">
+            <div>Roll <b id="roll">—</b><small id="x_rate"></small><small class="goal" id="goal-roll"></small></div>
+            <div>Pitch <b id="pitch">—</b><small id="y_rate"></small><small class="goal" id="goal-pitch"></small></div>
+            <div>Yaw <b id="yaw">—</b><small id="z_rate"></small><small class="goal" id="goal-yaw"></small></div>
+          </div>
+          <div class="muted small">deg, rates deg/s, the goal in magenta</div>
+        </div>
+
+        <div class="card">
+          <h2>Reaction wheels</h2>
+          <div class="row seg" role="radiogroup" aria-label="RW controller">
+            <label><input type="radio" name="rw-ctrl" value="pd" checked /> PD</label>
+            <label><input type="radio" name="rw-ctrl" value="lqr" /> LQR</label>
+          </div>
+          <button id="hover" class="primary wide">Hover (0, 0, 0)</button>
+          <div class="grid3">
+            <label>Roll ° <input id="sp-roll" type="number" value="0" min="-180" max="180" step="0.5" /></label>
+            <label>Pitch ° <input id="sp-pitch" type="number" value="0" min="-180" max="180" step="0.5" /></label>
+            <label>Yaw ° <input id="sp-yaw" type="number" value="0" min="-180" max="180" step="1" /></label>
+          </div>
+          <div class="row">
+            <button id="moveto" class="primary grow">MoveTo</button>
+            <button id="rw-stop" class="danger">RW Stop</button>
+          </div>
+          <dl class="status">
+            <dt>State</dt><dd><span class="state" id="rw-state">—</span></dd>
+            <dt>Holding</dt><dd id="rw-holding">—</dd>
+            <dt>Controller</dt><dd id="rw-ctrl">—</dd>
+            <dt>Goal</dt><dd id="rw-goal">—</dd>
+            <dt>Torque mNm</dt><dd id="rw-torque">—</dd>
+            <dt>Reason</dt><dd id="rw-reason">—</dd>
+            <dt>Stream</dt><dd id="rw-stream">—</dd>
+          </dl>
+        </div>
+
+        <div class="card">
+          <h2>Mass balancing</h2>
+          <div class="grid3">
+            <label>Roll ° <input id="amb-roll" type="number" value="0.41" min="-5" max="5" step="0.05" /></label>
+            <label>Pitch ° <input id="amb-pitch" type="number" value="0.30" min="-5" max="5" step="0.05" /></label>
+            <button id="amb-use" class="self-end">Use current</button>
+          </div>
+          <div class="row seg wrap" role="radiogroup" aria-label="AMB controller">
+            <label><input type="radio" name="amb-ctrl" value="mpc" checked /> MPC</label>
+            <label><input type="radio" name="amb-ctrl" value="lqi" /> LQI</label>
+            <label><input type="checkbox" id="amb-post" /> XY pre-balanced</label>
+          </div>
+          <div class="row">
+            <button id="balance" class="primary grow">Balance</button>
+            <button id="amb-stop" class="danger">AMB Stop</button>
+          </div>
+          <button id="amb-home" class="wide">Home all</button>
+          <div class="muted small">Stops balancing and sends all four motors to their stored home point.</div>
+          <div class="muted small">a mass near 0: all 4 go to 0.20 m first, then one step per 2 s (MPC) or 3.25 s (LQI)</div>
+          <dl class="status">
+            <dt>State</dt><dd><span class="state" id="amb-state">—</span></dd>
+            <dt>Step</dt><dd id="amb-step">—</dd>
+            <dt>Tracking</dt><dd id="amb-tracking">—</dd>
+            <dt>Estimate °</dt><dd id="amb-estimate">—</dd>
+            <dt>Targets m</dt><dd id="amb-targets">—</dd>
+            <dt>Still moving</dt><dd id="amb-busy">—</dd>
+            <dt>Reason</dt><dd id="amb-reason">—</dd>
+            <dt>Stream</dt><dd id="amb-stream">—</dd>
+          </dl>
+        </div>
+      </section>
+
+      <!-- Graphs: the last 10 s, and the numbers -->
+      <section class="panel" id="tab-graphs" role="tabpanel" aria-labelledby="nav-graphs" hidden>
+        <div class="card"><h2>Attitude, deg <span class="muted">dashed: the goal</span></h2><div class="chart" id="chart-attitude"></div></div>
+        <div class="card"><h2>Wheel speed, rpm</h2><div class="chart" id="chart-rpm"></div></div>
+        <div class="card"><h2>Wheel torque, mNm <span class="muted">dashed: commanded u</span></h2><div class="chart" id="chart-wheel-torque"></div></div>
+        <div class="card"><h2>Body torque commanded, mNm</h2><div class="chart" id="chart-torque"></div></div>
+        <div class="card"><h2>Mass position, m <span class="muted">dashed: AMB target</span></h2><div class="chart" id="chart-masses"></div></div>
+        <div class="card">
+          <h2>Reaction wheels</h2>
+          <table class="numbers">
+            <thead><tr><th></th><th>rpm</th><th>mNm</th><th>W</th><th>V</th></tr></thead>
+            <tbody id="wheel-rows"></tbody>
+          </table>
+          <h2>Masses</h2>
+          <table class="numbers">
+            <thead><tr><th></th><th>m</th><th>AMB target</th></tr></thead>
+            <tbody id="mass-rows"></tbody>
+          </table>
+          <div class="muted small" id="stream-rates"></div>
+        </div>
+      </section>
+
+      <!-- Tune: gains, weights, manual torque -->
+      <section class="panel" id="tab-tune" role="tabpanel" aria-labelledby="nav-tune" hidden>
+        <div class="card">
+          <h2>PD gains</h2>
+          <div class="grid4">
+            <span></span><span class="muted">x</span><span class="muted">y</span><span class="muted">z</span>
+            <span class="muted">wn rad/s</span>
+            <input id="wn-x" type="number" value="0.5" min="0.01" max="20" step="0.1" aria-label="wn x" />
+            <input id="wn-y" type="number" value="0.5" min="0.01" max="20" step="0.1" aria-label="wn y" />
+            <input id="wn-z" type="number" value="0.5" min="0.01" max="20" step="0.1" aria-label="wn z" />
+            <span class="muted">zeta</span>
+            <input id="zeta-x" type="number" value="1" min="0.01" max="5" step="0.1" aria-label="zeta x" />
+            <input id="zeta-y" type="number" value="1" min="0.01" max="5" step="0.1" aria-label="zeta y" />
+            <input id="zeta-z" type="number" value="1" min="0.01" max="5" step="0.1" aria-label="zeta z" />
+          </div>
+          <button id="set-gains" class="primary wide">Set gains</button>
+          <div class="muted small" id="gains-in-use">in use: the node's own until a Set here (the node has no read-back)</div>
+        </div>
+
+        <div class="card">
+          <h2>LQR weights</h2>
+          <div class="grid4">
+            <span></span><span class="muted">x</span><span class="muted">y</span><span class="muted">z</span>
+            <span class="muted">Q att</span>
+            <input id="q-att-x" type="number" value="100" min="0.001" step="10" aria-label="Q att x" />
+            <input id="q-att-y" type="number" value="100" min="0.001" step="10" aria-label="Q att y" />
+            <input id="q-att-z" type="number" value="100" min="0.001" step="10" aria-label="Q att z" />
+            <span class="muted">Q rate</span>
+            <input id="q-rate-x" type="number" value="10" min="0.001" step="1" aria-label="Q rate x" />
+            <input id="q-rate-y" type="number" value="10" min="0.001" step="1" aria-label="Q rate y" />
+            <input id="q-rate-z" type="number" value="10" min="0.001" step="1" aria-label="Q rate z" />
+            <span class="muted">R wheel</span>
+            <input id="lqr-r" type="number" value="100" min="0.001" step="10" aria-label="R" />
+          </div>
+          <button id="set-lqr" class="primary wide">Set LQR weights</button>
+          <div class="muted small" id="lqr-in-use">in use: the node's own until a Set here. Larger Q corrects faster, larger R uses less torque</div>
+        </div>
+
+        <div class="card">
+          <h2>Manual torque <span class="muted">Nm, ±0.05</span></h2>
+          <div class="grid4">
+            <label>RW1 <input id="man-1" type="number" value="0.01" min="-0.05" max="0.05" step="0.005" /></label>
+            <label>RW2 <input id="man-2" type="number" value="0.01" min="-0.05" max="0.05" step="0.005" /></label>
+            <label>RW3 <input id="man-3" type="number" value="0.01" min="-0.05" max="0.05" step="0.005" /></label>
+            <label>RW4 <input id="man-4" type="number" value="0.01" min="-0.05" max="0.05" step="0.005" /></label>
+          </div>
+          <button id="manual" class="hold wide">Hold to run Manual</button>
+          <div class="muted small">the torques run only while you hold the button; letting go, leaving the app or the screen going off sends RW Stop</div>
+        </div>
+      </section>
+
+      <!-- Settings: the TLS link to the rig -->
+      <section class="panel" id="tab-settings" role="tabpanel" aria-labelledby="nav-settings" hidden>
+        <div class="card">
+          <h2>Rig link</h2>
+          <label>Rig address <input id="host" value="192.168.68.65" autocomplete="off" /></label>
+          <label>Token <input id="token" type="password" autocomplete="off" spellcheck="false" /></label>
+          <p class="muted small" id="token-hint">printed by <code>tools/tls_setup.sh</code> on the rig</p>
+          <div class="row">
+            <button id="connect" class="primary grow">Connect</button>
+            <button id="disconnect">Disconnect</button>
+          </div>
+          <div id="trust" hidden>
+            <p>First connect to this rig. Compare its certificate with the
+              fingerprint <code>tools/tls_setup.sh</code> printed on the rig:</p>
+            <code id="fingerprint"></code>
+            <div class="row"><button id="trust-connect" class="primary grow">Trust and connect</button></div>
+          </div>
+          <button id="forget">Forget rig</button>
+          <p class="muted small">Forget rig drops the pinned certificate of this address,
+            after <code>tools/tls_setup.sh</code> made new files.</p>
+        </div>
+      </section>
+
+      <p id="message" class="muted" role="status"></p>
+    </main>
+
+    <footer>
+      <button id="stop" class="stop">STOP ALL</button>
+      <nav role="tablist" aria-label="pages">
+        <button role="tab" id="nav-fly" data-tab="fly" aria-selected="true">Fly</button>
+        <button role="tab" id="nav-graphs" data-tab="graphs">Graphs</button>
+        <button role="tab" id="nav-tune" data-tab="tune">Tune</button>
+        <button role="tab" id="nav-settings" data-tab="settings">Settings</button>
+      </nav>
+    </footer>
+  </body>
+</html>

@@ -138,7 +138,7 @@ systemd stops the nodes with SIGINT, the Ctrl+C path that sets the wheels to
 0 A and stops the masses.
 
 The nodes bind to `127.0.0.1` by default. The service units also restrict
-network traffic to loopback. For a laptop UI, keep this default and open an
+network traffic to loopback and the WiFi (the TLS ports below). For a laptop UI, keep this default and open an
 authenticated, encrypted SSH tunnel from the laptop (leave it running):
 
 ```bash
@@ -149,7 +149,24 @@ ssh -N -o ExitOnForwardFailure=yes \
 hil-ui --host 127.0.0.1
 ```
 
-Do not expose the raw gRPC ports to the LAN: they have no authentication.
+#### TLS ports for the phone app
+
+Each node also serves its gRPC on port + 10 (50061 hardware, 50062 RW, 50063
+AMB) over TLS, and every call there needs a token. The units read the files
+from `HIL_TLS_DIR` (`~/.config/hil-tls`) and let the 192.168.68.0/22 WiFi in.
+Make the files once on the rig; it prints the token and the certificate
+fingerprint to give the app (see `hil_app/Readme.md`):
+
+```bash
+cd ~/HIL_Interface/interface_package
+tools/tls_setup.sh
+```
+
+Without the files a node runs without its TLS port and says so in its log.
+Delete them and run the script again to change the token (the app then needs
+the new token and **Forget rig**). The PyQt UI keeps using the SSH tunnel.
+
+Do not expose the plain gRPC ports to the LAN: they have no authentication.
 `HIL_BIND_ADDRESS` overrides the bind address for a deliberately isolated
 deployment; it does not add authentication or encryption. The systemd network
 rules require cgroup BPF support; the loopback bind remains the default even
