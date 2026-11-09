@@ -230,8 +230,12 @@ class VESCInterface:
             if motor is not None:
                 motor.read_deadline = deadline
             try:
-                measurements = None if motor is None or (deadline is not None and time.monotonic() >= deadline) \
+                measurements = (
+                    None
+                    if motor is None
+                    or (deadline is not None and time.monotonic() >= deadline)
                     else motor.get_measurements()
+                )
             finally:
                 if motor is not None:
                     motor.read_deadline = None
