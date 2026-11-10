@@ -1,0 +1,244 @@
+// Run with the dev server up. Only the Tauri IPC boundary is simulated; no rig access.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const profile = await mkdtemp(join(tmpdir(), "hil-ui-test-"));
+const chrome = spawn(process.env.CHROME_BIN || "/opt/google/chrome/chrome", ["--headless", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"]);
+let ws;
+try {
+  const endpoint = await new Promise((resolve, reject) => {
+    let stderr = "";
+    const timeout = setTimeout(() => reject(new Error("Chrome did not start")), 10000);
+    chrome.stderr.on("data", (data) => {
+      stderr += data;
+      const url = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/)?.[1];
+      if (url) { clearTimeout(timeout); resolve(url); }
+    });
+    chrome.on("error", reject);
+  });
+  ws = new WebSocket(endpoint);
+  await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+  let next = 0;
+  const pending = new Map(), errors = [];
+  ws.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.method === "Runtime.exceptionThrown") errors.push(message.params.exceptionDetails.text);
+    if (message.id) {
+      const entry = pending.get(message.id);
+      pending.delete(message.id);
+      if (message.error) entry.reject(new Error(message.error.message)); else entry.resolve(message.result);
+    }
+  });
+  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    const id = ++next;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+  });
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  const call = (method, params) => send(method, params, sessionId);
+  const evaluate = async (expression) => {
+    const result = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+    if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
+    return result.result.value;
+  };
+  await call("Page.enable");
+  await call("Runtime.enable");
+  await call("Emulation.setDeviceMetricsOverride", { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
+  await call("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.__test = { calls: [], channels: {}, seq: 1, failed: [false,false,false,false], holdMass: false };
+    const t = window.__test;
+    t.weights = ['lqr','mpc','exmpc'].map(controller => ({controller, q:[100,100,100,10,10,10],r:[100,100,100,100]}));
+    t.rw = {seq:1,state:'STOP',holding:false,reason:'',goal:0,controller:'PD',torque:[0,0,0],wheel_torques:[0,0,0,0],failed:t.failed};
+    t.amb = {seq:1,state:'STOP',reason:'',goal:0,cycle:0,tracking:true,roll_est:0,pitch_est:0,targets:[],centering:false,zeroing:false,homing:false,busy:[],controller:'MPC',mode:'xy',com_est:[0,0,-.005],com_identified:false};
+    t.emit = () => {
+      const seq = ++t.seq;
+      const messages = {
+        watch_attitude: {seq,roll:0,pitch:0,yaw:0,x_rate:0,y_rate:0,z_rate:0},
+        watch_masses: {seq,position:[.2,.2,.2,.2]},
+        watch_wheels: {seq,rpm:[0,0,0,0],power:[1,2,3,4],vin:[12,14,16,16.8],torque:[0,0,0,0]},
+        watch_rw: {...t.rw,seq,failed:t.failed}, watch_amb: {...t.amb,seq}
+      };
+      for (const [name, channel] of Object.entries(t.channels)) channel.onmessage(messages[name]);
+      t.rwGoal?.onmessage({kind:'status', ...messages.watch_rw});
+      t.ambGoal?.onmessage({kind:'status', ...messages.watch_amb});
+    };
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => ++t.seq,
+      unregisterCallback: () => {},
+      invoke: async (command, args = {}) => {
+        t.calls.push({command, args: JSON.parse(JSON.stringify(args))});
+        if (command === 'has_token') return false;
+        if (command === 'connect') return {kind:'connected'};
+        if (command === 'link_state') return {hardware:true,rw:true,amb:true};
+        if (command.startsWith('watch_')) { t.channels[command] = args.onData; return new Promise(() => {}); }
+        if (command === 'rw_settings') return {gains:{wn:[.5,.5,.5],zeta:[1,1,1]},weights:t.weights,failed:t.failed};
+        if (command === 'set_controller_weights') { t.weights = t.weights.map(w => w.controller === args.weights.controller ? args.weights : w); return; }
+        if (command === 'set_pd_gains') return args.gains;
+        if (command === 'rw_execute') { t.rwGoal=args.onEvent; t.rw.state = args.goal.mode.toUpperCase(); t.rw.controller = args.goal.controller.toUpperCase(); t.emit(); return; }
+        if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
+        if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; t.amb.homing=!!args.goal.home_all; t.emit(); return; }
+        if (command === 'amb_stop') { t.amb.state='STOP'; t.emit(); return 'AMB stopped'; }
+        if (command === 'set_wheel_failures') { t.failed=args.failed; t.rw.state='STOP'; t.emit(); return t.failed; }
+        if (command === 'mass_move' && t.holdMass) return new Promise(resolve => t.releaseMass=resolve);
+        if (command === 'stop_all') { t.rw.state=t.amb.state='STOP'; t.emit(); return {ok:true,lines:['stopped']}; }
+      }
+    };
+    setInterval(t.emit, 100);
+  ` });
+  await call("Page.navigate", { url: process.env.HIL_UI_URL || "http://localhost:1420" });
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (await evaluate("!!document.getElementById('exmpc-r-3')")) break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(await evaluate("!!document.getElementById('exmpc-r-3')"), "UI did not load; start npm run tauri dev first");
+  const click = id => evaluate(`document.getElementById(${JSON.stringify(id)}).click()`);
+  const fill = (id, value) => evaluate(`document.getElementById(${JSON.stringify(id)}).value=${JSON.stringify(String(value))}`);
+  const radio = (name, value) => evaluate(`document.querySelector('input[name="${name}"][value="${value}"]').click()`);
+  const pause = () => new Promise(resolve => setTimeout(resolve, 160));
+  const calls = command => evaluate(`__test.calls.filter(c=>c.command===${JSON.stringify(command)})`);
+  await click("connect"); await pause();
+  await click("nav-fly");
+  assert.equal(await evaluate("document.querySelectorAll('#pd-sliders input[type=range]').length"), 6);
+  assert.equal(await evaluate("document.querySelectorAll('#rw-weight-cards input[type=number]').length"), 30);
+  assert.equal(await evaluate("document.querySelectorAll('#manual-masses input[type=number]').length"), 24);
+  assert.equal(await evaluate("document.getElementById('battery-voltage').textContent"), "14.70 V");
+  assert.equal(await evaluate("document.getElementById('total-power').textContent"), "10.00 W");
+  await radio("rw-state", "HOVER"); await pause();
+  assert.match(await evaluate("document.getElementById('rw-confirmation').textContent"), /confirmed: HOVER/);
+  await evaluate("document.getElementById('fail-2').checked=true");
+  await click("set-failures"); await pause();
+  assert.deepEqual((await calls("set_wheel_failures")).at(-1).args.failed, [false,true,false,false]);
+  assert.match(await evaluate("document.getElementById('failure-confirmation').textContent"), /M2/);
+  await click("nav-tune");
+  await fill("wn-x", -1); await click("set-gains");
+  assert.equal((await calls("set_pd_gains")).length, 0);
+  await fill("wn-x", 0.5);
+  for (const kind of ["lqr", "mpc", "exmpc"]) {
+    await fill(`${kind}-q-0`, -1); await click(`set-${kind}`);
+    assert.equal((await calls("set_controller_weights")).filter(c=>c.args.weights.controller===kind).length, 0);
+    await fill(`${kind}-q-0`, 100);
+    for (let k=0;k<4;k++) await fill(`${kind}-r-${k}`, k+11);
+    await click(`set-${kind}`); await pause();
+    assert.deepEqual((await calls("set_controller_weights")).at(-1).args.weights.r, [11,12,13,14]);
+  }
+  await click("nav-fly");
+  await radio("amb-mode", "z");
+  assert.equal(await evaluate("document.getElementById('amb-weights').disabled"), true);
+  await radio("amb-run", "BALANCE"); await pause();
+  assert.equal((await calls("amb_execute")).at(-1).args.goal.mode, "z");
+  assert.equal((await calls("amb_execute")).at(-1).args.goal.acc, 64);
+  await radio("amb-run", "STOP");
+  await radio("amb-mode", "xy");
+  await fill("amb-du-max", 3.5); await fill("amb-track-tol", 0.5);
+  const ambCount = (await calls("amb_execute")).length;
+  for (const invalid of [0, -1, 1.5, 256]) {
+    await fill("amb-acc", invalid); await click("balance"); await pause();
+    assert.equal((await calls("amb_execute")).length, ambCount);
+  }
+  await fill("amb-acc", 255);
+  await click("balance"); await pause();
+  const goal = (await calls("amb_execute")).at(-1).args.goal;
+  assert.equal(goal.weights.q.length, 10); assert.equal(goal.weights.r.length, 4);
+  assert.equal(goal.acc, 255);
+  assert.equal(await evaluate("document.getElementById('amb-acc-confirmed').textContent"), "255");
+  assert.equal(goal.weights.du_max, 0.0035); assert.equal(goal.weights.d_track_tol, 0.0005);
+  await fill("mass-1-rel-pos", 400); await click("mass-1-rel-move");
+  await fill("mass-1-abs-pos", 500); await click("mass-1-abs-move");
+  assert.equal((await calls("mass_move")).length, 0);
+  await fill("mass-1-abs-pos", 250); await click("mass-1-abs-move"); await pause();
+  assert.deepEqual((await calls("mass_move")).at(-1).args.goal, {motor:1,relative:false,position:0.25,speed:3000,acc:255});
+  assert.ok((await calls("mass_alive")).length > 0);
+  await click("mass-1-stop");
+  assert.equal((await calls("mass_stop")).at(-1).args.motor, 1);
+  await evaluate("__test.holdMass=true");
+  await click("mass-2-abs-move"); await click("stop");
+  const count = (await calls("mass_stop")).length;
+  await evaluate("__test.releaseMass()"); await pause();
+  assert.ok((await calls("mass_stop")).length > count, "a late accepted move must be stopped again");
+  await click("mass-home"); await pause();
+  assert.equal((await calls("amb_execute")).at(-1).args.goal.home_all, true);
+  await click("stop");
+  await pause();
+  assert.equal(await evaluate("document.getElementById('engaged').textContent"), "idle");
+  assert.equal(await evaluate("document.getElementById('stale').hidden"), true);
+  await click("nav-graphs"); await pause();
+  assert.ok(await evaluate("document.querySelector('#chart-power canvas') !== null"));
+  await click("nav-fly");
+  for (const width of [1100,480]) {
+    await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    await pause();
+    assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), `overflow at ${width}`);
+  }
+  // Saving either controller must persist independently and never start a goal.
+  await fill("amb-q-1", 123); await fill("amb-q-10", 321); await fill("amb-r-1", 17);
+  const beforeSave = (await calls("amb_execute")).length;
+  await click("save-amb-mpc");
+  const savedMpc = await evaluate("localStorage.getItem('amb-mpc-weights')");
+  assert.ok(savedMpc);
+  await fill("amb-r-1", 0); await click("save-amb-mpc");
+  assert.equal(await evaluate("localStorage.getItem('amb-mpc-weights')"), savedMpc);
+  await fill("amb-r-1", 17);
+  await radio("amb-ctrl", "lqi");
+  assert.equal(await evaluate("document.getElementById('amb-lqi-weights').disabled"), false);
+  assert.equal(await evaluate("document.getElementById('amb-weights').disabled"), true);
+  for (const [i, value] of [80,90,30,40,60].entries()) await fill(`amb-lqi-qx-${i+1}`, value);
+  await fill("amb-lqi-qi-1", .7); await fill("amb-lqi-qi-2", .8);
+  await fill("amb-lqi-r", 0); await click("save-amb-lqi"); await click("balance");
+  assert.equal(await evaluate("localStorage.getItem('amb-lqi-weights')"), null);
+  assert.equal((await calls("amb_execute")).length, beforeSave);
+  await fill("amb-lqi-r", 250); await click("save-amb-lqi");
+  assert.equal((await calls("amb_execute")).length, beforeSave);
+  assert.equal(await evaluate("localStorage.getItem('amb-mpc-weights')"), savedMpc);
+  await click("balance"); await pause();
+  const lqiGoal = (await calls("amb_execute")).at(-1).args.goal;
+  assert.equal(lqiGoal.controller, "lqi");
+  assert.equal(lqiGoal.weights, undefined);
+  assert.deepEqual(lqiGoal.lqi_weights, {qx:[80,90,30,40,60],qi:[.7,.8],r:250});
+  await click("amb-stop");
+  await radio("amb-ctrl", "mpc");
+  await fill("amb-q-1", 124);
+  await evaluate("window.__originalSetItem=Storage.prototype.setItem; Storage.prototype.setItem=function(){throw new DOMException('quota', 'QuotaExceededError')}");
+  await click("save-amb-mpc");
+  assert.match(await evaluate("document.getElementById('message').textContent"), /not saved/);
+  assert.equal(await evaluate("localStorage.getItem('amb-mpc-weights')"), savedMpc);
+  await evaluate("Storage.prototype.setItem=window.__originalSetItem");
+  const reload = async () => {
+    const previousOrigin = await evaluate("performance.timeOrigin");
+    await call("Page.reload");
+    for (let i=0;i<50;i++) {
+      try { if (await evaluate(`performance.timeOrigin !== ${previousOrigin} && !!document.getElementById('exmpc-r-3')`)) return; } catch {}
+      await pause();
+    }
+    assert.fail("UI did not reload");
+  };
+  await reload();
+  assert.equal((await calls("amb_execute")).length, 0, "restoring saved weights must not start balancing");
+  assert.equal(await evaluate("document.getElementById('amb-q-1').value"), "123");
+  assert.equal(await evaluate("document.getElementById('amb-q-10').value"), "321");
+  assert.equal(await evaluate("document.getElementById('amb-du-max').value"), "3.5");
+  assert.equal(await evaluate("document.getElementById('amb-lqi-r').value"), "250");
+  assert.equal(await evaluate("document.getElementById('amb-lqi-qi-2').value"), "0.8");
+  await click("connect"); await radio("amb-ctrl", "lqi"); await click("balance"); await pause();
+  assert.deepEqual((await calls("amb_execute")).at(-1).args.goal.lqi_weights, lqiGoal.lqi_weights);
+  await click("amb-stop");
+  await evaluate("localStorage.setItem('amb-lqi-weights', '{broken')");
+  await reload();
+  assert.equal((await calls("amb_execute")).length, 0);
+  assert.equal(await evaluate("document.getElementById('amb-lqi-r').value"), "400");
+  assert.equal(await evaluate("document.getElementById('amb-q-1').value"), "123");
+  assert.match(await evaluate("document.getElementById('amb-lqi-saved').textContent"), /invalid/);
+  if (process.env.HIL_UI_SCREENSHOT) {
+    const {data} = await call("Page.captureScreenshot", {format:"png"});
+    await writeFile(process.env.HIL_UI_SCREENSHOT, Buffer.from(data,"base64"));
+  }
+  assert.deepEqual(errors, []);
+  console.log("PASS: selectors and feedback, Q/R and LQI validation, independent saved weights across reload, storage failure recovery, xy/z, manual bounds and late-stop, telemetry, layout");
+} finally {
+  ws?.close(); chrome.kill("SIGTERM");
+  await new Promise(resolve => chrome.once("exit", resolve));
+  await rm(profile, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+}

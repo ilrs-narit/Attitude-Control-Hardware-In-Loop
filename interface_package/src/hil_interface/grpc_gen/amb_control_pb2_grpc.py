@@ -3,7 +3,7 @@
 import grpc
 import warnings
 
-from . import amb_control_pb2 as amb__control__pb2
+from hil_interface.grpc_gen import amb_control_pb2 as hil__interface_dot_grpc__gen_dot_amb__control__pb2
 
 GRPC_GENERATED_VERSION = '1.84.0'
 GRPC_VERSION = grpc.__version__
@@ -18,7 +18,7 @@ except ImportError:
 if _version_not_supported:
     raise RuntimeError(
         f'The grpc package installed is at version {GRPC_VERSION},'
-        + ' but the generated code in amb_control_pb2_grpc.py depends on'
+        + ' but the generated code in hil_interface/grpc_gen/amb_control_pb2_grpc.py depends on'
         + f' grpcio>={GRPC_GENERATED_VERSION}.'
         + f' Please upgrade your grpc module to grpcio>={GRPC_GENERATED_VERSION}'
         + f' or downgrade your generated code using grpcio-tools<={GRPC_VERSION}.'
@@ -34,30 +34,41 @@ class AMBControlServiceStub:
         Args:
             channel: A grpc.Channel.
         """
+        self.SubscribeStatus = channel.unary_stream(
+                '/hil.amb_control.v1.AMBControlService/SubscribeStatus',
+                request_serializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatusRequest.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.FromString,
+                _registered_method=True)
         self.HomeAll = channel.unary_stream(
                 '/hil.amb_control.v1.AMBControlService/HomeAll',
-                request_serializer=amb__control__pb2.AMBHomeRequest.SerializeToString,
-                response_deserializer=amb__control__pb2.AMBStatus.FromString,
+                request_serializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBHomeRequest.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.FromString,
                 _registered_method=True)
         self.ZeroMasses = channel.unary_stream(
                 '/hil.amb_control.v1.AMBControlService/ZeroMasses',
-                request_serializer=amb__control__pb2.AMBZeroRequest.SerializeToString,
-                response_deserializer=amb__control__pb2.AMBStatus.FromString,
+                request_serializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBZeroRequest.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.FromString,
                 _registered_method=True)
         self.Execute = channel.unary_stream(
                 '/hil.amb_control.v1.AMBControlService/Execute',
-                request_serializer=amb__control__pb2.AMBGoal.SerializeToString,
-                response_deserializer=amb__control__pb2.AMBStatus.FromString,
+                request_serializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBGoal.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.FromString,
                 _registered_method=True)
         self.Stop = channel.unary_unary(
                 '/hil.amb_control.v1.AMBControlService/Stop',
-                request_serializer=amb__control__pb2.AMBStopRequest.SerializeToString,
-                response_deserializer=amb__control__pb2.AMBStatus.FromString,
+                request_serializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStopRequest.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.FromString,
                 _registered_method=True)
 
 
 class AMBControlServiceServicer:
     """Missing associated documentation comment in .proto file."""
+
+    def SubscribeStatus(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
 
     def HomeAll(self, request, context):
         """Stops balancing, sends the driver's go-home command to all 4 motors.
@@ -80,7 +91,8 @@ class AMBControlServiceServicer:
         first (centering). The stream ends after
         the status that went to AMB_STOP (Stop, a fault), or when a new Execute
         replaces it. Cancelling the stream stops the masses. Refused with
-        FAILED_PRECONDITION when a fault is already there
+        FAILED_PRECONDITION when a fault is already there, INVALID_ARGUMENT for
+        a bad setpoint or weights (the running goal then keeps running)
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -96,25 +108,30 @@ class AMBControlServiceServicer:
 
 def add_AMBControlServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
+            'SubscribeStatus': grpc.unary_stream_rpc_method_handler(
+                    servicer.SubscribeStatus,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatusRequest.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.SerializeToString,
+            ),
             'HomeAll': grpc.unary_stream_rpc_method_handler(
                     servicer.HomeAll,
-                    request_deserializer=amb__control__pb2.AMBHomeRequest.FromString,
-                    response_serializer=amb__control__pb2.AMBStatus.SerializeToString,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBHomeRequest.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.SerializeToString,
             ),
             'ZeroMasses': grpc.unary_stream_rpc_method_handler(
                     servicer.ZeroMasses,
-                    request_deserializer=amb__control__pb2.AMBZeroRequest.FromString,
-                    response_serializer=amb__control__pb2.AMBStatus.SerializeToString,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBZeroRequest.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.SerializeToString,
             ),
             'Execute': grpc.unary_stream_rpc_method_handler(
                     servicer.Execute,
-                    request_deserializer=amb__control__pb2.AMBGoal.FromString,
-                    response_serializer=amb__control__pb2.AMBStatus.SerializeToString,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBGoal.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.SerializeToString,
             ),
             'Stop': grpc.unary_unary_rpc_method_handler(
                     servicer.Stop,
-                    request_deserializer=amb__control__pb2.AMBStopRequest.FromString,
-                    response_serializer=amb__control__pb2.AMBStatus.SerializeToString,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStopRequest.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -126,6 +143,33 @@ def add_AMBControlServiceServicer_to_server(servicer, server):
  # This class is part of an EXPERIMENTAL API.
 class AMBControlService:
     """Missing associated documentation comment in .proto file."""
+
+    @staticmethod
+    def SubscribeStatus(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/hil.amb_control.v1.AMBControlService/SubscribeStatus',
+            hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatusRequest.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
 
     @staticmethod
     def HomeAll(request,
@@ -142,8 +186,8 @@ class AMBControlService:
             request,
             target,
             '/hil.amb_control.v1.AMBControlService/HomeAll',
-            amb__control__pb2.AMBHomeRequest.SerializeToString,
-            amb__control__pb2.AMBStatus.FromString,
+            hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBHomeRequest.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.FromString,
             options,
             channel_credentials,
             insecure,
@@ -169,8 +213,8 @@ class AMBControlService:
             request,
             target,
             '/hil.amb_control.v1.AMBControlService/ZeroMasses',
-            amb__control__pb2.AMBZeroRequest.SerializeToString,
-            amb__control__pb2.AMBStatus.FromString,
+            hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBZeroRequest.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.FromString,
             options,
             channel_credentials,
             insecure,
@@ -196,8 +240,8 @@ class AMBControlService:
             request,
             target,
             '/hil.amb_control.v1.AMBControlService/Execute',
-            amb__control__pb2.AMBGoal.SerializeToString,
-            amb__control__pb2.AMBStatus.FromString,
+            hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBGoal.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.FromString,
             options,
             channel_credentials,
             insecure,
@@ -223,8 +267,8 @@ class AMBControlService:
             request,
             target,
             '/hil.amb_control.v1.AMBControlService/Stop',
-            amb__control__pb2.AMBStopRequest.SerializeToString,
-            amb__control__pb2.AMBStatus.FromString,
+            hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStopRequest.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_amb__control__pb2.AMBStatus.FromString,
             options,
             channel_credentials,
             insecure,

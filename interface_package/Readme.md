@@ -357,19 +357,43 @@ hardware node stops, its streams retry once a second.
 ### AMB control node
 
 `nodes/amb_control.py` (port 50053, `proto/amb_control.proto`) balances the
-platform with the 4 masses, with the 2 run modes of the
-[mass-balance](https://github.com/ratchanonth60/mass-balance) app, ported to
-`control/mass_balance.py` with its geometry and weights:
+platform with the 4 masses. `control/mass_balance.py` uses the local
+`AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric` reference for normal MPC;
+LQI and the XY pre-balanced MPC retain their previous models:
 
 - **MPC** (`MassBalanceMPC`, the app's default and the goal's default): the
-  model linearized at the start positions, 11 states with the 4 masses, a
+  model linearized once at the startup encoder positions, 10 states
+  `[roll, pitch, x rate, y rate, integral roll, integral pitch, mass offsets 1–4]`, a
   constrained QP (Clarabel, like the app) with the rail bounds, `du_max` per
   step and `keepZ` (the sum of the 4 positions stays what it was at the
-  start). The continuous plant is discretized at its real 2 s period,
-  predicting constant-speed mass travel. **XY pre-balanced** picks the app's
-  `ModelInit_PostBalance` preset; use it only after balancing near the setpoint.
+  start). Exact ZOH at 2 s includes first-order actuators with pole 0.2.
+  States, previous commands and rail bounds use offsets from the fixed startup
+  snapshot; commands sent to hardware remain absolute metres. Terminal cost
+  comes from DARE and the prediction horizon is 15. Physical constants match
+  the numerical reference (platform 25.7 kg, masses 0.25 kg, full XY inertia,
+  R0 z = -0.005 m). **XY pre-balanced** retains the previous 11-state, five-step
+  preset because the supplied folder does not contain `ModelInit_PostBalance.m`.
 - **LQI** (`MassBalanceLQI`): gains include the torque of the measured mass
   positions and their travel over the real 3.25 s period, with the Pinv mass solver.
+
+Normal MPC defaults to the reference's **example tuning**, since actual UI
+weights were not supplied: attitude `(100,100,50,50)`, integrals `(5,5)`, mass
+weight 5, input-change weight 50. A goal can carry its own `AMBWeights`
+(`hil_app/UI_Requirement.md` 3.3, 3.4): the 10 Q diagonal entries in state order
+`roll, pitch, x rate, y rate, ∫roll, ∫pitch, d1–d4`, the 4 R entries on the
+target changes, `du_max` and `d_track_tol` in metres (the UIs show mm). They
+apply from the next Balance, which re-snapshots the startup positions and the
+integral; MATLAB's `newTuning` re-solves mid-run instead. Bad weights are refused
+with INVALID_ARGUMENT before anything moves, a running goal keeps running. LQI
+and XY pre-balanced ignore them. The reference travel limits (50 mm/step, 80 mm
+tracking tolerance) are replaced by the existing rig calibration (2 mm/step, 1 mm
+tolerance).
+As in the reference, the homogeneous model omits the constant torque at a
+non-equilibrium startup position. LQI remains unchanged: using the example
+10-state LQI gains with the current travel limits produced oscillation in a
+constant-speed mass simulation. Its `InitLQR.m` source and actual tuning are
+needed before replacing that loop. No MATLAB execution or powered rig validation
+of the new MPC has been performed.
 
 Each step reads roll, pitch and the body rates from the attitude stream
 (VN-100 roll, pitch, HWT101 z) and the 4 positions, and sends the 4 targets
@@ -439,7 +463,7 @@ hardware, nothing moves. `test_hardware.py` runs the real node and gRPC
 server on fake drivers:
 
 ```bash
-python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs485.py tests/test_common.py tests/test_hardware.py tests/test_rw_control.py tests/test_amb_control.py tests/test_mass_balance.py tests/test_recorder.py tests/test_ui.py
+python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs485.py tests/test_common.py tests/test_hardware.py tests/test_rw_control.py tests/test_amb_control.py tests/test_mass_balance.py tests/test_zoh_model.py tests/test_recorder.py tests/test_ui.py
 ```
 
 Tests and UIs on the real hardware (the `test_hardware.py` ones need the

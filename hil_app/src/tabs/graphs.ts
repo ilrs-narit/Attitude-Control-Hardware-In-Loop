@@ -4,7 +4,7 @@
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { $, deg, fmt, type Num } from "../core/dom";
-import { live } from "../core/live";
+import { live, supply } from "../core/live";
 
 const WINDOW_S = 10;
 const SAMPLE_MS = 33;
@@ -53,13 +53,14 @@ const specs: Spec[] = [
     id: "chart-masses",
     names: ["M1", "M2", "M3", "M4"],
     goals: true,
-    minSpan: 0.01,
-    digits: 3,
+    minSpan: 10,
+    digits: 1,
     sample: () => {
       const running = live.amb && live.amb.state !== "STOP";
-      return [...four(live.masses?.position), ...(running ? four(live.amb!.targets) : nulls(4))];
+      return [...four(live.masses?.position, ms), ...(running ? four(live.amb!.targets, ms) : nulls(4))];
     },
   },
+  { id: "chart-power", names: ["RW1", "RW2", "RW3", "RW4"], goals: false, minSpan: 1, digits: 2, sample: () => four(live.wheels?.power) },
 ];
 
 type Chart = { spec: Spec; plot: uPlot; t: number[]; series: Num[][] };
@@ -160,11 +161,20 @@ export function showNumbers(rates: Map<string, number>, seconds: number) {
   const m = live.masses;
   const targets = live.amb && live.amb.state !== "STOP" ? live.amb.targets : [];
   $("mass-rows").innerHTML = [0, 1, 2, 3]
-    .map((k) => `<tr><th><i class="key s${k + 1}"></i>M${k + 1}</th><td>${fmt(m?.position[k], 4)}</td><td>${fmt(targets[k], 3)}</td></tr>`)
+    .map((k) => `<tr><th><i class="key s${k + 1}"></i>M${k + 1}</th><td>${fmt(ms(m?.position[k]), 2)}</td><td>${fmt(ms(targets[k]), 2)}</td></tr>`)
     .join("");
   const hz = (cmd: string) => `${((rates.get(cmd) ?? 0) / seconds).toFixed(0)} Hz`;
   $("stream-rates").textContent =
     `shown: attitude ${hz("watch_attitude")} · wheels ${hz("watch_wheels")} · masses ${hz("watch_masses")}`;
+}
+
+export function showSupply() {
+  const { voltage, power, percent } = supply(live.wheels);
+  $("battery-voltage").textContent = `${fmt(voltage, 2)} V`;
+  $<HTMLMeterElement>("battery-level").value = voltage ?? 12;
+  $("battery-level").hidden = voltage === null;
+  $("battery-label").textContent = percent === null ? "Waiting for voltage feedback from all four motors" : `${fmt(percent, 0)}% · 12.0 V empty / 16.8 V full`;
+  $("total-power").textContent = `${fmt(power, 2)} W`;
 }
 
 export function setupGraphs() {

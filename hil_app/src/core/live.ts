@@ -14,6 +14,7 @@ export type RwStatus = {
   controller: string;
   torque: Num[];
   wheel_torques: Num[];
+  failed: boolean[];
 };
 export type AmbStatus = {
   seq: number;
@@ -30,12 +31,21 @@ export type AmbStatus = {
   homing: boolean;
   busy: number[];
   controller: string;
+  mode: "xy" | "z";
+  com_est: Num[];
+  com_identified: boolean;
+  acc: number;
 };
 
 export const live = {
   attitude: null as Attitude | null,
   wheels: null as Wheels | null,
   masses: null as Masses | null,
+  massAt: 0,
+  rwAt: 0,
+  ambAt: 0,
+  rwRequested: null as string | null,
+  ambRequested: null as string | null,
   rw: null as RwStatus | null,
   /** deg, the attitude the running Hover / MoveTo drives to */
   rwGoal: null as [number, number, number] | null,
@@ -43,3 +53,12 @@ export const live = {
   /** deg, roll and pitch the running Balance holds */
   ambGoal: null as [number, number] | null,
 };
+
+export function supply(wheels: Wheels | null) {
+  const complete = (values: Num[] | undefined): values is number[] =>
+    values?.length === 4 && values.every((v) => v !== null && Number.isFinite(v));
+  const voltage = complete(wheels?.vin) ? wheels.vin.reduce((sum, v) => sum + v, 0) / 4 : null;
+  const power = complete(wheels?.power) ? wheels.power.reduce((sum, v) => sum + v, 0) : null;
+  const percent = voltage === null ? null : Math.max(0, Math.min(100, (voltage - 12) / 4.8 * 100));
+  return { voltage, power, percent };
+}

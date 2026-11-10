@@ -24,8 +24,39 @@ the app, a lost goal connection or a hardware fault stops it. The node stops
 once all four are within 0.5 mm of zero, or after 10 minutes if they do not arrive.
 This needs a rig node with the `HomeAll` RPC; older nodes refuse it safely.
 
-Not in the app (use the PyQt UI): other manual mass moves, recording, the
-Idle / RW / AMB mode switches.
+**MPC weights** in Fly → Mass balancing exposes the 10 Q weights in model state
+order (roll, pitch, x/y rate, roll/pitch integrals, mass offsets 1–4), four
+R_MPC weights on Δd1–4, `du_max` and `d_track_tol`. The model is
+`AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric`. Q/R defaults match its
+example; travel defaults retain the rig calibration (2 mm/step, 1 mm tracking
+tolerance). Inputs show mm; the app sends metres. Values apply at the next
+**Balance**, only for normal MPC; LQI and XY pre-balanced use their own tuning.
+The rig node must support `AMBGoal.weights` for custom tuning to take effect.
+
+**LQI weights** exposes Qx (roll, pitch, x/y/z rate), Qi (roll/pitch integral)
+and scalar R. Qx/Qi must be finite and nonnegative; R must be finite and positive.
+These weights apply only to LQI in xy mode, including its centering phase;
+older clients that omit `AMBGoal.lqi_weights` retain the existing defaults.
+
+**Save MPC weights** and **Save LQI weights** store separate profiles on this
+device and restore them when the app opens. MPC also saves its travel/tracking
+limits. Save never starts or changes a running goal; **Apply & Start** uses the
+current selected controller's inputs. Storage errors are reported, and invalid
+stored profiles restore defaults. Profiles are local to the app, not shared
+between devices; changing inputs after saving marks them as unsaved.
+
+**Motor Acc** in the same card accepts integers 1–255, applied on the next
+**Apply & Start** to all four motors, including centering, in xy/z and MPC/LQI.
+The initial value is the previous acceleration 64; **Confirmed Acc** shows the
+backend's accepted value. Speed remains 2880 and the existing travel limits
+still apply. Older clients that omit Acc retain 64. Home all uses the driver's
+stored homing settings.
+
+The app now implements [UI_Requirement.md](UI_Requirement.md): RW state selection
+with continuous confirmed feedback, PD sliders, independent Q6/R4 weights for
+LQR, MPC and exMPC, Wheel Fail flags, AMB xy/z and COM, manual mass positions,
+voltage/battery and power telemetry. See [implementation decisions and checks](docs/ui-requirements.md).
+Recording and the PyQt Idle / RW / AMB mode switches remain outside this spec.
 
 ## Layout
 
@@ -89,6 +120,7 @@ export JAVA_HOME=~/.local/jdk ANDROID_HOME=~/Android/Sdk NDK_HOME=~/Android/Sdk/
 npm install
 npm run check        # tsc, clippy (warnings are errors), cargo test
 npm run tauri dev    # desktop
+npm run test:ui      # headless Chrome against the running dev server, simulated Tauri IPC only
 npm run apk          # Android, arm64 + armv7
 adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
 ```

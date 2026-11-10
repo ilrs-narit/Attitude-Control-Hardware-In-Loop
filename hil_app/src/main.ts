@@ -4,12 +4,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { $, remember, say } from "./core/dom";
 import { showAttitude } from "./tabs/fly";
-import { setupGraphs, showGraphs, showNumbers } from "./tabs/graphs";
+import { setupGraphs, showGraphs, showNumbers, showSupply } from "./tabs/graphs";
 import { setupLink } from "./link";
-import { live, type Attitude, type Masses, type Wheels } from "./core/live";
+import { live, type Attitude, type Masses, type Wheels, type RwStatus, type AmbStatus } from "./core/live";
 import { ambGoal, setupAmb, showAmb } from "./nodes/amb";
 import { rwGoal, rwStop, setupRw, showRw } from "./nodes/rw";
-import { dropManual, manualHeld, setupTune } from "./tabs/tune";
+import { dropManual, manualHeld, setupTune, readSettings } from "./tabs/tune";
+import { forgetMasses, massesMoving, setupMasses, showMasses } from "./nodes/masses";
 import { takeCounts, watch } from "./core/watch";
 
 const REFRESH_MS = 100;
@@ -28,6 +29,9 @@ document.querySelectorAll<HTMLElement>("[role=tab]").forEach((b) => (b.onclick =
 // ---- STOP ALL: the masses, RW and AMB at once, no question first ----
 
 async function stopAll() {
+  forgetMasses();
+  live.rwRequested = live.ambRequested = "STOP";
+  document.querySelectorAll<HTMLInputElement>('input[name="rw-state"], input[name="amb-run"]').forEach((r) => (r.checked = r.value === "STOP"));
   // not waiting for a held Manual's Execute first: on a weak link it can hang
   const lateManual = dropManual();
   try {
@@ -44,7 +48,8 @@ $("stop").onclick = stopAll;
 // the phone screen goes off or the app goes to the background: stop, the
 // operator cannot see the rig from the app any more
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && (rwGoal.running || ambGoal.running || manualHeld())) stopAll();
+  if (document.hidden && (rwGoal.running || ambGoal.running || manualHeld() || massesMoving() ||
+      (live.rw && live.rw.state !== "STOP") || (live.amb && live.amb.state !== "STOP"))) stopAll();
 });
 
 // ---- streams ----
@@ -57,13 +62,20 @@ function onConnected() {
   };
   watch<Attitude>("watch_attitude", (a) => (live.attitude = a), lost("attitude"));
   watch<Wheels>("watch_wheels", (w) => (live.wheels = w), lost("wheels"));
-  watch<Masses>("watch_masses", (m) => (live.masses = m), lost("masses"));
+  watch<Masses>("watch_masses", (m) => { live.masses = m; live.massAt = performance.now(); }, lost("masses"));
+  watch<RwStatus>("watch_rw", (s) => { live.rw = s; live.rwAt = performance.now(); }, lost("RW status"));
+  watch<AmbStatus>("watch_amb", (s) => { live.amb = s; live.ambAt = performance.now(); }, lost("AMB status"));
+  readSettings().catch(() => {});
 }
 
 function onDisconnected() {
   rwGoal.forget();
   ambGoal.forget();
   live.attitude = live.wheels = live.masses = null;
+  live.rw = live.amb = null;
+  live.massAt = live.rwAt = live.ambAt = 0;
+  live.rwRequested = live.ambRequested = null;
+  forgetMasses();
 }
 
 // ---- one refresh of every card ----
@@ -80,6 +92,8 @@ setInterval(() => {
   showAttitude();
   showRw();
   showAmb();
+  showSupply();
+  showMasses();
   $("engaged").textContent = engaged();
   $("stale").hidden = !(rwGoal.stale() || ambGoal.stale());
   const now = performance.now();
@@ -93,5 +107,6 @@ setupLink(onConnected, onDisconnected);
 setupRw();
 setupAmb();
 setupTune();
+setupMasses();
 setupGraphs();
 showTab(remember("tab") ?? "settings");

@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test:ui": "node tests/ui.mjs",
     "build": "tsc && vite build",
     "check": "tsc && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path src-tauri/Cargo.toml",
     "apk": "tauri android build --apk --target aarch64 --target armv7",

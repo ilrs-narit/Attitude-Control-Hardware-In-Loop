@@ -34,6 +34,26 @@ class RWControlServiceStub:
         Args:
             channel: A grpc.Channel.
         """
+        self.SubscribeStatus = channel.unary_stream(
+                '/hil.rw_control.v1.RWControlService/SubscribeStatus',
+                request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWStatusRequest.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWStatus.FromString,
+                _registered_method=True)
+        self.GetSettings = channel.unary_unary(
+                '/hil.rw_control.v1.RWControlService/GetSettings',
+                request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWStatusRequest.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWSettings.FromString,
+                _registered_method=True)
+        self.SetControllerWeights = channel.unary_unary(
+                '/hil.rw_control.v1.RWControlService/SetControllerWeights',
+                request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.ControllerWeights.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.ControllerWeights.FromString,
+                _registered_method=True)
+        self.SetWheelFailures = channel.unary_unary(
+                '/hil.rw_control.v1.RWControlService/SetWheelFailures',
+                request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.FromString,
+                _registered_method=True)
         self.Execute = channel.unary_stream(
                 '/hil.rw_control.v1.RWControlService/Execute',
                 request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWGoal.SerializeToString,
@@ -58,6 +78,30 @@ class RWControlServiceStub:
 
 class RWControlServiceServicer:
     """Missing associated documentation comment in .proto file."""
+
+    def SubscribeStatus(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetSettings(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetControllerWeights(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetWheelFailures(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
 
     def Execute(self, request, context):
         """runs one goal and streams its status at 200 Hz. The stream ends after the
@@ -94,6 +138,26 @@ class RWControlServiceServicer:
 
 def add_RWControlServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
+            'SubscribeStatus': grpc.unary_stream_rpc_method_handler(
+                    servicer.SubscribeStatus,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWStatusRequest.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWStatus.SerializeToString,
+            ),
+            'GetSettings': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetSettings,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWStatusRequest.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWSettings.SerializeToString,
+            ),
+            'SetControllerWeights': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetControllerWeights,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.ControllerWeights.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.ControllerWeights.SerializeToString,
+            ),
+            'SetWheelFailures': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetWheelFailures,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.SerializeToString,
+            ),
             'Execute': grpc.unary_stream_rpc_method_handler(
                     servicer.Execute,
                     request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWGoal.FromString,
@@ -124,6 +188,114 @@ def add_RWControlServiceServicer_to_server(servicer, server):
  # This class is part of an EXPERIMENTAL API.
 class RWControlService:
     """Missing associated documentation comment in .proto file."""
+
+    @staticmethod
+    def SubscribeStatus(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/hil.rw_control.v1.RWControlService/SubscribeStatus',
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWStatusRequest.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetSettings(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.rw_control.v1.RWControlService/GetSettings',
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWStatusRequest.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWSettings.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetControllerWeights(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.rw_control.v1.RWControlService/SetControllerWeights',
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.ControllerWeights.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.ControllerWeights.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetWheelFailures(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.rw_control.v1.RWControlService/SetWheelFailures',
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
 
     @staticmethod
     def Execute(request,

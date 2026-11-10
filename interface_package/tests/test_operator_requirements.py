@@ -1,0 +1,152 @@
+"""Operator spec contracts, with real RPC servers on fake hardware only."""
+import math
+import unittest
+
+import grpc
+import numpy as np
+import quaternion
+from scipy.integrate import solve_ivp
+
+from tests.test_rw_control import RWNodeTestBase, HOVER
+from tests.test_amb_control import AMBNodeTestBase
+from hil_interface.control.reaction_wheel import ReactionWheelControl
+from hil_interface.control import mass_balance as mb
+from hil_interface.grpc_gen import rw_control_pb2 as rw, amb_control_pb2 as amb
+
+
+class TestPredictiveControl(unittest.TestCase):
+    def test_explicit_affine_laws_match_online_qp_including_saturation(self):
+        control = ReactionWheelControl(sf=200)
+        q, r = np.diag([100, 110, 120, 10, 11, 12]), np.diag([100, 200, 300, 400])
+        control.MPC_formulation(q, r, N=1)
+        control.exMPC_formulation(q, r, N=1)
+        random = np.random.default_rng(1234)
+        for _ in range(100):
+            current = quaternion.from_rotation_vector(random.uniform(-1, 1, 3))
+            rates = random.uniform(-2, 2, 3)
+            online = control.MPC_controller(current, rates, quaternion.one, np.zeros(3))
+            explicit = control.exMPC_controller(current, rates, quaternion.one, np.zeros(3))
+            np.testing.assert_allclose(explicit, online, atol=1e-7)
+            self.assertLessEqual(max(abs(explicit)), 0.05 + 1e-10)
+
+    def test_nominal_com_uses_metres_and_all_four_masses(self):
+        expected = 25.7 * np.array([0, 0, -0.005]) / 26.7
+        np.testing.assert_allclose(mb.center_of_mass([0.2] * 4), expected, atol=1e-15)
+        shifted = mb.center_of_mass([0.201] * 4) - expected
+        np.testing.assert_allclose(shifted, [0, 0, 0.25 * 4 * math.sin(math.pi / 3) * 0.001 / 26.7], atol=1e-15)
+
+    def test_z_waits_for_observability_without_moving_masses(self):
+        control = mb.MassBalanceZ([0.2] * 4)
+        for _ in range(242):
+            target, _ = control.step([0.2] * 4, np.zeros(5), dt=0.25)
+            np.testing.assert_array_equal(target, [0.2] * 4)
+        self.assertIsNone(control.com_est)
+
+    def test_z_identifies_com_from_independent_rigid_body_trajectory(self):
+        com = np.array([-0.0001, 0.0002, -0.003])
+        def derivative(t, x):
+            roll, pitch = x[:2]
+            wx, wy, wz = x[2:]
+            gravity = 9.81 * np.array([-math.sin(pitch), math.sin(roll) * math.cos(pitch), -math.cos(roll) * math.cos(pitch)])
+            acceleration = np.linalg.solve(mb.J, np.cross(26.7 * com, gravity) - np.cross(x[2:], mb.J @ x[2:]))
+            return np.r_[wx + math.sin(roll) * math.tan(pitch) * wy + math.cos(roll) * math.tan(pitch) * wz,
+                         math.cos(roll) * wy - math.sin(roll) * wz, acceleration]
+        for period in (0.25, 0.3):
+            trajectory = solve_ivp(derivative, (0, 60), [0.2, -0.15, 0.01, -0.01, 0.005],
+                                   t_eval=np.linspace(0, 60, round(60 / period) + 1), rtol=1e-10, atol=1e-12).y.T
+            control = mb.MassBalanceZ([0.2] * 4)
+            for sample in trajectory:
+                targets, _ = control.step([0.2] * 4, sample, dt=period)
+            np.testing.assert_allclose(control.com_est, com, atol=1e-5)
+            self.assertLessEqual(max(abs(targets - 0.2)), 0.002 + 1e-12)
+            self.assertTrue(np.all((targets >= mb.D_MIN) & (targets <= mb.D_MAX)))
+
+
+class TestRWOperatorRPC(RWNodeTestBase):
+    def test_status_subscription_does_not_start_a_goal(self):
+        stream = self.stub.SubscribeStatus(rw.RWStatusRequest(), timeout=2)
+        self.addCleanup(stream.cancel)
+        status = next(stream)
+        self.assertEqual((status.state, status.goal), (rw.RW_STOP, 0))
+        self.assertEqual(list(status.failed), [False] * 4)
+
+    def test_independent_r_weights_and_settings_round_trip(self):
+        request = rw.ControllerWeights(controller=rw.RW_LQR, q=[100, 101, 102, 10, 11, 12], r=[50, 100, 200, 400])
+        self.assertEqual(self.stub.SetControllerWeights(request, timeout=3), request)
+        settings = self.stub.GetSettings(rw.RWStatusRequest(), timeout=2)
+        self.assertEqual(next(w for w in settings.weights if w.controller == rw.RW_LQR), request)
+
+    def test_mpc_and_explicit_mpc_run_the_selected_controller(self):
+        for kind in (rw.RW_MPC, rw.RW_EXMPC):
+            with self.subTest(kind=kind):
+                request = rw.ControllerWeights(controller=kind, q=[100] * 3 + [10] * 3, r=[100] * 4)
+                self.stub.SetControllerWeights(request, timeout=3)
+                stream, statuses = self.execute(rw.RWGoal(state=rw.RW_HOVER, controller=kind), 5)
+                stream.cancel()
+                self.assertEqual({s.controller for s in statuses}, {kind})
+                self.assertLess(statuses[-1].torque_z, 0)
+                self.assertLessEqual(max(abs(v) for s in statuses for v in s.wheel_torques), 0.05)
+
+    def test_failure_is_confirmed_and_zeroes_that_wheel_in_manual_and_pd(self):
+        requested = rw.WheelFailures(failed=[False, True, False, False])
+        self.assertEqual(self.stub.SetWheelFailures(requested, timeout=3), requested)
+        for goal in (HOVER, rw.RWGoal(state=rw.RW_MANUAL, torque_motor2=0.03, torque_motor1=0.01)):
+            stream, statuses = self.execute(goal, 5)
+            stream.cancel()
+            self.assertTrue(statuses[-1].failed[1])
+            self.assertEqual(statuses[-1].wheel_torques[1], 0)
+
+    def test_uncontrollable_failure_selection_refuses_attitude_control(self):
+        self.stub.SetWheelFailures(rw.WheelFailures(failed=[True] * 4), timeout=3)
+        with self.assertRaises(grpc.RpcError) as caught:
+            next(self.stub.Execute(HOVER, timeout=2))
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+    def test_all_feedback_controllers_leave_failed_wheel_at_zero(self):
+        self.stub.SetWheelFailures(rw.WheelFailures(failed=[False, True, False, False]), timeout=3)
+        for kind in (rw.RW_LQR, rw.RW_MPC, rw.RW_EXMPC):
+            with self.subTest(kind=kind):
+                request = rw.ControllerWeights(controller=kind, q=[100] * 3 + [10] * 3, r=[100] * 4)
+                self.stub.SetControllerWeights(request, timeout=3)
+                stream, statuses = self.execute(rw.RWGoal(state=rw.RW_HOVER, controller=kind), 5)
+                stream.cancel()
+                self.assertTrue(all(s.wheel_torques[1] == 0 for s in statuses))
+
+    def test_changing_failures_stops_a_running_goal(self):
+        stream, _ = self.execute(HOVER, 3)
+        self.addCleanup(stream.cancel)
+        self.stub.SetWheelFailures(rw.WheelFailures(failed=[True, False, False, False]), timeout=3)
+        final = list(stream)[-1]
+        self.assertEqual(final.state, rw.RW_STOP)
+        self.assertEqual(list(final.wheel_torques), [0] * 4)
+
+    def test_bad_weights_do_not_replace_running_goal(self):
+        stream, _ = self.execute(HOVER, 3)
+        self.addCleanup(stream.cancel)
+        goal_id = self.node.goal
+        for request in [rw.ControllerWeights(controller=rw.RW_MPC, q=[1] * 5, r=[1] * 4),
+                        rw.ControllerWeights(controller=rw.RW_LQR, q=[1] * 6, r=[1, 1, 1, float('nan')])]:
+            with self.assertRaises(grpc.RpcError) as caught:
+                self.stub.SetControllerWeights(request, timeout=2)
+            self.assertEqual(caught.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+            self.assertEqual(self.node.goal, goal_id)
+
+
+class TestAMBOperatorRPC(AMBNodeTestBase):
+    def test_mode_and_com_are_real_feedback(self):
+        observer = self.stub.SubscribeStatus(amb.AMBStatusRequest(), timeout=3)
+        self.addCleanup(observer.cancel)
+        initial = next(observer)
+        self.assertEqual(initial.state, amb.AMB_STOP)
+        initial = self.until(observer, lambda status: len(status.com_est) == 3)
+        self.assertEqual(len(initial.com_est), 3)
+        stream = self.stub.Execute(amb.AMBGoal(mode=amb.AMB_Z), timeout=3)
+        self.addCleanup(stream.cancel)
+        status = next(stream)
+        self.assertEqual(status.mode, amb.AMB_Z)
+        self.assertIsInstance(self.node.control, mb.MassBalanceZ)
+        self.assertFalse(status.com_identified)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -188,6 +188,32 @@ main {
 
 /* ---- controls ---- */
 
+fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+legend {
+  font-size: 0.85rem;
+}
+
+fieldset:disabled {
+  opacity: 0.5;
+}
+
+.weight-cards { display: contents; }
+#manual-masses { display: flex; flex-direction: column; gap: 12px; }
+meter { width: 100%; height: 28px; }
+input[type="range"] { padding: 0; min-height: 32px; accent-color: var(--accent); }
+output { font-variant-numeric: tabular-nums; }
+.pending { color: var(--warn); }
+
 label {
   display: flex;
   flex-direction: column;

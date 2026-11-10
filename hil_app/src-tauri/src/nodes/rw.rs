@@ -13,6 +13,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 
 use crate::link::{GoalEvent, Rig, Slot, COMMAND_TIMEOUT};
+use crate::pb::rw::{ControllerWeights, RwStatusRequest, WheelFailures};
 use crate::pb::rw::{LqrWeights, PdGains, RwController, RwGoal, RwState, RwStatus, RwStopRequest};
 use crate::status_text;
 
@@ -27,11 +28,24 @@ pub enum Mode {
     Manual,
 }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Serialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub enum Controller {
     Pd,
     Lqr,
+    Mpc,
+    Exmpc,
+}
+
+impl From<Controller> for RwController {
+    fn from(c: Controller) -> Self {
+        match c {
+            Controller::Pd => Self::RwPd,
+            Controller::Lqr => Self::RwLqr,
+            Controller::Mpc => Self::RwMpc,
+            Controller::Exmpc => Self::RwExmpc,
+        }
+    }
 }
 
 /// A goal from the page, angles in rad, Manual torques in Nm
@@ -50,10 +64,7 @@ impl TryFrom<GoalIn> for RwGoal {
     type Error = String;
 
     fn try_from(g: GoalIn) -> Result<Self, String> {
-        let controller = match g.controller {
-            Controller::Pd => RwController::RwPd,
-            Controller::Lqr => RwController::RwLqr,
-        };
+        let controller = RwController::from(g.controller);
         let mut goal = RwGoal {
             controller: controller.into(),
             ..Default::default()
@@ -95,6 +106,7 @@ pub struct RwStatusOut {
     torque: [f64; 3],
     /// Nm sent to wheels 1-4 (u)
     wheel_torques: Vec<f64>,
+    failed: Vec<bool>,
 }
 
 impl From<RwStatus> for RwStatusOut {
@@ -103,15 +115,17 @@ impl From<RwStatus> for RwStatusOut {
             seq: s.header.map_or(0, |h| h.seq),
             state: state_name(s.state),
             holding: s.holding,
-            controller: if s.controller == RwController::RwLqr as i32 {
-                "LQR"
-            } else {
-                "PD"
+            controller: match RwController::try_from(s.controller) {
+                Ok(RwController::RwLqr) => "LQR",
+                Ok(RwController::RwMpc) => "MPC",
+                Ok(RwController::RwExmpc) => "exMPC",
+                _ => "PD",
             },
             reason: s.reason,
             goal: s.goal,
             torque: [s.torque_x, s.torque_y, s.torque_z],
             wheel_torques: s.wheel_torques,
+            failed: s.failed,
         }
     }
 }
@@ -256,6 +270,7 @@ pub async fn set_lqr_weights(rig: State<'_, Rig>, weights: Weights) -> Result<We
         q_rate_y: weights.q_rate[1],
         q_rate_z: weights.q_rate[2],
         r: weights.r,
+        r_wheels: vec![],
     };
     let mut rw = rig.rw().await?;
     let w = tokio::time::timeout(COMMAND_TIMEOUT, rw.set_lqr_weights(request))
@@ -270,9 +285,146 @@ pub async fn set_lqr_weights(rig: State<'_, Rig>, weights: Weights) -> Result<We
     })
 }
 
+#[tauri::command]
+pub async fn watch_rw(rig: State<'_, Rig>, on_data: Channel<RwStatusOut>) -> Result<(), String> {
+    let stream = rig
+        .rw()
+        .await?
+        .subscribe_status(RwStatusRequest {})
+        .await
+        .map_err(status_text)?
+        .into_inner();
+    super::hardware::forward(stream, on_data, RwStatusOut::from).await
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ControlWeights {
+    controller: Controller,
+    q: [f64; 6],
+    r: [f64; 4],
+}
+
+impl TryFrom<ControlWeights> for ControllerWeights {
+    type Error = String;
+    fn try_from(w: ControlWeights) -> Result<Self, String> {
+        if matches!(w.controller, Controller::Pd)
+            || !w
+                .q
+                .iter()
+                .chain(w.r.iter())
+                .all(|v| v.is_finite() && *v > 0.0)
+        {
+            return Err("LQR/MPC/exMPC weights must be finite and above zero".into());
+        }
+        Ok(Self {
+            controller: RwController::from(w.controller).into(),
+            q: w.q.to_vec(),
+            r: w.r.to_vec(),
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn set_controller_weights(
+    rig: State<'_, Rig>,
+    weights: ControlWeights,
+) -> Result<(), String> {
+    let request = ControllerWeights::try_from(weights)?;
+    let mut rw = rig.rw().await?;
+    tokio::time::timeout(Duration::from_secs(15), rw.set_controller_weights(request))
+        .await
+        .map_err(|_| "weights timed out; read settings to confirm")?
+        .map_err(status_text)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_wheel_failures(
+    rig: State<'_, Rig>,
+    failed: [bool; 4],
+) -> Result<Vec<bool>, String> {
+    let mut rw = rig.rw().await?;
+    let response = tokio::time::timeout(
+        COMMAND_TIMEOUT,
+        rw.set_wheel_failures(WheelFailures {
+            failed: failed.to_vec(),
+        }),
+    )
+    .await
+    .map_err(|_| "Wheel Fail timed out; read settings to confirm")?
+    .map_err(status_text)?
+    .into_inner();
+    Ok(response.failed)
+}
+
+#[derive(Serialize)]
+pub struct Settings {
+    gains: Gains,
+    weights: Vec<ControlWeights>,
+    failed: Vec<bool>,
+}
+
+#[tauri::command]
+pub async fn rw_settings(rig: State<'_, Rig>) -> Result<Settings, String> {
+    let mut rw = rig.rw().await?;
+    let settings = tokio::time::timeout(COMMAND_TIMEOUT, rw.get_settings(RwStatusRequest {}))
+        .await
+        .map_err(|_| "settings timed out")?
+        .map_err(status_text)?
+        .into_inner();
+    let g = settings.gains.ok_or("node did not return PD gains")?;
+    let mut weights = Vec::new();
+    for w in settings.weights {
+        let controller = match RwController::try_from(w.controller) {
+            Ok(RwController::RwLqr) => Controller::Lqr,
+            Ok(RwController::RwMpc) => Controller::Mpc,
+            Ok(RwController::RwExmpc) => Controller::Exmpc,
+            _ => continue,
+        };
+        weights.push(ControlWeights {
+            controller,
+            q: w.q.try_into().map_err(|_| "invalid Q length")?,
+            r: w.r.try_into().map_err(|_| "invalid R length")?,
+        });
+    }
+    Ok(Settings {
+        gains: Gains {
+            wn: [g.wn_x, g.wn_y, g.wn_z],
+            zeta: [g.zeta_x, g.zeta_y, g.zeta_z],
+        },
+        weights,
+        failed: settings.failed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn predictive_controllers_and_independent_weights_reach_the_wire() {
+        for (controller, expected) in [
+            (Controller::Mpc, RwController::RwMpc),
+            (Controller::Exmpc, RwController::RwExmpc),
+        ] {
+            let w = ControllerWeights::try_from(ControlWeights {
+                controller,
+                q: [1., 2., 3., 4., 5., 6.],
+                r: [10., 20., 30., 40.],
+            })
+            .unwrap();
+            assert_eq!(w.controller, expected as i32);
+            assert_eq!(w.r, [10., 20., 30., 40.]);
+        }
+        for bad in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(ControllerWeights::try_from(ControlWeights {
+                controller: Controller::Lqr,
+                q: [1.; 6],
+                r: [1., 1., 1., bad],
+            })
+            .is_err());
+        }
+    }
 
     fn goal(mode: Mode, torques: [f64; 4]) -> GoalIn {
         GoalIn {

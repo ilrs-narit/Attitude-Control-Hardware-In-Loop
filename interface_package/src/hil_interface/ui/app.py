@@ -285,6 +285,10 @@ class UINode:
         self.record_button.setToolTip("CSV of every attitude message (200 Hz) with the newest of the other streams")
         bar.addWidget(self.record_button)
         bar.addSpacing(10)
+        # the mass goals at hand whatever the tab or mode, also in the Masses tab and the AMB panel
+        bar.addWidget(button("Home all", self.on_home_all))
+        bar.addWidget(button("Balance", self.on_balance_now, "primary"))
+        bar.addWidget(button("AMB Stop", self.on_amb_stop, "danger"))
         bar.addWidget(button("STOP ALL   Esc", self.on_stop_all, "stopAll"))
         root.addWidget(top)
 
@@ -445,13 +449,39 @@ class UINode:
         amb_goal.addWidget(label("a mass near 0: all 4 go to 0.20 m first, then\n"
                                  "one step per 2 s (MPC) or 3.25 s (LQI)", "muted"), 4, 0, 1, 3)
         left.addWidget(amb_box)
+
+        # Q10, R_MPC, du_max and d_track_tol of the MATLAB ModelInit_ZOH_10 (hil_app/UI_Requirement.md
+        # 3.3, 3.4), sent with each MPC Balance. Defaults: MPC_WEIGHTS in control/mass_balance.py
+        amb_weights_box = W.QGroupBox("MPC weights")
+        weights = W.QGridLayout(amb_weights_box)
+        q_names = ("roll", "pitch", "x rate", "y rate", "∫roll", "∫pitch", "d1", "d2", "d3", "d4")
+        self.amb_q_spins = [spin(0.0, 1e6, value, decimals=3, step=1.0, width=58)
+                            for value in (100, 100, 50, 50, 5, 5, 5, 5, 5, 5)]
+        self.amb_r_spins = [spin(0.001, 1e6, 50.0, decimals=3, step=1.0, width=58) for _ in range(4)]
+        self.amb_du_max = spin(0.01, 100.0, 2.0, decimals=2, step=0.5, width=58, suffix=" mm")
+        self.amb_track_tol = spin(0.01, 100.0, 1.0, decimals=2, step=0.5, width=58, suffix=" mm")
+        cells = [(f"Q {name}", widget) for name, widget in zip(q_names, self.amb_q_spins)]
+        cells += [(f"R Δd{k}", widget) for k, widget in enumerate(self.amb_r_spins, 1)] + [(None, None)]
+        cells += [("du_max", self.amb_du_max), ("track tol", self.amb_track_tol)]
+        for k, (name, widget) in enumerate(cells):
+            if widget:
+                weights.addWidget(label(name, "muted"), k // 5 * 2, k % 5)
+                weights.addWidget(widget, k // 5 * 2 + 1, k % 5)
+        weights.addWidget(label("normal MPC only, used from the next Balance", "muted"), 8, 0, 1, 5)
+        left.addWidget(amb_weights_box)
+
+        def amb_weights_enabled():
+            amb_weights_box.setEnabled(not self.amb_lqi.isChecked() and not self.amb_post_balance.isChecked())
+        self.amb_lqi.toggled.connect(amb_weights_enabled)
+        self.amb_post_balance.toggled.connect(amb_weights_enabled)
+
         amb_status_box, amb_chip, self.amb_status_labels = status_box("AMB status", (
             ("Step", "cycle"), ("Tracking", "tracking"), ("Estimate deg", "estimate"), ("Targets m", "targets"),
             ("Still moving", "busy"), ("Reason", "reason"), ("Stream", "stream")))
         left.addWidget(amb_status_box)
         left.addStretch(1)
         self.chips = {"rw": rw_chip, "amb": amb_chip}
-        self.mode_panels = {"RW": (goal_box, manual_box, rw_status_box, gains_box, lqr_box), "AMB": (amb_box, amb_status_box)}
+        self.mode_panels = {"RW": (goal_box, manual_box, rw_status_box, gains_box, lqr_box), "AMB": (amb_box, amb_weights_box, amb_status_box)}
 
         # center: the attitude indicator and the readouts, then the graphs
         center = W.QVBoxLayout()
@@ -822,11 +852,22 @@ class UINode:
         self.amb_setpoint_deg = tuple(widget.value() for widget in self.amb_spins)
         roll, pitch = (math.radians(value) for value in self.amb_setpoint_deg)
         lqi = self.amb_lqi.isChecked()
+        post_balance = not lqi and self.amb_post_balance.isChecked()
+        weights = None if lqi or post_balance else amb_control_pb2.AMBWeights(
+            q=[widget.value() for widget in self.amb_q_spins], r=[widget.value() for widget in self.amb_r_spins],
+            du_max=self.amb_du_max.value() / 1000, d_track_tol=self.amb_track_tol.value() / 1000,
+        )
         self.amb.execute(amb_control_pb2.AMBGoal(
             roll=roll, pitch=pitch, controller=amb_control_pb2.AMB_LQI if lqi else amb_control_pb2.AMB_MPC,
-            post_balance=not lqi and self.amb_post_balance.isChecked(),
+            post_balance=post_balance, weights=weights,
         ))
         self.status.showMessage(f"AMB Balance sent, {'LQI' if lqi else 'MPC'}")
+
+    def on_balance_now(self):
+        """Balance from the top bar: AMB mode on, so its panel shows the goal and the status, then Balance"""
+        self.active.add("AMB")
+        self._show_mode()
+        self.on_balance()
 
     def on_amb_stop(self):
         self._in_thread("AMB Stop", self.amb.stop)

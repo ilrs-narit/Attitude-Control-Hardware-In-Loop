@@ -18,12 +18,36 @@ enum AMBController {
     AMB_MPC = 0;   // constrained MPC on the model linearized at the start positions, one step per 2 s
     AMB_LQI = 1;   // LQI, one step per 3.25 s
 }
+enum AMBMode {
+    AMB_XY = 0;
+    AMB_Z = 1; // batch least squares of the supplied LeastSquare.m reference
+}
+
+// weights and limits of the normal MPC (Q10, R_MPC, du_max, d_track_tol of
+// AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric). Every field is needed:
+// a field left at 0 or empty is refused, there is no default per field
+message AMBWeights {
+    repeated double q = 1;       // 10, Q diagonal: roll, pitch, x rate, y rate, roll integral, pitch integral, mass 1-4 offsets
+    repeated double r = 2;       // 4, R diagonal on the target change of mass 1-4 per step, above 0
+    double du_max = 3;           // m, the most a mass target moves per step
+    double d_track_tol = 4;      // m, a mass farther than this from its last target holds the targets
+}
+
+message AMBLQIWeights {
+    repeated double qx = 1; // 5: roll, pitch, x/y/z rate, finite and nonnegative
+    repeated double qi = 2; // 2: roll and pitch integral, finite and nonnegative
+    double r = 3;          // scalar torque penalty, finite and above 0
+}
 
 message AMBGoal {
     double roll = 1;                // rad, the roll to hold, 0 for level
     double pitch = 2;               // rad, the pitch to hold
     AMBController controller = 3;   // AMB_MPC when not set
     bool post_balance = 4;          // MPC only: the "XY pre-balanced" model preset of the app
+    AMBWeights weights = 5;         // normal MPC only; omitted uses defaults. LQI uses lqi_weights; XY pre-balanced keeps its own
+    AMBMode mode = 6;
+    uint32 acc = 7;                 // 1-255, 0 (omitted): legacy acceleration 64
+    AMBLQIWeights lqi_weights = 8;  // LQI only; omitted retains the node's defaults
 }
 
 message AMBStatus {
@@ -41,13 +65,19 @@ message AMBStatus {
     AMBController controller = 12;
     bool zeroing = 13;           // moving all 4 to encoder position 0, no balance controller running
     bool homing = 14;            // Home all: MKS go-home command 0x91
+    AMBMode mode = 15;
+    repeated double com_est = 16; // xyz in metres; empty until available
+    bool com_identified = 17; // true for an observable LS estimate; otherwise nominal geometry
+    uint32 acc = 18; // acceleration accepted for this goal
 }
 
 message AMBStopRequest {}
 message AMBZeroRequest {}  // move to encoder position 0, without re-zeroing the encoders
 message AMBHomeRequest {}
+message AMBStatusRequest {}
 
 service AMBControlService {
+    rpc SubscribeStatus(AMBStatusRequest) returns (stream AMBStatus);
     // Stops balancing, sends the driver's go-home command to all 4 motors.
     rpc HomeAll(AMBHomeRequest) returns (stream AMBStatus);
 
@@ -60,7 +90,8 @@ service AMBControlService {
     // first (centering). The stream ends after
     // the status that went to AMB_STOP (Stop, a fault), or when a new Execute
     // replaces it. Cancelling the stream stops the masses. Refused with
-    // FAILED_PRECONDITION when a fault is already there
+    // FAILED_PRECONDITION when a fault is already there, INVALID_ARGUMENT for
+    // a bad setpoint or weights (the running goal then keeps running)
     rpc Execute(AMBGoal) returns (stream AMBStatus);
 
     // stops the masses once, then nothing more is sent until the next goal

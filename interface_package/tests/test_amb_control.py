@@ -259,6 +259,80 @@ class TestZeroing(AMBNodeTestBase):
 
 
 class TestGoals(AMBNodeTestBase):
+    def test_lqi_weights_reach_gains_after_centering_and_do_not_change_mpc(self):
+        weights = amb_control_pb2.AMBLQIWeights(qx=[80, 90, 30, 40, 60], qi=[0.7, 0.8], r=250)
+        expected = mbc.lqi_gains(weights.qx, weights.qi, weights.r)
+        self.rs.positions[0] = 0.005
+        time.sleep(0.1)
+        stream = self.stub.Execute(amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI,
+                                                          lqi_weights=weights), timeout=5.0)
+        self.until(stream, lambda s: s.cycle >= 1)
+        for actual, wanted in zip((self.node.control.kx, self.node.control.ki, self.node.control.ku), expected):
+            np.testing.assert_allclose(actual, wanted)
+        stream.cancel()
+        stream = self.stub.Execute(BALANCE, timeout=5.0)
+        self.until(stream, lambda s: s.cycle >= 1)
+        np.testing.assert_array_equal(np.diag(self.node.control.model['q']), mbc.MPC_WEIGHTS['q'])
+        stream.cancel()
+        stream = self.stub.Execute(amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI), timeout=5.0)
+        self.until(stream, lambda s: s.cycle >= 1)
+        for actual, wanted in zip((self.node.control.kx, self.node.control.ki, self.node.control.ku), mbc.lqi_gains()):
+            np.testing.assert_allclose(actual, wanted)
+        stream.cancel()
+
+    def test_invalid_lqi_weights_leave_running_goal_and_masses_untouched(self):
+        stream = self.stub.Execute(BALANCE, timeout=5.0)
+        self.until(stream, lambda s: s.cycle >= 1)
+        goal = self.node.goal
+        for weights in (amb_control_pb2.AMBLQIWeights(),
+                        amb_control_pb2.AMBLQIWeights(qx=[1]*4, qi=[1, 1], r=1),
+                        amb_control_pb2.AMBLQIWeights(qx=[1]*5, qi=[-1, 1], r=1),
+                        amb_control_pb2.AMBLQIWeights(qx=[1]*5, qi=[1, 1], r=float('nan'))):
+            with self.subTest(weights=weights), \
+                    mock.patch.object(self.node.hardware, 'MassStop') as stop:
+                reason = self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT,
+                                            amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI,
+                                                                    lqi_weights=weights))
+                self.assertIn('weights', reason)
+                self.assertEqual(self.node.goal, goal)
+                self.assertEqual(self.node.state, amb_control_pb2.AMB_BALANCE)
+                stop.assert_not_called()
+        stream.cancel()
+
+    def test_goal_acc_reaches_all_motors_including_centering(self):
+        for acc, controller, mode in ((1, amb_control_pb2.AMB_MPC, amb_control_pb2.AMB_XY),
+                                      (255, amb_control_pb2.AMB_LQI, amb_control_pb2.AMB_XY),
+                                      (128, amb_control_pb2.AMB_MPC, amb_control_pb2.AMB_Z)):
+            with self.subTest(acc=acc, controller=controller, mode=mode):
+                self.rs.positions[:] = [0.005] * 4
+                time.sleep(0.1)
+                self.rs.moves.clear()
+                stream = self.stub.Execute(amb_control_pb2.AMBGoal(acc=acc, controller=controller, mode=mode),
+                                           timeout=5.0)
+                try:
+                    status = self.until(stream, lambda s: s.goal == self.node.goal)
+                    self.assertEqual(status.acc, acc)
+                    moves = [m for m in self.rs.moves if m[0] == "abs"]
+                    self.assertEqual({m[1] for m in moves}, {1, 2, 3, 4})
+                    self.assertEqual({(m[3], m[4]) for m in moves}, {(2880, acc)})
+                finally:
+                    stream.cancel()
+                    time.sleep(0.05)
+
+    def test_bad_acc_keeps_the_running_goal_and_makes_no_motor_command(self):
+        stream = self.stub.Execute(BALANCE, timeout=5.0)
+        self.until(stream, lambda s: s.cycle >= 1)
+        goal = self.node.goal
+        with mock.patch.object(self.node.hardware, "SetMassPosition") as move, \
+                mock.patch.object(self.node.hardware, "MassStop") as stop:
+            reason = self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, amb_control_pb2.AMBGoal(acc=256))
+            self.assertIn("acc", reason)
+            self.assertEqual(self.node.goal, goal)
+            self.assertEqual(self.node.state, amb_control_pb2.AMB_BALANCE)
+            move.assert_not_called()
+            stop.assert_not_called()
+        stream.cancel()
+
     def test_each_step_moves_the_4_masses_at_the_app_speed(self):
         stream = self.stub.Execute(BALANCE, timeout=5.0)
         status = self.until(stream, lambda s: s.cycle >= 2)
@@ -331,6 +405,43 @@ class TestGoals(AMBNodeTestBase):
         self.assertGreater(d1, d2)
         self.assertGreater(d4, d3)
         self.assertGreater(status.roll_est, 0)  # shown in the attitude stream frame
+
+    def test_goal_weights_reach_the_mpc_and_a_goal_without_them_keeps_the_defaults(self):
+        weights = amb_control_pb2.AMBWeights(q=range(11, 21), r=(51, 52, 53, 54), du_max=0.003, d_track_tol=0.004)
+        for goal, q, r in ((amb_control_pb2.AMBGoal(weights=weights), range(11, 21), (51, 52, 53, 54)),
+                           (BALANCE, mbc.MPC_WEIGHTS["q"], mbc.MPC_WEIGHTS["r"])):
+            with self.subTest(weights=goal.HasField("weights")):
+                stream = self.stub.Execute(goal, timeout=5.0)
+                self.until(stream, lambda s: s.cycle >= 1)
+                model = self.node.control.model
+                stream.cancel()
+                np.testing.assert_array_equal(np.diag(model["q"]), list(q))
+                np.testing.assert_array_equal(np.diag(model["r"]), r)
+
+    def test_bad_weights_are_refused_and_the_running_goal_goes_on(self):
+        running = self.stub.Execute(BALANCE, timeout=5.0)
+        self.until(running, lambda s: s.cycle >= 1)
+        control, goal, sent, stops = self.node.control, self.node.goal, len(self.rs.moves), len(self.stops_sent())
+        for weights in (amb_control_pb2.AMBWeights(),  # every field is needed
+                        amb_control_pb2.AMBWeights(q=[5] * 10, r=[50, 50, 50, 0], du_max=0.002, d_track_tol=0.001)):
+            with self.subTest(weights=weights):
+                details = self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, amb_control_pb2.AMBGoal(weights=weights))
+                self.assertIn("weights", details)
+        # the running goal keeps stepping, so only what a refusal must not do: stop or center the masses
+        self.assertEqual(len(self.stops_sent()), stops)
+        self.assertNotIn(mbc.D0_CENTER, [move[2] for move in self.rs.moves[sent:] if move[0] == "abs"])
+        self.assertEqual(self.node.goal, goal)
+        self.assertIs(self.node.control, control)
+        refused_at = control.cycle
+        self.until(running, lambda s: s.cycle > refused_at and s.state == amb_control_pb2.AMB_BALANCE)
+        running.cancel()
+
+    def test_bad_weights_are_refused_before_centering(self):
+        self.rs.positions[1] = 0.005
+        time.sleep(0.1)
+        self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT,
+                            amb_control_pb2.AMBGoal(weights=amb_control_pb2.AMBWeights(q=[1] * 3)))
+        self.assertEqual(self.rs.moves, [])
 
     def test_unknown_controller_is_refused(self):
         self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT, amb_control_pb2.AMBGoal(controller=7))
@@ -431,6 +542,7 @@ class TestStartupCancellationAndSourceAge(unittest.TestCase):
                 node.lock = threading.Lock()
                 node.goal = 0
                 node.state = amb_control_pb2.AMB_STOP if starting else amb_control_pb2.AMB_BALANCE
+                node.d_good = [0.2] * 4
                 node._fault = mock.Mock(return_value="")
                 node.hardware = mock.Mock()
                 error = grpc.RpcError()

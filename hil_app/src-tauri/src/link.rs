@@ -56,6 +56,8 @@ pub struct Rig {
     goals: Mutex<[Option<JoinHandle<()>>; 2]>,
     /// last sign of life of a held Manual button (rw.rs deadman)
     pub manual_alive: Mutex<Option<Instant>>,
+    pub mass_alive: Mutex<Option<Instant>>,
+    pub mass_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Rig {
@@ -85,6 +87,10 @@ impl Rig {
     }
 
     fn cancel_goals(&self) {
+        *self.mass_alive.lock().unwrap() = None;
+        if let Some(task) = self.mass_task.lock().unwrap().take() {
+            task.abort();
+        }
         self.cancel_goal(Slot::Rw);
         self.cancel_goal(Slot::Amb);
     }

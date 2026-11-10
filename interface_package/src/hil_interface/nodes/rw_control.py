@@ -54,6 +54,7 @@ LQR_WEIGHTS = (100.0, 100.0, 100.0, 10.0, 10.0, 10.0, 100.0)
 STOP, HOVER, MOVETO, MANUAL = (rw_control_pb2.RW_STOP, rw_control_pb2.RW_HOVER, rw_control_pb2.RW_MOVETO,
                                rw_control_pb2.RW_MANUAL)
 PD, LQR = rw_control_pb2.RW_PD, rw_control_pb2.RW_LQR
+MPC, EXMPC = rw_control_pb2.RW_MPC, rw_control_pb2.RW_EXMPC
 
 
 class GoalRefused(Exception):
@@ -84,6 +85,11 @@ class RWControlNode:
         self.control = ReactionWheelControl(sf=round(1 / CONTROL_PERIOD))
         self.lqr_weights = LQR_WEIGHTS
         self.lqr_gain = self._lqr_gain(LQR_WEIGHTS)  # 4x6 K
+        self.pd_gains = rw_control_pb2.PDGains(wn_x=0.5, wn_y=0.5, wn_z=0.5, zeta_x=1, zeta_y=1, zeta_z=1)
+        self.failed = (False,) * 4
+        self.config_lock = threading.Lock()
+        self.prepared = {}
+        self.controller_weights = {kind: (*LQR_WEIGHTS[:6], *([LQR_WEIGHTS[6]] * 4)) for kind in (LQR, MPC, EXMPC)}
 
         self.lock = threading.Lock()
         self.state = STOP
@@ -129,6 +135,7 @@ class RWControlNode:
         with self.lock:
             if self.state != STOP:
                 self._stop("node closed")
+            self.prepared.clear()
         self.running = False
         for stream in list(self.streams.values()):
             stream.cancel()
@@ -155,6 +162,11 @@ class RWControlNode:
             fault = self._fault()
             if fault:
                 raise GoalRefused(fault)
+            if state != MANUAL:
+                if sum(self.failed) > 1:
+                    raise GoalRefused("attitude control needs at least three working wheels")
+                if controller in (MPC, EXMPC) and controller not in self.prepared:
+                    raise GoalRefused("Apply this controller's weights before starting (again after Wheel Fail changes)")
             self.goal += 1
             self.state, self.q_d = state, q_d
             self.controller = PD if state == MANUAL else controller
@@ -190,7 +202,8 @@ class RWControlNode:
         Args:
             gains (rw_control_pb2.PDGains): checked by the caller
         """
-        with self.lock:
+        with self.config_lock, self.lock:
+            self.pd_gains.CopyFrom(gains)
             self.control.PD_gain_setter(
                 gains.wn_x, gains.wn_y, gains.wn_z, gains.zeta_x, gains.zeta_y, gains.zeta_z
             )
@@ -204,9 +217,11 @@ class RWControlNode:
         Raises:
             ValueError: no LQR gain for these weights, the old ones stay
         """
-        gain = self._lqr_gain(weights)  # about 10 ms, outside the lock: the control step keeps running
-        with self.lock:
-            self.lqr_weights, self.lqr_gain = tuple(weights), gain
+        with self.config_lock:
+            gain = self._lqr_gain(weights)
+            with self.lock:
+                self.lqr_weights, self.lqr_gain = tuple(weights), gain
+                self.controller_weights[LQR] = (*weights[:6], *([weights[6]] * 4 if len(weights) == 7 else weights[6:]))
 
     def _lqr_gain(self, weights):
         """
@@ -220,12 +235,57 @@ class RWControlNode:
             ValueError: the Riccati equation has no solution
         """
         try:
-            gain, _, _, _ = self.control.LQR_gain_calculation(np.diag(weights[:6]), np.eye(4) * weights[6])
+            r = [weights[6]] * 4 if len(weights) == 7 else weights[6:]
+            gain, _, _, _ = self.control.LQR_gain_calculation(np.diag(weights[:6]), np.diag(r))
         except Exception as error:  # control raises its own error types
             raise ValueError(f"no LQR gain for {weights}: {error}") from error
         if not np.all(np.isfinite(gain)):
             raise ValueError(f"no LQR gain for {weights}")
         return np.asarray(gain, float)
+
+    def set_controller_weights(self, kind, weights):
+        if kind == LQR:
+            self.set_lqr_weights(weights)
+            return
+        with self.config_lock:
+            if sum(self.failed) > 1:
+                raise ValueError("attitude control needs at least three working wheels")
+            candidate = ReactionWheelControl(sf=round(1 / CONTROL_PERIOD))
+            candidate.use_wheels(tuple(k + 1 for k, failed in enumerate(self.failed) if not failed))
+            q, r = np.diag(weights[:6]), np.diag(weights[6:])
+            try:
+                if kind == MPC:
+                    candidate.MPC_formulation(q, r, N=10)
+                else:
+                    candidate.exMPC_formulation(q, r, N=1)
+            except Exception as error:
+                raise ValueError(f"controller formulation failed: {error}") from error
+            with self.lock:
+                self.prepared[kind] = candidate
+                self.controller_weights[kind] = tuple(weights)
+
+    def set_failures(self, failed):
+        with self.config_lock:
+            candidate = ReactionWheelControl(sf=round(1 / CONTROL_PERIOD))
+            candidate.use_wheels(tuple(k + 1 for k, fail in enumerate(failed) if not fail))
+            gains = self.pd_gains
+            candidate.PD_gain_setter(gains.wn_x, gains.wn_y, gains.wn_z, gains.zeta_x, gains.zeta_y, gains.zeta_z)
+            weights = self.controller_weights[LQR]
+            gain = None
+            if sum(failed) <= 1:
+                gain, _, _, _ = candidate.LQR_gain_calculation(np.diag(weights[:6]), np.diag(weights[6:]))
+            with self.lock:
+                if self.state != STOP:
+                    self._stop("Wheel Fail changed; controller stopped")
+                self.failed, self.control, self.lqr_gain = tuple(failed), candidate, gain
+                self.prepared.clear()
+
+    def settings(self):
+        with self.lock:
+            return rw_control_pb2.RWSettings(gains=self.pd_gains, failed=self.failed, weights=[
+                rw_control_pb2.ControllerWeights(controller=kind, q=values[:6], r=values[6:])
+                for kind, values in self.controller_weights.items()
+            ])
 
     def _stop(self, reason):
         """Goes to Stop and sends 0 Nm to the 4 wheels once. Caller holds self.lock
@@ -257,6 +317,7 @@ class RWControlNode:
             goal=self.goal,
             controller=self.controller,
             wheel_torques=self.wheel_u,
+            failed=self.failed,
         )
         status.header.stamp.FromNanoseconds(time.time_ns())
         status.header.seq = self.seq
@@ -292,11 +353,18 @@ class RWControlNode:
             w_c = [att.x_rate, att.y_rate, att.z_rate]
             if self.controller == LQR:
                 u = np.asarray(self.control.LQR_controller(q_c, w_c, self.q_d, [0.0, 0.0, 0.0], self.lqr_gain), float)
+            elif self.controller in (MPC, EXMPC):
+                control = self.prepared[self.controller]
+                step = control.MPC_controller if self.controller == MPC else control.exMPC_controller
+                u = np.asarray(step(q_c, w_c, self.q_d, [0.0] * 3), float)
             else:
                 u = np.asarray(self.control.PD_controller(q_c, w_c, self.q_d, [0.0, 0.0, 0.0]), float)
             # scale all 4 by the same factor, so the body torque keeps its direction
             u *= min(1.0, MAX_TORQUE_NM / max(np.abs(u).max(), 1e-12))
-            print(f"u= {u}")
+        if not np.all(np.isfinite(u)):
+            self._stop("controller returned non-finite torque")
+            return
+        u *= np.logical_not(self.failed)
         # x * (0.05 / x) can round 1 ulp over 0.05, the hardware node would refuse it
         np.clip(u, -MAX_TORQUE_NM, MAX_TORQUE_NM, out=u)
         try:
@@ -380,7 +448,7 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
     def Execute(self, request, context):
         """Server stream: runs one goal and streams its status until it ends"""
         q_d = manual_u = None
-        if request.controller not in (PD, LQR):
+        if request.controller not in (PD, LQR, MPC, EXMPC):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"controller {request.controller}, expected RW_PD or RW_LQR")
         if request.state == HOVER:
             q_d = euler_to_quaternion(0.0, 0.0, 0.0)
@@ -426,6 +494,34 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
         """Unary: wheel torques to 0 once"""
         return self.node.stop()
 
+    def SubscribeStatus(self, request, context):
+        seq = 0
+        while context.is_active():
+            status = self.node.status_topic.wait_next(seq)
+            if status is not None:
+                seq = status.header.seq
+                yield status
+
+    def GetSettings(self, request, context):
+        return self.node.settings()
+
+    def SetControllerWeights(self, request, context):
+        values = (*request.q, *request.r)
+        if (request.controller not in (LQR, MPC, EXMPC) or len(request.q) != 6 or len(request.r) != 4
+                or not all(math.isfinite(v) and v > 0 for v in values)):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "expected LQR/MPC/exMPC, six positive Q and four positive R")
+        try:
+            self.node.set_controller_weights(request.controller, values)
+        except ValueError as error:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
+        return request
+
+    def SetWheelFailures(self, request, context):
+        if len(request.failed) != 4:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "expected four Wheel Fail flags")
+        self.node.set_failures(request.failed)
+        return request
+
     def SetPDGains(self, request, context):
         """Unary: new PD gains, from the next control step"""
         values = (request.wn_x, request.wn_y, request.wn_z, request.zeta_x, request.zeta_y, request.zeta_z)
@@ -438,6 +534,10 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
         """Unary: new LQR weights, from the next control step"""
         values = (request.q_att_x, request.q_att_y, request.q_att_z,
                   request.q_rate_x, request.q_rate_y, request.q_rate_z, request.r)
+        if request.r_wheels:
+            if len(request.r_wheels) != 4:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "expected four R weights")
+            values = (*values[:6], *request.r_wheels)
         if not all(value > 0 and math.isfinite(value) for value in values):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"weights {values}, expected all above 0")
         try:

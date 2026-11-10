@@ -102,6 +102,44 @@ class TestManualMassCommands(unittest.TestCase):
                 ui.channel.close.assert_called_once()
 
 
+class TestTopBarBalance(unittest.TestCase):
+    def test_balance_from_the_top_bar_switches_amb_on_and_sends_the_goal(self):
+        ui = UINode.__new__(UINode)
+        ui.active, ui.amb, ui.status = {"RW"}, mock.Mock(), mock.Mock()
+        ui._show_mode = mock.Mock()
+        ui.amb_spins = [mock.Mock(**{"value.return_value": 1.0}), mock.Mock(**{"value.return_value": -2.0})]
+        ui.amb_lqi = mock.Mock(**{"isChecked.return_value": False})
+        ui.amb_post_balance = mock.Mock(**{"isChecked.return_value": False})
+        ui.amb_q_spins = [mock.Mock(**{"value.return_value": float(k)}) for k in range(11, 21)]
+        ui.amb_r_spins = [mock.Mock(**{"value.return_value": float(k)}) for k in range(51, 55)]
+        ui.amb_du_max = mock.Mock(**{"value.return_value": 2.0})  # mm
+        ui.amb_track_tol = mock.Mock(**{"value.return_value": 1.5})
+        ui.on_balance_now()
+        self.assertEqual(ui.active, {"RW", "AMB"})  # RW keeps running
+        ui._show_mode.assert_called_once()
+        goal = ui.amb.execute.call_args.args[0]
+        self.assertAlmostEqual(goal.roll, math.radians(1.0))
+        self.assertAlmostEqual(goal.pitch, math.radians(-2.0))
+        self.assertEqual(goal.controller, amb_control_pb2.AMB_MPC)
+        self.assertEqual(list(goal.weights.q), list(range(11, 21)))
+        self.assertEqual(list(goal.weights.r), [51, 52, 53, 54])
+        self.assertAlmostEqual(goal.weights.du_max, 0.002)  # m
+        self.assertAlmostEqual(goal.weights.d_track_tol, 0.0015)
+
+    def test_lqi_and_xy_pre_balanced_send_no_weights(self):
+        for lqi, post in ((True, False), (False, True)):
+            with self.subTest(lqi=lqi, post=post):
+                ui = UINode.__new__(UINode)
+                ui.amb, ui.status = mock.Mock(), mock.Mock()
+                ui.amb_spins = [mock.Mock(**{"value.return_value": 0.0})] * 2
+                ui.amb_lqi = mock.Mock(**{"isChecked.return_value": lqi})
+                ui.amb_post_balance = mock.Mock(**{"isChecked.return_value": post})
+                ui.on_balance()
+                goal = ui.amb.execute.call_args.args[0]
+                self.assertFalse(goal.HasField("weights"))
+                self.assertEqual(goal.post_balance, post)
+
+
 class TestRecordingFailure(unittest.TestCase):
     def test_disk_full_stops_recording_but_attitude_listener_keeps_receiving(self):
         ui = UINode.__new__(UINode)

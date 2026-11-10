@@ -73,6 +73,12 @@ do not have to fight gravity.
    only if the masses already balance the platform in x and y.
 5. Press **Balance**.
 
+Normal MPC now follows the local MATLAB 10-state ZOH reference, using its example
+tuning and the rig's existing speed limits. LQI and **XY pre-balanced** retain
+their previous models because their MATLAB initializers were not supplied.
+The new MPC has passed numerical and simulated checks; it has not been validated
+on the powered rig. See [controller details](../Readme.md#amb-control-node).
+
 What happens:
 
 - If a mass is under the start minimum (MPC 0.01 m, LQI 0.05 m), the 4 masses

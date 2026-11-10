@@ -25,29 +25,37 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\'hil_interface/grpc_gen/rw_control.proto\x12\x11hil.rw_control.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"\xee\x01\n\x06RWGoal\x12)\n\x05state\x18\x01 \x01(\x0e\x32\x1a.hil.rw_control.v1.RWState\x12\x0c\n\x04roll\x18\x02 \x01(\x01\x12\r\n\x05pitch\x18\x03 \x01(\x01\x12\x0b\n\x03yaw\x18\x04 \x01(\x01\x12\x15\n\rtorque_motor1\x18\x05 \x01(\x01\x12\x15\n\rtorque_motor2\x18\x06 \x01(\x01\x12\x15\n\rtorque_motor3\x18\x07 \x01(\x01\x12\x15\n\rtorque_motor4\x18\x08 \x01(\x01\x12\x33\n\ncontroller\x18\t \x01(\x0e\x32\x1f.hil.rw_control.v1.RWController\"\x91\x02\n\x08RWStatus\x12)\n\x06header\x18\x01 \x01(\x0b\x32\x19.hil.rw_control.v1.Header\x12)\n\x05state\x18\x02 \x01(\x0e\x32\x1a.hil.rw_control.v1.RWState\x12\x0f\n\x07holding\x18\x03 \x01(\x08\x12\x10\n\x08torque_x\x18\x04 \x01(\x01\x12\x10\n\x08torque_y\x18\x05 \x01(\x01\x12\x10\n\x08torque_z\x18\x06 \x01(\x01\x12\x0e\n\x06reason\x18\x07 \x01(\t\x12\x0c\n\x04goal\x18\x08 \x01(\x04\x12\x33\n\ncontroller\x18\t \x01(\x0e\x32\x1f.hil.rw_control.v1.RWController\x12\x15\n\rwheel_torques\x18\n \x03(\x01\"\x0f\n\rRWStopRequest\"\x80\x01\n\nLQRWeights\x12\x0f\n\x07q_att_x\x18\x01 \x01(\x01\x12\x0f\n\x07q_att_y\x18\x02 \x01(\x01\x12\x0f\n\x07q_att_z\x18\x03 \x01(\x01\x12\x10\n\x08q_rate_x\x18\x04 \x01(\x01\x12\x10\n\x08q_rate_y\x18\x05 \x01(\x01\x12\x10\n\x08q_rate_z\x18\x06 \x01(\x01\x12\t\n\x01r\x18\x07 \x01(\x01\"c\n\x07PDGains\x12\x0c\n\x04wn_x\x18\x01 \x01(\x01\x12\x0c\n\x04wn_y\x18\x02 \x01(\x01\x12\x0c\n\x04wn_z\x18\x03 \x01(\x01\x12\x0e\n\x06zeta_x\x18\x04 \x01(\x01\x12\x0e\n\x06zeta_y\x18\x05 \x01(\x01\x12\x0e\n\x06zeta_z\x18\x06 \x01(\x01*B\n\x07RWState\x12\x0b\n\x07RW_STOP\x10\x00\x12\x0c\n\x08RW_HOVER\x10\x01\x12\r\n\tRW_MOVETO\x10\x02\x12\r\n\tRW_MANUAL\x10\x03*%\n\x0cRWController\x12\t\n\x05RW_PD\x10\x00\x12\n\n\x06RW_LQR\x10\x01\x32\xb3\x02\n\x10RWControlService\x12\x43\n\x07\x45xecute\x12\x19.hil.rw_control.v1.RWGoal\x1a\x1b.hil.rw_control.v1.RWStatus0\x01\x12\x45\n\x04Stop\x12 .hil.rw_control.v1.RWStopRequest\x1a\x1b.hil.rw_control.v1.RWStatus\x12\x44\n\nSetPDGains\x12\x1a.hil.rw_control.v1.PDGains\x1a\x1a.hil.rw_control.v1.PDGains\x12M\n\rSetLQRWeights\x12\x1d.hil.rw_control.v1.LQRWeights\x1a\x1d.hil.rw_control.v1.LQRWeightsb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\'hil_interface/grpc_gen/rw_control.proto\x12\x11hil.rw_control.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"\xee\x01\n\x06RWGoal\x12)\n\x05state\x18\x01 \x01(\x0e\x32\x1a.hil.rw_control.v1.RWState\x12\x0c\n\x04roll\x18\x02 \x01(\x01\x12\r\n\x05pitch\x18\x03 \x01(\x01\x12\x0b\n\x03yaw\x18\x04 \x01(\x01\x12\x15\n\rtorque_motor1\x18\x05 \x01(\x01\x12\x15\n\rtorque_motor2\x18\x06 \x01(\x01\x12\x15\n\rtorque_motor3\x18\x07 \x01(\x01\x12\x15\n\rtorque_motor4\x18\x08 \x01(\x01\x12\x33\n\ncontroller\x18\t \x01(\x0e\x32\x1f.hil.rw_control.v1.RWController\"\xa1\x02\n\x08RWStatus\x12)\n\x06header\x18\x01 \x01(\x0b\x32\x19.hil.rw_control.v1.Header\x12)\n\x05state\x18\x02 \x01(\x0e\x32\x1a.hil.rw_control.v1.RWState\x12\x0f\n\x07holding\x18\x03 \x01(\x08\x12\x10\n\x08torque_x\x18\x04 \x01(\x01\x12\x10\n\x08torque_y\x18\x05 \x01(\x01\x12\x10\n\x08torque_z\x18\x06 \x01(\x01\x12\x0e\n\x06reason\x18\x07 \x01(\t\x12\x0c\n\x04goal\x18\x08 \x01(\x04\x12\x33\n\ncontroller\x18\t \x01(\x0e\x32\x1f.hil.rw_control.v1.RWController\x12\x15\n\rwheel_torques\x18\n \x03(\x01\x12\x0e\n\x06\x66\x61iled\x18\x0b \x03(\x08\"\x0f\n\rRWStopRequest\"\x11\n\x0fRWStatusRequest\"^\n\x11\x43ontrollerWeights\x12\x33\n\ncontroller\x18\x01 \x01(\x0e\x32\x1f.hil.rw_control.v1.RWController\x12\t\n\x01q\x18\x02 \x03(\x01\x12\t\n\x01r\x18\x03 \x03(\x01\"\x1f\n\rWheelFailures\x12\x0e\n\x06\x66\x61iled\x18\x01 \x03(\x08\"~\n\nRWSettings\x12)\n\x05gains\x18\x01 \x01(\x0b\x32\x1a.hil.rw_control.v1.PDGains\x12\x35\n\x07weights\x18\x02 \x03(\x0b\x32$.hil.rw_control.v1.ControllerWeights\x12\x0e\n\x06\x66\x61iled\x18\x03 \x03(\x08\"\x92\x01\n\nLQRWeights\x12\x0f\n\x07q_att_x\x18\x01 \x01(\x01\x12\x0f\n\x07q_att_y\x18\x02 \x01(\x01\x12\x0f\n\x07q_att_z\x18\x03 \x01(\x01\x12\x10\n\x08q_rate_x\x18\x04 \x01(\x01\x12\x10\n\x08q_rate_y\x18\x05 \x01(\x01\x12\x10\n\x08q_rate_z\x18\x06 \x01(\x01\x12\t\n\x01r\x18\x07 \x01(\x01\x12\x10\n\x08r_wheels\x18\x08 \x03(\x01\"c\n\x07PDGains\x12\x0c\n\x04wn_x\x18\x01 \x01(\x01\x12\x0c\n\x04wn_y\x18\x02 \x01(\x01\x12\x0c\n\x04wn_z\x18\x03 \x01(\x01\x12\x0e\n\x06zeta_x\x18\x04 \x01(\x01\x12\x0e\n\x06zeta_y\x18\x05 \x01(\x01\x12\x0e\n\x06zeta_z\x18\x06 \x01(\x01*B\n\x07RWState\x12\x0b\n\x07RW_STOP\x10\x00\x12\x0c\n\x08RW_HOVER\x10\x01\x12\r\n\tRW_MOVETO\x10\x02\x12\r\n\tRW_MANUAL\x10\x03*?\n\x0cRWController\x12\t\n\x05RW_PD\x10\x00\x12\n\n\x06RW_LQR\x10\x01\x12\n\n\x06RW_MPC\x10\x02\x12\x0c\n\x08RW_EXMPC\x10\x03\x32\x97\x05\n\x10RWControlService\x12T\n\x0fSubscribeStatus\x12\".hil.rw_control.v1.RWStatusRequest\x1a\x1b.hil.rw_control.v1.RWStatus0\x01\x12P\n\x0bGetSettings\x12\".hil.rw_control.v1.RWStatusRequest\x1a\x1d.hil.rw_control.v1.RWSettings\x12\x62\n\x14SetControllerWeights\x12$.hil.rw_control.v1.ControllerWeights\x1a$.hil.rw_control.v1.ControllerWeights\x12V\n\x10SetWheelFailures\x12 .hil.rw_control.v1.WheelFailures\x1a .hil.rw_control.v1.WheelFailures\x12\x43\n\x07\x45xecute\x12\x19.hil.rw_control.v1.RWGoal\x1a\x1b.hil.rw_control.v1.RWStatus0\x01\x12\x45\n\x04Stop\x12 .hil.rw_control.v1.RWStopRequest\x1a\x1b.hil.rw_control.v1.RWStatus\x12\x44\n\nSetPDGains\x12\x1a.hil.rw_control.v1.PDGains\x1a\x1a.hil.rw_control.v1.PDGains\x12M\n\rSetLQRWeights\x12\x1d.hil.rw_control.v1.LQRWeights\x1a\x1d.hil.rw_control.v1.LQRWeightsb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'hil_interface.grpc_gen.rw_control_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_RWSTATE']._serialized_start=927
-  _globals['_RWSTATE']._serialized_end=993
-  _globals['_RWCONTROLLER']._serialized_start=995
-  _globals['_RWCONTROLLER']._serialized_end=1032
+  _globals['_RWSTATE']._serialized_start=1237
+  _globals['_RWSTATE']._serialized_end=1303
+  _globals['_RWCONTROLLER']._serialized_start=1305
+  _globals['_RWCONTROLLER']._serialized_end=1368
   _globals['_HEADER']._serialized_start=95
   _globals['_HEADER']._serialized_end=159
   _globals['_RWGOAL']._serialized_start=162
   _globals['_RWGOAL']._serialized_end=400
   _globals['_RWSTATUS']._serialized_start=403
-  _globals['_RWSTATUS']._serialized_end=676
-  _globals['_RWSTOPREQUEST']._serialized_start=678
-  _globals['_RWSTOPREQUEST']._serialized_end=693
-  _globals['_LQRWEIGHTS']._serialized_start=696
-  _globals['_LQRWEIGHTS']._serialized_end=824
-  _globals['_PDGAINS']._serialized_start=826
-  _globals['_PDGAINS']._serialized_end=925
-  _globals['_RWCONTROLSERVICE']._serialized_start=1035
-  _globals['_RWCONTROLSERVICE']._serialized_end=1342
+  _globals['_RWSTATUS']._serialized_end=692
+  _globals['_RWSTOPREQUEST']._serialized_start=694
+  _globals['_RWSTOPREQUEST']._serialized_end=709
+  _globals['_RWSTATUSREQUEST']._serialized_start=711
+  _globals['_RWSTATUSREQUEST']._serialized_end=728
+  _globals['_CONTROLLERWEIGHTS']._serialized_start=730
+  _globals['_CONTROLLERWEIGHTS']._serialized_end=824
+  _globals['_WHEELFAILURES']._serialized_start=826
+  _globals['_WHEELFAILURES']._serialized_end=857
+  _globals['_RWSETTINGS']._serialized_start=859
+  _globals['_RWSETTINGS']._serialized_end=985
+  _globals['_LQRWEIGHTS']._serialized_start=988
+  _globals['_LQRWEIGHTS']._serialized_end=1134
+  _globals['_PDGAINS']._serialized_start=1136
+  _globals['_PDGAINS']._serialized_end=1235
+  _globals['_RWCONTROLSERVICE']._serialized_start=1371
+  _globals['_RWCONTROLSERVICE']._serialized_end=2034
 # @@protoc_insertion_point(module_scope)

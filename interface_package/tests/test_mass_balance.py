@@ -13,25 +13,18 @@ D0S = (0.02, 0.2, 0.45)
 
 
 class TestModel(unittest.TestCase):
-    def test_zero_torque_preserves_angle_and_integrates_rate(self):
+    def test_startup_offsets_are_zero_at_the_operating_point(self):
         m = mb.mpc_model([0.2] * 4)
-        x = np.zeros(11)
-        x[:4] = [math.radians(5), math.radians(-3), 0.01, -0.02]
-        x[7:] = 0.2
-        future = m["ad"] @ x + m["bd"] @ np.full(4, 0.2)
-        np.testing.assert_allclose(future[:2], x[:2] + mb.PLANT_T_MPC * x[2:4], atol=1e-12)
-        np.testing.assert_allclose(future[2:4], x[2:4], atol=1e-12)
+        future = m["ad"] @ np.zeros(10) + m["bd"] @ np.zeros(4)
+        np.testing.assert_array_equal(future, np.zeros(10))
+        np.testing.assert_array_equal(m["d_op"], [0.2] * 4)
 
-    def test_moving_mass_prediction_matches_constant_speed_motion(self):
+    def test_moving_mass_prediction_matches_first_order_actuators(self):
         m = mb.mpc_model([0.2] * 4)
-        x = np.zeros(11)
-        x[7:] = 0.2
-        target = np.array([0.202, 0.198, 0.198, 0.202])
+        x = np.zeros(10)
+        target = np.array([0.002, -0.002, -0.002, 0.002])
         future = m["ad"] @ x + m["bd"] @ target
-        acceleration = mb._E_OP[2:4] @ (target - 0.2)
-        np.testing.assert_allclose(future[:2], acceleration * mb.PLANT_T_MPC ** 2 / 6, atol=1e-12)
-        np.testing.assert_allclose(future[2:4], acceleration * mb.PLANT_T_MPC / 2, atol=1e-12)
-        np.testing.assert_allclose(future[7:], target, atol=1e-12)
+        np.testing.assert_allclose(future[6:], 0.8 * target, atol=1e-12)
 
     def test_linearization_at_default(self):
         a, e = mb.mpc_linearize([0.2] * 4, 0.0)
@@ -40,11 +33,9 @@ class TestModel(unittest.TestCase):
         self.assertAlmostEqual(a[1, 3], 1.0)
         self.assertAlmostEqual(a[2, 0], 0.0, places=9)  # A_base + 4 * 0.2 * A_d ~ 0
 
-    def test_11_state_shape(self):
+    def test_10_state_shape(self):
         m = mb.mpc_model([0.2] * 4)
-        self.assertEqual((m["ad"].shape, m["bd"].shape, m["gd"].shape), ((11, 11), (11, 4), (11, 2)))
-        self.assertAlmostEqual(m["ad"][7, 7], 0.0)
-        self.assertAlmostEqual(m["bd"][7, 0], 1.0)
+        self.assertEqual((m["ad"].shape, m["bd"].shape, m["gd"].shape), ((10, 10), (10, 4), (10, 2)))
 
     def test_continuous_geometry_matches_model_init_fixture(self):
         """Keep the original geometry fixture; its undiscretized Ad is not a valid discrete plant."""
@@ -61,19 +52,29 @@ class TestModel(unittest.TestCase):
         a, e = mb.mpc_linearize(d_op, r0z)
         np.testing.assert_allclose(a, ad[:5, :5], atol=1e-8)
         np.testing.assert_allclose(e, ad[:5, 7:], atol=1e-8)
-        self.assertEqual(mb.N_MPC, fx["N_mpc"])
+        self.assertEqual(mb.mpc_model(d_op, post_balance=True)["n"], fx["N_mpc"])
 
     def test_bad_weights(self):
-        for w in ({"r": 0.0}, {"q": (1, 2, 3)}, {"qd": -1.0}, {"du_max": float("nan")}):
-            with self.assertRaises(ValueError):
+        for w in ({"r": (50, 50, 50, 0)}, {"r": 50.0}, {"q": (1, 2, 3, 4)}, {"q": (-1,) + (5,) * 9},
+                  {"q": (float("inf"),) * 10}, {"qd": 5.0}, {"du_max": float("nan")}, {"d_track_tol": 0.0},
+                  {"q": (0,) * 10}):  # the last: no attitude weight, no stabilizing terminal cost
+            with self.subTest(w=w), self.assertRaises(ValueError):
                 mb.MassBalanceMPC([0.2] * 4, weights=w)
         mb.MassBalanceMPC([0.2] * 4, post_balance=True, weights={"r": 0.0})  # ignored there
 
-    def test_defaults_are_the_rig_ones(self):
+    def test_defaults_use_reference_tuning_and_calibrated_travel_limits(self):
         m = mb.mpc_model([0.2] * 4)
-        np.testing.assert_allclose(np.diag(m["q"]), [50, 50, 25, 25, 50, 0.3, 0.3, 5, 5, 5, 5])
+        np.testing.assert_allclose(np.diag(m["q"]), [100, 100, 50, 50, 5, 5, 5, 5, 5, 5])
+        np.testing.assert_allclose(m["r"], 50 * np.eye(4))
+        self.assertEqual(m["n"], 15)
         self.assertEqual((m["du_max"], m["d_track_tol"]), (0.002, 0.001))
-        np.testing.assert_allclose(m["pf"], m["q"] * 0.3)
+
+    def test_each_q_and_r_entry_reaches_its_diagonal_slot(self):
+        q, r = tuple(range(11, 21)), (51.0, 52.0, 53.0, 54.0)
+        m = mb.mpc_model([0.2] * 4, weights={"q": q, "r": r, "du_max": 0.003, "d_track_tol": 0.004})
+        np.testing.assert_array_equal(m["q"], np.diag(q))
+        np.testing.assert_array_equal(m["r"], np.diag(r))
+        self.assertEqual((m["du_max"], m["d_track_tol"]), (0.003, 0.004))
 
 
 class TestBatchAndQP(unittest.TestCase):
@@ -126,6 +127,14 @@ class TestLoop(unittest.TestCase):
                 d = np.full(4, 0.2)
                 x = np.array([math.radians(angle), -math.radians(angle) / 2, 0, 0, 0])
                 a, e = mb.mpc_linearize(d, r0z)
+                if isinstance(control, mb.MassBalanceMPC) and not r0z:
+                    # Independently integrate the new physical plant, retaining real rail speed.
+                    a = np.zeros((5, 5))
+                    a[:2, 2:4] = np.eye(2)
+                    jxy = np.array([[2.990441, 0.00917974915], [0.00917974915, 2.990441]])
+                    a[2:4, :2] = np.linalg.solve(jxy, 9.81 * 25.7 * -0.005 * np.eye(2))
+                    e = np.zeros((5, 4))
+                    e[2:4] = np.linalg.solve(jxy, 0.25 * mb.ALLOCATION[:2])
                 tail = []
                 for _ in range(120):
                     targets, solved = control.step(d, x)
@@ -204,7 +213,10 @@ class TestLoop(unittest.TestCase):
 
     def test_tilt_is_pushed_against(self):
         # roll acceleration from the masses is E_op[2] . d, pitch E_op[3] . d
-        for post in (False, True):
+        # The legacy neutral/stable preset needs an immediate opposing torque.
+        # The new ZOH plant has a different natural restoring torque; convergence
+        # of its full trajectory is checked above instead of assuming a first move.
+        for post in (True,):
             for axis in (0, 1):
                 for sign in (1, -1):
                     with self.subTest(post_balance=post, axis=axis, sign=sign):

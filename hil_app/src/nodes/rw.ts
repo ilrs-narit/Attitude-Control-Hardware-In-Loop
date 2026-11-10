@@ -9,6 +9,7 @@ const FAULT_FREE = ["", "Stop command", "goal stream closed"];
 
 export const rwGoal = new Goal<RwStatus>("rw_execute", (s) => {
   live.rw = s;
+  live.rwAt = performance.now();
   if (s.state === "STOP" || s.state === "MANUAL") live.rwGoal = null;
 });
 
@@ -22,6 +23,8 @@ export async function rwExecute(mode: "hover" | "moveto" | "manual", torques = [
   if (mode === "moveto" && !sp.every(Number.isFinite)) return say("MoveTo: fill in roll, pitch, yaw");
   const [roll, pitch, yaw] = mode === "moveto" ? sp.map(rad) : [0, 0, 0];
   const ctrl = controller();
+  live.rwRequested = mode.toUpperCase();
+  document.querySelectorAll<HTMLInputElement>('input[name="rw-state"]').forEach((r) => (r.checked = r.value === live.rwRequested));
   try {
     await rwGoal.start({ goal: { mode, controller: ctrl, roll, pitch, yaw, torques } });
     live.rwGoal = mode === "manual" ? null : ([roll, pitch, yaw].map(deg) as [number, number, number]);
@@ -33,6 +36,8 @@ export async function rwExecute(mode: "hover" | "moveto" | "manual", torques = [
 }
 
 export async function rwStop() {
+  live.rwRequested = "STOP";
+  document.querySelectorAll<HTMLInputElement>('input[name="rw-state"]').forEach((r) => (r.checked = r.value === "STOP"));
   try {
     say(await invoke<string>("rw_stop"));
   } catch (e) {
@@ -42,8 +47,21 @@ export async function rwStop() {
 
 export function showRw() {
   const s = live.rw;
+  const pending = !!live.rwRequested && live.rwRequested !== s?.state;
+  $("rw-confirmation").textContent = !s || performance.now() - live.rwAt > 1000
+    ? "Confirmed state: feedback unavailable" : `Requested: ${live.rwRequested ?? "—"} · confirmed: ${s.state}${pending ? " · mismatch" : ""}`;
+  $("rw-confirmation").classList.toggle("pending", pending);
   $("rw-stream").textContent = rwGoal.streamText(s?.seq);
-  if (!s) return;
+  if (!s) { $("failure-confirmation").textContent = "Confirmed failures: feedback unavailable"; return; }
+  ["x", "y", "z"].forEach((axis, k) => {
+    $(`rw-torque-${axis}`).textContent = fmt(s.torque[k] == null ? null : s.torque[k]! * 1000, 2, true);
+  });
+  const failedDraft = [1, 2, 3, 4].map((k) => $<HTMLInputElement>(`fail-${k}`).checked);
+  const mismatch = failedDraft.some((v, k) => v !== s.failed?.[k]);
+  $("failure-confirmation").textContent = (s.failed?.length === 4
+    ? `Confirmed failures: ${s.failed.map((failed, k) => failed ? `M${k + 1}` : "").filter(Boolean).join(", ") || "none"}`
+    : "Confirmed failures: backend has no feedback") + (mismatch ? " · selection mismatch" : "");
+  $("failure-confirmation").classList.toggle("pending", mismatch);
   $("rw-state").textContent = s.state;
   $("rw-state").dataset.state = s.state;
   $("rw-holding").textContent = s.holding ? "yes" : "no";
@@ -56,7 +74,24 @@ export function showRw() {
 }
 
 export function setupRw() {
-  $("hover").onclick = () => rwExecute("hover").catch(() => {});
+  document.querySelectorAll<HTMLInputElement>('input[name="rw-state"]').forEach((radio) => {
+    radio.onchange = () => {
+      if (radio.value === "STOP") rwStop();
+      else rwExecute(radio.value === "HOVER" ? "hover" : "moveto").catch(() => {});
+    };
+  });
   $("moveto").onclick = () => rwExecute("moveto").catch(() => {});
   $("rw-stop").onclick = rwStop;
+  $("set-failures").onclick = async () => {
+    const button = $<HTMLButtonElement>("set-failures");
+    button.disabled = true;
+    try {
+      const failed = [1, 2, 3, 4].map((k) => $<HTMLInputElement>(`fail-${k}`).checked);
+      await invoke<boolean[]>("set_wheel_failures", { failed });
+      live.rwRequested = "STOP";
+      document.querySelectorAll<HTMLInputElement>('input[name="rw-state"]').forEach((r) => (r.checked = r.value === "STOP"));
+      say("Wheel Fail confirmed. Reapply MPC/exMPC weights before restarting.");
+    } catch (e) { say(`Wheel Fail refused: ${e}`); }
+    finally { button.disabled = false; }
+  };
 }

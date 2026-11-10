@@ -1,5 +1,11 @@
 # Yaw with AMB only
 
+The review below predates the 2026-11-10 normal MPC update to the local
+`AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric` reference. The normal MPC now
+uses its 10-state ZOH plant, startup-relative coordinates and DARE terminal cost.
+LQI and XY pre-balanced MPC retain their previous models; see the current
+[controller notes](../Readme.md#amb-control-node) for tuning and verification limits.
+
 The user confirms roll/pitch are acceptable and that only AMB is enabled.
 Yaw has no active attitude controller in this operating mode. The running
 roll/pitch controller has been retained.

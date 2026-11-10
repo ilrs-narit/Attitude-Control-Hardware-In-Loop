@@ -12,4 +12,4 @@ jobs:
       - run: python -m pip install -e interface_package
       - name: Drivers, controllers, RPCs and recording (no hardware)
         working-directory: interface_package
-        run: python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs485.py tests/test_common.py tests/test_hardware.py tests/test_rw_control.py tests/test_amb_control.py tests/test_mass_balance.py tests/test_recorder.py tests/test_ui.py
+        run: python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs485.py tests/test_common.py tests/test_hardware.py tests/test_rw_control.py tests/test_amb_control.py tests/test_mass_balance.py tests/test_zoh_model.py tests/test_operator_requirements.py tests/test_recorder.py tests/test_ui.py

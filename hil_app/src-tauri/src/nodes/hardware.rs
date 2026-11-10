@@ -4,9 +4,9 @@
 
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 use tonic::Streaming;
 
 use crate::link::gate::{Gate, SHOW_PERIOD};
@@ -17,7 +17,7 @@ use crate::pb::hardware::{
 use crate::status_text;
 
 /// Sends `stream` to the page at SHOW_PERIOD until it ends, then returns why
-async fn forward<M, O: Serialize + Clone>(
+pub(super) async fn forward<M, O: Serialize + Clone>(
     mut stream: Streaming<M>,
     out: Channel<O>,
     shown: impl Fn(M) -> O,
@@ -118,10 +118,181 @@ pub async fn watch_masses(rig: State<'_, Rig>, on_data: Channel<Masses>) -> Resu
 
 /// All 4 masses stop at once (motor_id 0, acc 0), for STOP ALL
 pub async fn stop_masses(rig: &Rig) -> Result<String, String> {
+    *rig.mass_alive.lock().unwrap() = None;
+    if let Some(task) = rig.mass_task.lock().unwrap().take() {
+        task.abort();
+    }
     let mut hw = rig.hw().await.map_err(|e| format!("masses: {e}"))?;
     match tokio::time::timeout(COMMAND_TIMEOUT, hw.mass_stop(MassStopCommand::default())).await {
         Ok(Ok(_)) => Ok("masses stopped".into()),
         Ok(Err(e)) => Err(format!("masses: {}", status_text(e))),
         Err(_) => Err("masses: no answer in 2 s".into()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct MassMove {
+    motor: u32,
+    relative: bool,
+    position: f64,
+    speed: u32,
+    acc: u32,
+}
+
+impl MassMove {
+    fn validate(&self) -> Result<(), String> {
+        if !(1..=4).contains(&self.motor) || self.speed > 3000 || self.acc > 255 {
+            return Err("Mass move: motor 1–4, speed 0–3000, acceleration 0–255".into());
+        }
+        if !self.position.is_finite()
+            || self.position.abs() > 0.495
+            || (!self.relative && self.position < 0.0)
+        {
+            return Err("Mass target must stay within the calibrated 0–495 mm rail".into());
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn mass_alive(rig: State<'_, Rig>) {
+    let mut alive = rig.mass_alive.lock().unwrap();
+    if alive.is_some() {
+        *alive = Some(Instant::now());
+    }
+}
+
+#[tauri::command]
+pub async fn mass_move(app: AppHandle, rig: State<'_, Rig>, goal: MassMove) -> Result<(), String> {
+    use crate::pb::hardware::{MassKeepaliveCommand, MassPositionCommand, MassRelativeCommand};
+    goal.validate()?;
+    crate::nodes::amb::stop(&rig).await?;
+    let mut hw = rig.hw().await?;
+    tokio::time::timeout(COMMAND_TIMEOUT, hw.mass_keepalive(MassKeepaliveCommand {}))
+        .await
+        .map_err(|_| "mass keepalive timed out")?
+        .map_err(status_text)?;
+    *rig.mass_alive.lock().unwrap() = Some(Instant::now());
+    if let Some(task) = rig.mass_task.lock().unwrap().take() {
+        task.abort();
+    }
+    let task = tauri::async_runtime::spawn(async move {
+        let rig = app.state::<Rig>();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let alive = *rig.mass_alive.lock().unwrap();
+            let Some(alive) = alive else {
+                return;
+            };
+            let Ok(mut hw) = rig.hw().await else {
+                return;
+            };
+            if alive.elapsed() > std::time::Duration::from_millis(300) {
+                *rig.mass_alive.lock().unwrap() = None;
+                let _ =
+                    tokio::time::timeout(COMMAND_TIMEOUT, hw.mass_stop(MassStopCommand::default()))
+                        .await;
+                return;
+            }
+            if !matches!(
+                tokio::time::timeout(COMMAND_TIMEOUT, hw.mass_keepalive(MassKeepaliveCommand {}))
+                    .await,
+                Ok(Ok(_))
+            ) {
+                *rig.mass_alive.lock().unwrap() = None;
+                let _ =
+                    tokio::time::timeout(COMMAND_TIMEOUT, hw.mass_stop(MassStopCommand::default()))
+                        .await;
+                return;
+            }
+        }
+    });
+    *rig.mass_task.lock().unwrap() = Some(task);
+    let result = if goal.relative {
+        tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            hw.set_mass_relative(MassRelativeCommand {
+                motor_id: goal.motor,
+                distance: goal.position,
+                speed: goal.speed,
+                acc: goal.acc,
+            }),
+        )
+        .await
+    } else {
+        tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            hw.set_mass_position(MassPositionCommand {
+                motor_id: goal.motor,
+                position: goal.position,
+                speed: goal.speed,
+                acc: goal.acc,
+            }),
+        )
+        .await
+    };
+    match result {
+        Ok(Ok(_)) => Ok(()),
+        other => {
+            let error = match other {
+                Ok(Err(e)) => status_text(e),
+                _ => "mass move timed out".into(),
+            };
+            let _ = stop_masses(&rig).await;
+            Err(error)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn mass_stop(rig: State<'_, Rig>, motor: u32) -> Result<(), String> {
+    if motor > 4 {
+        return Err("Mass stop: motor 0–4".into());
+    }
+    if motor == 0 {
+        return stop_masses(&rig).await.map(|_| ());
+    }
+    let mut hw = rig.hw().await?;
+    tokio::time::timeout(
+        COMMAND_TIMEOUT,
+        hw.mass_stop(MassStopCommand {
+            motor_id: motor,
+            acc: 0,
+        }),
+    )
+    .await
+    .map_err(|_| "mass stop timed out")?
+    .map_err(status_text)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mass_limits_preserve_calibration() {
+        let mut g = MassMove {
+            motor: 1,
+            relative: false,
+            position: 0.495,
+            speed: 3000,
+            acc: 255,
+        };
+        assert!(g.validate().is_ok());
+        for bad in [0.5, -0.001, f64::NAN, f64::INFINITY] {
+            g.position = bad;
+            assert!(g.validate().is_err());
+        }
+        g.relative = true;
+        g.position = -0.1;
+        assert!(g.validate().is_ok());
+        g.speed = 3001;
+        assert!(g.validate().is_err());
+        g.speed = 3000;
+        g.acc = 256;
+        assert!(g.validate().is_err());
+        g.acc = 255;
+        g.motor = 0;
+        assert!(g.validate().is_err());
     }
 }

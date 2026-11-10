@@ -19,10 +19,17 @@ class AMBController(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     AMB_MPC: _ClassVar[AMBController]
     AMB_LQI: _ClassVar[AMBController]
+
+class AMBMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    AMB_XY: _ClassVar[AMBMode]
+    AMB_Z: _ClassVar[AMBMode]
 AMB_STOP: AMBState
 AMB_BALANCE: AMBState
 AMB_MPC: AMBController
 AMB_LQI: AMBController
+AMB_XY: AMBMode
+AMB_Z: AMBMode
 
 class Header(_message.Message):
     __slots__ = ("stamp", "seq")
@@ -32,20 +39,50 @@ class Header(_message.Message):
     seq: int
     def __init__(self, stamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., seq: _Optional[int] = ...) -> None: ...
 
+class AMBWeights(_message.Message):
+    __slots__ = ("q", "r", "du_max", "d_track_tol")
+    Q_FIELD_NUMBER: _ClassVar[int]
+    R_FIELD_NUMBER: _ClassVar[int]
+    DU_MAX_FIELD_NUMBER: _ClassVar[int]
+    D_TRACK_TOL_FIELD_NUMBER: _ClassVar[int]
+    q: _containers.RepeatedScalarFieldContainer[float]
+    r: _containers.RepeatedScalarFieldContainer[float]
+    du_max: float
+    d_track_tol: float
+    def __init__(self, q: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ..., du_max: _Optional[float] = ..., d_track_tol: _Optional[float] = ...) -> None: ...
+
+class AMBLQIWeights(_message.Message):
+    __slots__ = ("qx", "qi", "r")
+    QX_FIELD_NUMBER: _ClassVar[int]
+    QI_FIELD_NUMBER: _ClassVar[int]
+    R_FIELD_NUMBER: _ClassVar[int]
+    qx: _containers.RepeatedScalarFieldContainer[float]
+    qi: _containers.RepeatedScalarFieldContainer[float]
+    r: float
+    def __init__(self, qx: _Optional[_Iterable[float]] = ..., qi: _Optional[_Iterable[float]] = ..., r: _Optional[float] = ...) -> None: ...
+
 class AMBGoal(_message.Message):
-    __slots__ = ("roll", "pitch", "controller", "post_balance")
+    __slots__ = ("roll", "pitch", "controller", "post_balance", "weights", "mode", "acc", "lqi_weights")
     ROLL_FIELD_NUMBER: _ClassVar[int]
     PITCH_FIELD_NUMBER: _ClassVar[int]
     CONTROLLER_FIELD_NUMBER: _ClassVar[int]
     POST_BALANCE_FIELD_NUMBER: _ClassVar[int]
+    WEIGHTS_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    ACC_FIELD_NUMBER: _ClassVar[int]
+    LQI_WEIGHTS_FIELD_NUMBER: _ClassVar[int]
     roll: float
     pitch: float
     controller: AMBController
     post_balance: bool
-    def __init__(self, roll: _Optional[float] = ..., pitch: _Optional[float] = ..., controller: _Optional[_Union[AMBController, str]] = ..., post_balance: _Optional[bool] = ...) -> None: ...
+    weights: AMBWeights
+    mode: AMBMode
+    acc: int
+    lqi_weights: AMBLQIWeights
+    def __init__(self, roll: _Optional[float] = ..., pitch: _Optional[float] = ..., controller: _Optional[_Union[AMBController, str]] = ..., post_balance: _Optional[bool] = ..., weights: _Optional[_Union[AMBWeights, _Mapping]] = ..., mode: _Optional[_Union[AMBMode, str]] = ..., acc: _Optional[int] = ..., lqi_weights: _Optional[_Union[AMBLQIWeights, _Mapping]] = ...) -> None: ...
 
 class AMBStatus(_message.Message):
-    __slots__ = ("header", "state", "reason", "goal", "cycle", "tracking", "roll_est", "pitch_est", "targets", "centering", "busy", "controller")
+    __slots__ = ("header", "state", "reason", "goal", "cycle", "tracking", "roll_est", "pitch_est", "targets", "centering", "busy", "controller", "zeroing", "homing", "mode", "com_est", "com_identified", "acc")
     HEADER_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     REASON_FIELD_NUMBER: _ClassVar[int]
@@ -58,6 +95,12 @@ class AMBStatus(_message.Message):
     CENTERING_FIELD_NUMBER: _ClassVar[int]
     BUSY_FIELD_NUMBER: _ClassVar[int]
     CONTROLLER_FIELD_NUMBER: _ClassVar[int]
+    ZEROING_FIELD_NUMBER: _ClassVar[int]
+    HOMING_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    COM_EST_FIELD_NUMBER: _ClassVar[int]
+    COM_IDENTIFIED_FIELD_NUMBER: _ClassVar[int]
+    ACC_FIELD_NUMBER: _ClassVar[int]
     header: Header
     state: AMBState
     reason: str
@@ -70,8 +113,26 @@ class AMBStatus(_message.Message):
     centering: bool
     busy: _containers.RepeatedScalarFieldContainer[int]
     controller: AMBController
-    def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., state: _Optional[_Union[AMBState, str]] = ..., reason: _Optional[str] = ..., goal: _Optional[int] = ..., cycle: _Optional[int] = ..., tracking: _Optional[bool] = ..., roll_est: _Optional[float] = ..., pitch_est: _Optional[float] = ..., targets: _Optional[_Iterable[float]] = ..., centering: _Optional[bool] = ..., busy: _Optional[_Iterable[int]] = ..., controller: _Optional[_Union[AMBController, str]] = ...) -> None: ...
+    zeroing: bool
+    homing: bool
+    mode: AMBMode
+    com_est: _containers.RepeatedScalarFieldContainer[float]
+    com_identified: bool
+    acc: int
+    def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., state: _Optional[_Union[AMBState, str]] = ..., reason: _Optional[str] = ..., goal: _Optional[int] = ..., cycle: _Optional[int] = ..., tracking: _Optional[bool] = ..., roll_est: _Optional[float] = ..., pitch_est: _Optional[float] = ..., targets: _Optional[_Iterable[float]] = ..., centering: _Optional[bool] = ..., busy: _Optional[_Iterable[int]] = ..., controller: _Optional[_Union[AMBController, str]] = ..., zeroing: _Optional[bool] = ..., homing: _Optional[bool] = ..., mode: _Optional[_Union[AMBMode, str]] = ..., com_est: _Optional[_Iterable[float]] = ..., com_identified: _Optional[bool] = ..., acc: _Optional[int] = ...) -> None: ...
 
 class AMBStopRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class AMBZeroRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class AMBHomeRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class AMBStatusRequest(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...

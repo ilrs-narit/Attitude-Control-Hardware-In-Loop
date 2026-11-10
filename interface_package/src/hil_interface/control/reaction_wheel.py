@@ -1,5 +1,6 @@
 """Attitude control for the reaction wheel rig: PD, LQR, online MPC and explicit MPC."""
 import math
+from itertools import product
 import control as ct
 import numpy as np
 import quaternion
@@ -25,6 +26,7 @@ class ReactionWheelControl:
         self._Izz = 4.6605057746
         self._nx = 6
         self._nu = 4 
+        self._wheel_mask = np.ones(4)
         self.sampling_frequency = sf
         self._map_matrix = self._torque_mapping_cal()
         self._pinv_map_matrix = np.linalg.pinv(self._map_matrix)
@@ -60,6 +62,7 @@ class ReactionWheelControl:
             wheels (tuple): wheel numbers 1-4 to use
         """
         mask = np.array([k + 1 in wheels for k in range(self._nu)], float)
+        self._wheel_mask = mask
         self._pinv_map_matrix = np.linalg.pinv(self._map_matrix * mask) * mask[:, None]
 
     def _inverse_torque_map(self, T_x, T_y, T_z):
@@ -169,6 +172,7 @@ class ReactionWheelControl:
         B[5, 1] = np.sin(self._beta)/self._Izz
         B[5, 2] = np.sin(self._beta)/self._Izz
         B[5, 3] = np.sin(self._beta)/self._Izz
+        B *= self._wheel_mask
 
         sys_c = ct.ss(A, B, np.eye(6), np.zeros((6,4)))
         sys_d = ct.c2d(sys_c, 1/self.sampling_frequency, method="zoh")
@@ -259,6 +263,9 @@ class ReactionWheelControl:
         n = N * self._nu
         self._F = F
         self.QP = proxsuite.proxqp.dense.QP(n, 0, n)    # n variables, 0 equality, n inequality constraints
+        self.QP.settings.eps_abs = 1e-9
+        self.QP.settings.eps_rel = 1e-9
+        self._mpc_bounds = (u_min, u_max)
         self.QP.init(H, np.zeros(n), None, None,          # H, g (set at each step), no A, b
                      np.eye(n), u_min * np.ones(n), u_max * np.ones(n))   # u_min <= U <= u_max
 
@@ -278,10 +285,28 @@ class ReactionWheelControl:
             N: horizon length in steps, 3 by default.
             u_max, u_min: wheel torque limits [Nm], +-0.05 by default.
         """
-        from pdaqp import MPQP
-
         _, P, Ad, Bd = self.LQR_gain_calculation(Q_matrix, R_matrix)
         H, F = self._condensed_matrices(Ad, Bd, Q_matrix, R_matrix, P, N)
+
+        if N == 1:
+            # Four box-constrained inputs have only 3^4 active sets: exact affine laws, no Julia runtime.
+            self._explicit_regions = []
+            for active in product((-1, 0, 1), repeat=4):
+                active = np.asarray(active)
+                fixed, free = np.flatnonzero(active), np.flatnonzero(active == 0)
+                k, c = np.zeros((4, 6)), np.zeros(4)
+                c[fixed] = np.where(active[fixed] < 0, u_min, u_max)
+                if len(free):
+                    hff = H[np.ix_(free, free)]
+                    k[free] = -np.linalg.solve(hff, F.T[free])
+                    c[free] = -np.linalg.solve(hff, H[np.ix_(free, fixed)] @ c[fixed])
+                gradient_k, gradient_c = H @ k + F.T, H @ c
+                a = np.vstack([k[free], -k[free], -gradient_k[fixed] * (-active[fixed])[:, None]])
+                b = np.r_[u_max - c[free], c[free] - u_min, gradient_c[fixed] * (-active[fixed])]
+                self._explicit_regions.append((a, b, k, c))
+            return
+
+        from pdaqp import MPQP
 
         # ==== MPQP Formulation ====
         # min 0.5 U'HU + (f + F'theta)'U  s.t.  A U <= b + B theta,  theta = state
@@ -309,7 +334,10 @@ class ReactionWheelControl:
         state = np.concatenate([[q_e.x, q_e.y, q_e.z], w_e])
         self.QP.update(g=self._F.T @ state)
         self.QP.solve()
-        return self.QP.results.x[:self._nu]    # apply only u0, the first 4 wheel torques
+        result = np.asarray(self.QP.results.x[:self._nu])
+        if "SOLVED" not in str(self.QP.results.info.status) or not np.all(np.isfinite(result)):
+            raise ValueError("MPC solver did not converge")
+        return np.clip(result, *self._mpc_bounds) * self._wheel_mask
 
     def exMPC_controller(self, q_c, w_c, q_d, w_d):
         """Look up the explicit MPC for the current state.
@@ -324,6 +352,11 @@ class ReactionWheelControl:
         """
         q_e, w_e = self._error_calculation(q_c, w_c, q_d, w_d)
         state = np.concatenate([[q_e.x, q_e.y, q_e.z], w_e])
+        if hasattr(self, '_explicit_regions'):
+            for a, b, k, c in self._explicit_regions:
+                if np.all(a @ state <= b + 1e-9):
+                    return (k @ state + c) * self._wheel_mask
+            raise ValueError("no explicit MPC region for the measured state")
         # the explicit solution only covers -state_max <= state <= state_max
         state = np.clip(state, -self._state_max, self._state_max)
         return self.mpQP_tree.evaluate(state)[:self._nu]    # apply only u0, the first 4 wheel torques

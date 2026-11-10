@@ -19,6 +19,8 @@ enum RWState {
 enum RWController {
     RW_PD = 0;    // quaternion PD, gains from SetPDGains
     RW_LQR = 1;   // LQR on the linearized model, weights from SetLQRWeights
+    RW_MPC = 2;
+    RW_EXMPC = 3;
 }
 
 message RWGoal {
@@ -44,9 +46,23 @@ message RWStatus {
     uint64 goal = 8;        // +1 per Execute, the goal this status belongs to
     RWController controller = 9;   // of the running goal, RW_PD for RW_MANUAL and RW_STOP
     repeated double wheel_torques = 10;   // Nm, the 4 torques sent to wheels 1-4 in this step (u), 0 in RW_STOP
+    repeated bool failed = 11; // confirmed commanded failures, wheel 1-4
 }
 
 message RWStopRequest {}
+message RWStatusRequest {}
+
+message ControllerWeights {
+    RWController controller = 1;
+    repeated double q = 2; // 6, quaternion error xyz then rate error xyz, above 0
+    repeated double r = 3; // 4, wheel torque penalties, above 0
+}
+message WheelFailures { repeated bool failed = 1; } // exactly 4, true commands zero torque
+message RWSettings {
+    PDGains gains = 1;
+    repeated ControllerWeights weights = 2;
+    repeated bool failed = 3;
+}
 
 // LQR weights: Q = diag(q_att_x, q_att_y, q_att_z, q_rate_x, q_rate_y, q_rate_z)
 // on the state [q_e.x, q_e.y, q_e.z, w_e.x, w_e.y, w_e.z], R = r * I on the 4
@@ -59,6 +75,7 @@ message LQRWeights {
     double q_rate_y = 5;
     double q_rate_z = 6;
     double r = 7;
+    repeated double r_wheels = 8; // when present, 4 independent R values instead of scalar r
 }
 
 message PDGains {
@@ -71,6 +88,10 @@ message PDGains {
 }
 
 service RWControlService {
+    rpc SubscribeStatus(RWStatusRequest) returns (stream RWStatus);
+    rpc GetSettings(RWStatusRequest) returns (RWSettings);
+    rpc SetControllerWeights(ControllerWeights) returns (ControllerWeights);
+    rpc SetWheelFailures(WheelFailures) returns (WheelFailures);
     // runs one goal and streams its status at 200 Hz. The stream ends after the
     // status that went to RW_STOP (Stop, a fault), or when a new Execute replaces
     // it. Cancelling the stream stops the wheels. Refused with FAILED_PRECONDITION
