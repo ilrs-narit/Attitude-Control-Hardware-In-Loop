@@ -703,3 +703,14 @@ To try a client without the hardware, `python tests/test_ui.py --mock`
 runs the nodes on fake drivers. For a script, start the same mock node in your
 script with `start_mock_node()` from `tests/test_hardware.py`: it returns
 `(node, server, host)`, use `host` in place of `"localhost:50051"`.
+
+# Tunnel
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:50051:127.0.0.1:50051 \
+  -L 127.0.0.1:50052:127.0.0.1:50052 \
+  -L 127.0.0.1:50053:127.0.0.1:50053 \
+  lunarteam@192.168.68.55
+
+```
