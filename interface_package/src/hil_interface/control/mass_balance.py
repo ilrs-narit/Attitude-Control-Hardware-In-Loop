@@ -101,7 +101,8 @@ class MassBalanceZ:
             self.batch_elapsed = 0.0
             return self.d_cmd.copy(), False
         roll, pitch = self.x_est[:2]
-        gravity = 9.81 * np.array([-math.sin(pitch), math.sin(roll) * math.cos(pitch),
+        # body-frame gravity of LeastSquare.m (its phi terms) and of the ZOH model
+        gravity = 9.81 * np.array([math.sin(pitch), -math.sin(roll) * math.cos(pitch),
                                    -math.cos(roll) * math.cos(pitch)])
         gx, gy, gz = gravity
         phi = -(M + 4 * MASS) * np.array([[0, -gz, gy], [gz, 0, -gx], [-gy, gx, 0]])
