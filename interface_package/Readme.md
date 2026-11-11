@@ -43,7 +43,7 @@ interface_package/
 │   │   └── vn100.py            # VNInterface: the VN-100 IMU
 │   ├── control/                # the controllers, pure math, no I/O and no gRPC
 │   │   ├── reaction_wheel.py   # ReactionWheelControl: PD, LQR, MPC, wheel allocation
-│   │   └── mass_balance.py     # MassBalanceMPC and MassBalanceLQI of the mass-balance app
+│   │   └── mass_balance.py     # MassBalanceMPC, MassBalanceLQI (MainLQI4.m) and MassBalanceZ
 │   ├── nodes/                  # the gRPC servers, run on the rig (python -m hil_interface.nodes.<name>)
 │   │   ├── hardware.py         # the hardware node, uses the drivers
 │   │   ├── rw_control.py       # the RW control node, a client of the hardware node
@@ -358,23 +358,37 @@ hardware node stops, its streams retry once a second.
 
 `nodes/amb_control.py` (port 50053, `proto/amb_control.proto`) balances the
 platform with the 4 masses. `control/mass_balance.py` uses the local
-`AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric` reference for normal MPC;
-LQI and the XY pre-balanced MPC retain their previous models:
+`AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric` reference for normal MPC
+and LQI; the XY pre-balanced MPC retains its previous model:
 
 - **MPC** (`MassBalanceMPC`, the app's default and the goal's default): the
   model linearized once at the startup encoder positions, 10 states
   `[roll, pitch, x rate, y rate, integral roll, integral pitch, mass offsets 1–4]`, a
-  constrained QP (Clarabel, like the app) with the rail bounds, `du_max` per
-  step and `keepZ` (the sum of the 4 positions stays what it was at the
-  start). Exact ZOH at 2 s includes first-order actuators with pole 0.2.
+  constrained QP (ProxSuite dense ProxQP, native bounds, warm starts) with rail
+  and travel bounds. `keepZ` fixes the sum of commanded positions to the startup
+  sum, so encoder noise is not amplified through the actuator lag. Exact ZOH
+  is sampled at 0.5 s; physical actuator lag remains 1.243 s (the reference's
+  pole 0.2 at 2 s), rather than changing when the sampling period changes.
   States, previous commands and rail bounds use offsets from the fixed startup
   snapshot; commands sent to hardware remain absolute metres. Terminal cost
-  comes from DARE and the prediction horizon is 15. Physical constants match
+  comes from SciPy DARE and the prediction horizon is 30 steps (15 s). Physical constants match
   the numerical reference (platform 25.7 kg, masses 0.25 kg, full XY inertia,
   R0 z = -0.005 m). **XY pre-balanced** retains the previous 11-state, five-step
   preset because the supplied folder does not contain `ModelInit_PostBalance.m`.
-- **LQI** (`MassBalanceLQI`): gains include the torque of the measured mass
-  positions and their travel over the real 3.25 s period, with the Pinv mass solver.
+- **LQI** (`MassBalanceLQI`, `hil_app/MainLQI4.m`): the MPC's 10-state model at
+  2 s, the infinite-horizon gain `dlqr(Ad, Bd, Q10, R_LQI)` on the 4 mass
+  offsets directly (no torque allocation), then the per-step travel limit and
+  keepZ (MainLQI4's `projectBoxSum`). It shares the MPC's Kalman filter, tracking
+  gate, integral and its freeze at the travel limits. Differences from
+  MainLQI4: offsets instead of absolute positions in the state, a two-sided
+  tracking gate (MainLQI4 holds only for `d_meas - d_cmd > tol`), R_LQI instead
+  of R_MPC, and no bumpless transfer (MainLQI4's is overwritten before use).
+  R_LQI defaults to 5000: with MainLQI4's R 50 the nonlinear simulation of
+  `tests/test_zoh_model.py` limit-cycles at 12-46 deg at the rig's travel
+  limits, at 5000 it settles from 3 deg at 1 and 5 mm/s. From 10 deg at 1 mm/s
+  it has not settled after 600 s (the MPC settles within 300 s), and a `du_max`
+  faster than the masses (10 mm per 2 s at 1 mm/s) limit-cycles at 9-15 deg
+  (the MPC drifts too, 4-6 deg). Not tried on the rig yet.
 
 Normal MPC defaults to the reference's **example tuning**, since actual UI
 weights were not supplied: attitude `(100,100,50,50)`, integrals `(5,5)`, mass
@@ -385,28 +399,32 @@ target changes, `du_max` and `d_track_tol` in metres (the UIs show mm). They
 apply from the next Balance, which re-snapshots the startup positions and the
 integral; MATLAB's `newTuning` re-solves mid-run instead. Bad weights are refused
 with INVALID_ARGUMENT before anything moves, a running goal keeps running. LQI
-and XY pre-balanced ignore them. The reference travel limits (50 mm/step, 80 mm
-tracking tolerance) are replaced by the existing rig calibration (2 mm/step, 1 mm
+takes the same `AMBWeights` with its own defaults (`LQI_WEIGHTS`, R 5000), XY
+pre-balanced ignores them. The reference travel limits (50 mm/step, 80 mm
+tracking tolerance) are replaced by the existing rig calibration (2 mm per 2 s, 1 mm
 tolerance).
-As in the reference, the homogeneous model omits the constant torque at a
-non-equilibrium startup position. LQI remains unchanged: using the example
-10-state LQI gains with the current travel limits produced oscillation in a
-constant-speed mass simulation. Its `InitLQR.m` source and actual tuning are
-needed before replacing that loop. No MATLAB execution or powered rig validation
-of the new MPC has been performed.
+The normal plant now includes the reference's diagnostic constant gravity torque
+at non-equilibrium startup positions. Its Kalman prediction includes measured
+mass states and previous commands. Integral growth freezes at active travel/rail
+limits while unwinding remains possible, and the node uses actual elapsed time.
+ProxQP results must report SOLVED and pass independent constraint checks; failures
+hold the previous target and discard the cached solver. No MATLAB execution or
+powered rig validation of the new MPC or LQI has been performed.
 
 Each step reads roll, pitch and the body rates from the attitude stream
 (VN-100 roll, pitch, HWT101 z) and the 4 positions, and sends the 4 targets
-as `SetMassPosition` at the app's speed (2880, about 1 mm/s) and acc 64.
+as `SetMassPosition` at speed 2880 and the goal's Acc (1–255, default 64).
 Every step is logged to the journal (`journalctl -u hil-amb-control`).
 
 - Zero is where the servo encoders were at power on, like in the app: start
   the rig with the masses at that end of the rails.
-- With a mass under the start minimum (MPC 0.01 m, LQI 0.05 m, the app's
+- With a mass under the start minimum (0.01 m for MPC and LQI, the app's
   `INIT_MIN_D`), **Balance** first moves all 4 together to
   0.20 m (centering, a fault after 240 s), then starts the controller. The targets
-  stay within 0.001-0.495 m and move at most 2 mm per MPC step or 3.25 mm per
-  LQI step, based on the observed 1 mm/s travel speed. A mass more than 1 mm
+  stay within 0.001-0.495 m. The normal MPC's default target change is 0.5 mm
+  every 0.5 s (the same 1 mm/s rate); XY pre-balanced and LQI keep 2 mm per 2 s. `du_max` remains metres per original 2 s interval,
+  so existing clients and saved profiles retain their configured travel rate.
+  A mass more than 1 mm
   behind its target holds the targets and error integral (tracking no).
 - The masses move about 1 mm/s at the app's speed, slower than a step: a
   servo still moving refuses the next target and keeps its last one (busy in

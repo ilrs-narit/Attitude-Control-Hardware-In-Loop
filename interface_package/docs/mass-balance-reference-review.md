@@ -3,7 +3,8 @@
 The review below predates the 2026-11-10 normal MPC update to the local
 `AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric` reference. The normal MPC now
 uses its 10-state ZOH plant, startup-relative coordinates and DARE terminal cost.
-LQI and XY pre-balanced MPC retain their previous models; see the current
+LQI now follows `hil_app/MainLQI4.m` on the same model; XY pre-balanced MPC
+retains its previous model; see the current
 [controller notes](../Readme.md#amb-control-node) for tuning and verification limits.
 
 The user confirms roll/pitch are acceptable and that only AMB is enabled.

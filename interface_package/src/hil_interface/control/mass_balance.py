@@ -1,9 +1,10 @@
-"""MPC follows AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric.
+"""MPC and LQI follow AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric, the
+LQI loop is hil_app/MainLQI4.m (dlqr on the same 10-state model as the MPC).
 
-Its state and input positions are offsets from one startup encoder snapshot;
-I/O targets remain absolute metres. LQI and XY pre-balanced MPC retain their
-calibrated legacy models pending the missing MATLAB initializer sources. Both
-wait for lagging masses without winding up the integral.
+Their state and input positions are offsets from one startup encoder snapshot;
+I/O targets remain absolute metres. XY pre-balanced MPC retains its calibrated
+legacy model pending the missing MATLAB initializer source. All wait for
+lagging masses without winding up the integral.
 
 Positions are m along each rail from the zero of the servo encoders (power
 on or home), the masses work between D_MIN and D_MAX around D0_CENTER.
@@ -12,39 +13,20 @@ on or home), the masses work between D_MIN and D_MAX around D0_CENTER.
 import math
 import time
 
-import clarabel
 import numpy as np
-import scipy.sparse as sp
+import proxsuite
 from scipy.linalg import solve_discrete_are
+from scipy.optimize import brentq
 from scipy.signal import cont2discrete
 
 D_MIN = 0.001  # m, rail limits the controller keeps the masses in
 D_MAX = 0.495
 D0_CENTER = 0.20  # m, the nominal mass position the offsets are around
-PLANT_T = 3.25  # s between steps, the plantT of Ctrl_LQR.mat
-TORQUE_SCALE = 0.25  # the LQR output is divided by it before the allocation
-
-# the weights the rig ran with: the Tuning tab defaults of AutoMass_MPC.mlapp
-QX = (50.0, 50.0, 25.0, 25.0, 50.0)  # roll, pitch, x rate, y rate, z rate
-QI = (0.3, 0.3)  # roll, pitch error integrals
-R = 400.0  # torque penalty, the same for the 3 axes
 MASS_TRAVEL_SPEED = 0.001  # m/s at speed 2880 and acc 64 on this rig
-DU_MAX = MASS_TRAVEL_SPEED * PLANT_T
 D_TRACK_TOL = 0.001  # m, wait until all masses are within 1 mm of their targets
-
-# LQI plant (InitLQR.m), discretized at the actual control period
-AD_OP = np.array([
-    [1.0, 0.0, PLANT_T, 0.0, 0.0],
-    [0.0, 1.0, 0.0, PLANT_T, 0.0],
-    [0.0, 0.0, 1.0, 0.0, 0.0],
-    [0.0, 0.0, 0.0, 1.0, 0.0],
-    [0.0, 0.0, 0.0, 0.0, 1.0],
-])
-INVERSE_INERTIA = (0.5410854685114203, 0.5410854685114203, 0.33386701143894276)
 
 # Kalman filter noise of the MATLAB loop, the measurement is the state itself
 KF_Q = np.diag([100.0, 100.0, 10000.0, 10000.0, 100.0])
-KF_R = np.eye(5)
 KF_P0 = 1e4
 KF_MAX_ANGLE = math.radians(50)  # rad, an estimate past it is thrown away
 KF_MAX_JUMP = math.radians(20)  # rad per step, a jump past it is thrown away
@@ -67,141 +49,9 @@ def rail_directions():
 ALLOCATION = np.cross(rail_directions(), GRAVITY).T
 
 
-def solve_dare(a, b, q, r, tol=1e-10, max_iter=2000):
-    """LQR gain by iterating the discrete Riccati equation, like dare.rs
-
-    Args:
-        a, b, q, r (np.ndarray): the system and the weights
-
-    Returns:
-        np.ndarray: K, u = -K x
-
-    Raises:
-        np.linalg.LinAlgError: R + B'PB is singular
-    """
-    p = q.copy()
-    for _ in range(max_iter):
-        pb = p @ b
-        k = np.linalg.solve(r + b.T @ pb, b.T @ p @ a)
-        p_next = q + a.T @ p @ a - a.T @ pb @ k
-        done = np.linalg.norm(p_next - p) < tol
-        p = p_next
-        if done:
-            break
-    pb = p @ b
-    return np.linalg.solve(r + b.T @ pb, b.T @ p @ a)
-
-
-def lqi_gains(qx=QX, qi=QI, r=R):
-    """Gains of the LQI: the plant with the roll and pitch error integrals
-
-    Args:
-        qx (tuple): 5 state weights
-        qi (tuple): 2 integral weights
-        r (float): torque weight, above 0
-
-    Returns:
-        tuple: (Kx 3x5, Ki 3x2, Ku 3x3 on the torque of the measured mass positions)
-
-    Raises:
-        ValueError: a weight is negative or not finite, or r is not above 0
-    """
-    weights = (*qx, *qi)
-    if (len(qx) != 5 or len(qi) != 2 or not (r > 0 and math.isfinite(r))
-            or not all(w >= 0 and math.isfinite(w) for w in weights)):
-        raise ValueError(f"weights qx {qx} qi {qi} r {r}: expected 5 qx, 2 qi, r above 0, the others 0 or more")
-    ac = np.zeros((10, 10))  # attitude 5, error integrals 2, mass torque 3
-    ac[:5, :5] = (AD_OP - np.eye(5)) / PLANT_T
-    ac[2:5, 7:] = np.diag(INVERSE_INERTIA)
-    ac[5, 0] = ac[6, 1] = 1.0
-    bc = np.zeros((10, 3))
-    bc[7:] = np.eye(3)
-    ad, bd, _, _, _ = cont2discrete((ac, bc, np.eye(10), np.zeros((10, 3))), PLANT_T)
-    bd /= PLANT_T
-    ad[:, 7:] -= bd  # constant-speed ramp from measured torque to target torque
-    try:
-        k = solve_dare(ad, bd, np.diag([*weights, 0, 0, 0]), r * np.eye(3))
-    except np.linalg.LinAlgError as error:
-        raise ValueError(f"LQI weights give no usable gains: {error}") from error
-    if not np.all(np.isfinite(k)):
-        raise ValueError(f"weights qx {qx} qi {qi} r {r} give no usable gains")
-    return k[:, :5], k[:, 5:7], k[:, 7:]
-
-
-class MassBalanceLQI:
-    """The LQI loop, one step per PLANT_T s. No I/O: the caller gives the
-    measurements and sends the targets."""
-
-    def __init__(self, d_start, qx=QX, qi=QI, r=R, du_max=DU_MAX, d_track_tol=D_TRACK_TOL):
-        """
-        Args:
-            d_start (list): the 4 mass positions now (m)
-            qx, qi, r: weights, see lqi_gains
-            du_max (float): m, the most a mass target moves per step
-            d_track_tol (float): m, a mass this far from its target holds the targets
-
-        Raises:
-            ValueError: bad weights
-        """
-        self.kx, self.ki, self.ku = lqi_gains(qx, qi, r)
-        self.du_max, self.d_track_tol = du_max, d_track_tol
-        self.x_est = np.zeros(5)
-        self.p_kf = np.eye(5) * KF_P0
-        self.e_int = np.zeros(2)
-        self.d_cmd = np.clip(np.asarray(d_start, float), D_MIN, D_MAX)  # last targets
-        self.d_running = self.d_cmd - D0_CENTER
-        self.cycle = 0
-
-    def _filter(self, y):
-        """One Kalman step on the measured state, an estimate that diverged is
-        thrown away and the old one kept"""
-        x_pred = AD_OP @ self.x_est
-        p_pred = AD_OP @ self.p_kf @ AD_OP.T + KF_Q
-        gain = p_pred @ np.linalg.inv(p_pred + KF_R)
-        x_new = x_pred + gain @ (y - x_pred)
-        p_new = p_pred - gain @ (p_pred + KF_R) @ gain.T
-        diverged = (
-            not np.all(np.isfinite(x_new))
-            or max(abs(x_new[0]), abs(x_new[1])) > KF_MAX_ANGLE
-            or (self.cycle > 0 and max(abs(x_new[0] - self.x_est[0]), abs(x_new[1] - self.x_est[1])) > KF_MAX_JUMP)
-        )
-        if not diverged:
-            self.x_est, self.p_kf = x_new, p_new
-
-    def step(self, d_meas, rates_and_angles, setpoint=(0.0, 0.0), dt=PLANT_T):
-        """One LQI step
-
-        Args:
-            d_meas (list): the 4 mass positions (m)
-            rates_and_angles (list): roll, pitch (rad), x, y, z rate (rad/s)
-            setpoint (tuple): roll, pitch to hold (rad)
-            dt (float): s since the last step, for the error integral
-
-        Returns:
-            tuple: (the 4 mass targets (m), True when the targets moved,
-                False when a mass was more than d_track_tol from its last
-                target and the targets were held)
-        """
-        self._filter(np.asarray(rates_and_angles, float))
-        tracking = np.max(np.abs(np.asarray(d_meas, float) - self.d_cmd)) <= self.d_track_tol
-        self.cycle += 1
-        if not tracking:
-            return self.d_cmd.copy(), False
-        e = self.x_est[:2] - np.asarray(setpoint, float)
-        mass_torque = TORQUE_SCALE * ALLOCATION @ (np.asarray(d_meas, float) - D0_CENTER)
-        u = -self.kx @ self.x_est - self.ki @ self.e_int - self.ku @ mass_torque
-        d_sol = np.linalg.pinv(ALLOCATION) @ (u / TORQUE_SCALE)
-        current = np.asarray(d_meas, float) - D0_CENTER
-        delta = d_sol - current
-        self.d_running = current + delta * min(1.0, self.du_max / max(np.max(np.abs(delta)), 1e-12))
-
-        self.d_cmd = np.clip(self.d_running + D0_CENTER, D_MIN, D_MAX)
-        if np.max(np.abs(d_sol - (self.d_cmd - D0_CENTER))) <= 1e-9:
-            self.e_int += dt * e  # freeze while travel speed or rail limits prevent the requested torque
-        return self.d_cmd.copy(), bool(tracking)
-
-
 ALPHA = 0.2
+MPC_REFERENCE_PERIOD = 2.0
+ACTUATOR_TAU = -MPC_REFERENCE_PERIOD / math.log(ALPHA)
 M = 25.7
 MASS = 0.25
 J = np.array([[2.990441, 0.00917974915, 0.00640463720],
@@ -288,14 +138,17 @@ class MassBalanceZ:
         return self.d_cmd.copy(), True
 
 
-def zoh_model(d_op, weights=None):
-    """Exact 10-state MATLAB model: [attitude(4); integral(2); d_actual-d_op].
+def zoh_model(d_op, weights=None, period=None):
+    """10-state ZOH plant with a fixed physical actuator lag and gravity bias.
 
     Tuning defaults are the supplied MATLAB examples, except travel and tracking
-    limits retain the measured rig calibration. No affine torque is added, as
-    in the supplied model; d_op stays fixed even away from equilibrium.
+    Travel inputs retain their original mm per 2 s meaning when resampling.
+    d_op stays fixed; the affine term accounts for a non-equilibrium startup.
     """
     d_op = np.asarray(d_op, float)
+    period = PLANT_T_MPC if period is None else period
+    if not math.isfinite(period) or period <= 0:
+        raise ValueError("MPC period must be finite and above 0")
     if d_op.shape != (4,) or not np.all(np.isfinite(d_op)):
         raise ValueError("d_op must contain four finite encoder positions in metres")
     w = {**MPC_WEIGHTS, **(weights or {})}
@@ -315,13 +168,14 @@ def zoh_model(d_op, weights=None):
     ac[2:4, :2] = np.linalg.solve(J[:2, :2], torque_angles[:2])
     ac[2:4, 6:] = np.linalg.solve(J[:2, :2], MASS * ALLOCATION[:2])
     ac[4:6, :2] = np.eye(2)
-    tau = -PLANT_T_MPC / math.log(ALPHA)
+    tau = ACTUATOR_TAU
     ac[6:, 6:] = -np.eye(4) / tau
-    bc = np.zeros((10, 6))
+    bc = np.zeros((10, 7))
     bc[6:, :4] = np.eye(4) / tau
-    bc[4:6, 4:] = -np.eye(2)
-    ad, inputs, _, _, _ = cont2discrete((ac, bc, np.eye(10), np.zeros((10, 6))), PLANT_T_MPC)
-    bd, gd = inputs[:, :4], inputs[:, 4:]
+    bc[4:6, 4:6] = -np.eye(2)
+    bc[2:4, 6] = np.linalg.solve(J[:2, :2], np.cross(moment, GRAVITY)[:2])
+    ad, inputs, _, _, _ = cont2discrete((ac, bc, np.eye(10), np.zeros((10, 7))), period)
+    bd, gd, bias = inputs[:, :4], inputs[:, 4:6], inputs[:, 6]
     q, r = np.diag(q), np.diag(r)
     try:
         pf = solve_discrete_are(ad, bd, q, r)
@@ -330,23 +184,28 @@ def zoh_model(d_op, weights=None):
     if not np.all(np.isfinite(pf)):
         raise ValueError(f"weights {weights}: no finite terminal cost")
     return dict(ad=ad, bd=bd, gd=gd, q=q, r=r, pf=(pf + pf.T) / 2,
-                n=N_MPC, du_max=w["du_max"], d_track_tol=w["d_track_tol"],
-                d_op=d_op.copy())
+                n=N_MPC, du_max=w["du_max"] * period / MPC_REFERENCE_PERIOD,
+                d_track_tol=w["d_track_tol"], d_op=d_op.copy(), period=period, bias=bias)
 
 
 # --- MPC settings and legacy XY pre-balanced model ---
 
-PLANT_T_MPC = 2.0  # s, ModelInit_ZOH_10_example_params.m
+PLANT_T_MPC = 0.5  # s; the normal MPC replans without changing physical travel limits
+PLANT_T_MPC_PRESET = MPC_REFERENCE_PERIOD
 INIT_MIN_D_MPC = 0.01  # m, the app refuses to start with a mass below it (mpc_loop INIT_MIN_D)
 MPC_WEIGHTS = {  # ModelInit_ZOH_10_example_params.m, with calibrated travel limits
     # Q10 diagonal: roll, pitch, x rate, y rate, roll and pitch integrals, mass 1-4 offsets
     "q": (100.0, 100.0, 50.0, 50.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0),
     "r": (50.0, 50.0, 50.0, 50.0),  # R_MPC diagonal, on the target change of mass 1-4
-    "du_max": MASS_TRAVEL_SPEED * PLANT_T_MPC,  # m, the most a target moves per step
+    "du_max": MASS_TRAVEL_SPEED * MPC_REFERENCE_PERIOD,  # m per original 2 s interval
     "d_track_tol": D_TRACK_TOL,  # m, a mass this far from its target holds the targets
 }
-MPC_KF_R = np.eye(5) * 10.0  # the MPC loop's measurement noise (the LQI one has 1)
-N_MPC = 15
+MPC_KF_R = np.eye(5) * 10.0  # measurement noise of the MPC and LQI loops
+PLANT_T_LQI = MPC_REFERENCE_PERIOD  # s, the plantT of MainLQI4.m
+# MainLQI4 takes R_MPC (50), which limit-cycles at this rig's travel limits in the
+# nonlinear sim (12-46 deg); R_LQI 5000 settled there. Tuned in simulation only
+LQI_WEIGHTS = {**MPC_WEIGHTS, "r": (5000.0,) * 4}  # r: R_LQI on the target offsets
+N_MPC = 30  # 15 s prediction at 0.5 s, with a DARE terminal cost
 # shortcut: retain the legacy XY preset until ModelInit_PostBalance.m is supplied.
 # It hardcodes its weights and ignores the weights given.
 PRESET_POST_BALANCE = {"r0z": -0.007}
@@ -390,7 +249,7 @@ def mpc_linearize(d_op, r0z):
     return a, _E_OP.copy()
 
 
-def mpc_model(d_op, post_balance=False, weights=None):
+def mpc_model(d_op, post_balance=False, weights=None, period=None):
     """Normal 10-state ZOH model, or the legacy XY pre-balanced 11-state model.
 
     The legacy state is [attitude 5; integral error 2; absolute mass positions 4],
@@ -409,7 +268,7 @@ def mpc_model(d_op, post_balance=False, weights=None):
         ValueError: unusable weights
     """
     if not post_balance:
-        return zoh_model(d_op, weights)
+        return zoh_model(d_op, weights, period)
     preset = PRESET_POST_BALANCE
     a, e = mpc_linearize(d_op, preset["r0z"])
     ac = np.zeros((11, 11))
@@ -419,15 +278,16 @@ def mpc_model(d_op, post_balance=False, weights=None):
     bc = np.zeros((11, 6))  # 4 mass velocities, 2 attitude references
     bc[range(7, 11), range(4)] = 1.0
     bc[5, 4] = bc[6, 5] = -1.0
-    ad, inputs, _, _, _ = cont2discrete((ac, bc, np.eye(11), np.zeros((11, 6))), PLANT_T_MPC)
-    bd, gd = inputs[:, :4] / PLANT_T_MPC, inputs[:, 4:]
+    ad, inputs, _, _, _ = cont2discrete((ac, bc, np.eye(11), np.zeros((11, 6))), PLANT_T_MPC_PRESET)
+    bd, gd = inputs[:, :4] / PLANT_T_MPC_PRESET, inputs[:, 4:]
     ad[:, 7:] -= bd
     q = np.diag([100.0, 100.0, 50.0, 50.0, 25.0, 0.3, 0.3, 15.0, 15.0, 15.0, 15.0])
     return dict(ad=ad, bd=bd, gd=gd, q=q, r=np.eye(4) * 150.0, pf=q * 5.0,
-                n=5, du_max=MPC_WEIGHTS["du_max"], d_track_tol=D_TRACK_TOL, d_op=np.zeros(4))
+                n=5, du_max=MPC_WEIGHTS["du_max"], d_track_tol=D_TRACK_TOL, d_op=np.zeros(4),
+                period=PLANT_T_MPC_PRESET)
 
 
-def batch_mats(ad, bd, gd, horizon, x0, ref, u_prev):
+def batch_mats(ad, bd, gd, horizon, x0, ref, u_prev, bias=None):
     """Condensed prediction matrices (BuildBatchMPCMats.m), x+ = Ad x + Bd u + Gd ref
 
     Returns:
@@ -449,18 +309,23 @@ def batch_mats(ad, bd, gd, horizon, x0, ref, u_prev):
     d0 = np.zeros(m * horizon)
     d0[:m] = u_prev
     x_free = omega @ x0 + phi @ np.tile(ref, horizon)
+    if bias is not None:
+        offset = np.zeros(n)
+        for i in range(horizon):
+            offset = ad @ offset + bias
+            x_free[i * n:(i + 1) * n] += offset
     return dict(gamma=gamma, d=d, d0=d0, x_free=x_free)
 
 
 def solve_qp(model, x0, ref, u_prev, dmin, dmax, extra=None):
-    """Constrained batch MPC (ConstrainedBatchMPC11AbsLag_dU.m) with Clarabel.
+    """Constrained batch MPC with ProxSuite's dense QP and native box bounds.
     R penalizes the target changes, the targets stay between dmin and dmax.
 
     Args:
         model (dict): see mpc_model
         x0, ref, u_prev (np.ndarray): 11 states, the setpoint, the last targets
         dmin, dmax (np.ndarray): bounds of one target
-        extra (tuple, optional): (a_ineq, b_ineq, a_eq, b_eq) on the stacked targets
+        extra (tuple, optional): (c, lower, upper, a_eq, b_eq) on the stacked targets
 
     Returns:
         tuple: (the first targets, True when solved, False when the QP failed
@@ -468,7 +333,7 @@ def solve_qp(model, x0, ref, u_prev, dmin, dmax, extra=None):
     """
     ad, bd, gd = model["ad"], model["bd"], model["gd"]
     n_mpc = model["n"]
-    mats = batch_mats(ad, bd, gd, n_mpc, x0, ref, u_prev)
+    mats = batch_mats(ad, bd, gd, n_mpc, x0, ref, u_prev, model.get("bias"))
     qbar = np.kron(np.eye(n_mpc), model["q"])
     ns = ad.shape[0]
     qbar[-ns:, -ns:] = model["pf"]
@@ -479,28 +344,40 @@ def solve_qp(model, x0, ref, u_prev, dmin, dmax, extra=None):
     h = (h + h.T) * 0.5 + 1e-9 * np.eye(h.shape[0])
     nu = bd.shape[1] * n_mpc
     a_eq, b_eq = (np.zeros((0, nu)), np.zeros(0))
-    a_in, b_in = (np.zeros((0, nu)), np.zeros(0))
+    c, lower, upper = np.zeros((0, nu)), np.zeros(0), np.zeros(0)
     if extra is not None:
-        a_in, b_in, a_eq, b_eq = extra
-    a_all = np.vstack([a_eq, a_in, np.eye(nu), -np.eye(nu)])
-    b_all = np.concatenate([b_eq, b_in, np.tile(dmax, n_mpc), -np.tile(dmin, n_mpc)])
-    cones = []
-    if len(b_eq):
-        cones.append(clarabel.ZeroConeT(len(b_eq)))
-    cones.append(clarabel.NonnegativeConeT(len(b_all) - len(b_eq)))
-    settings = clarabel.DefaultSettings()
-    settings.verbose = False
-    settings.max_iter = 500
+        c, lower, upper, a_eq, b_eq = extra
+    lo, hi = np.tile(dmin, n_mpc), np.tile(dmax, n_mpc)
     try:
-        solver = clarabel.DefaultSolver(sp.triu(sp.csc_matrix(h)).tocsc(), f, sp.csc_matrix(a_all),
-                                        b_all, cones, settings)
-        sol = solver.solve()
-    except Exception:  # the Rust falls back to the last targets too
-        return np.asarray(u_prev, float).copy(), False
-    x = np.asarray(sol.x)
-    ok = (sol.status in (clarabel.SolverStatus.Solved, clarabel.SolverStatus.AlmostSolved)
-          and np.all(np.isfinite(x)))
-    return (x[:bd.shape[1]].copy(), True) if ok else (np.asarray(u_prev, float).copy(), False)
+        qp = model.get('_qp')
+        if qp is None:
+            qp = proxsuite.proxqp.dense.QP(nu, len(b_eq), len(lower), True)
+            qp.settings.eps_abs = qp.settings.eps_rel = 1e-9
+            qp.settings.eps_primal_inf = qp.settings.eps_dual_inf = 1e-9
+            qp.settings.check_duality_gap = True
+            qp.settings.max_iter = 1000
+            qp.init(h, f, a_eq if len(b_eq) else None, b_eq if len(b_eq) else None,
+                    c if len(lower) else None, lower if len(lower) else None,
+                    upper if len(lower) else None, lo, hi)
+            model['_qp'] = qp  # Matrices stay fixed within one goal; later steps update only vectors.
+        else:
+            qp.update(g=f, b=b_eq if len(b_eq) else None,
+                      l=lower if len(lower) else None, u=upper if len(lower) else None,
+                      l_box=lo, u_box=hi)
+            # A previous solve must exist before requesting a warm start.
+            qp.settings.initial_guess = proxsuite.proxqp.InitialGuess.WARM_START_WITH_PREVIOUS_RESULT
+        qp.solve()
+        x = np.asarray(qp.results.x)
+        ok = (qp.results.info.status == proxsuite.proxqp.QPSolverOutput.PROXQP_SOLVED
+              and np.all(np.isfinite(x)) and np.all(x >= lo - 1e-7) and np.all(x <= hi + 1e-7)
+              and np.all(np.abs(a_eq @ x - b_eq) <= 1e-7)
+              and np.all(c @ x >= lower - 1e-7) and np.all(c @ x <= upper + 1e-7))
+        if ok:
+            return x[:bd.shape[1]].copy(), True
+    except Exception:
+        pass
+    model.pop('_qp', None)
+    return np.asarray(u_prev, float).copy(), False
 
 
 class MassBalanceMPC:
@@ -508,20 +385,23 @@ class MassBalanceMPC:
     measurements and sends the targets. The model is linearized once at
     the starting positions and discretized at the actual control period."""
 
-    def __init__(self, d_start, post_balance=False, weights=None):
+    def __init__(self, d_start, post_balance=False, weights=None, period=None):
         """
         Args:
             d_start (list): the 4 mass positions now (m)
             post_balance (bool): the XY pre-balanced preset (the app's checkbox)
             weights (dict, optional): keys of MPC_WEIGHTS, None for all defaults
+            period (float, optional): s per step of the normal model, None for PLANT_T_MPC
 
         Raises:
             ValueError: bad weights
         """
         d0 = saturate_d(d_start)
-        self.model = mpc_model(d0, post_balance, weights)
+        self.model = mpc_model(d0, post_balance, weights, period)
         self.d_init = d0  # keepZ holds sum(d) at sum(d0) for the whole run
         self.d_cmd = d0.copy()  # last targets
+        self.d_measured = d0.copy()
+        self.reach_max = self.model['du_max'] / np.diag(self.model['bd'][-4:])
         self.x_est = np.zeros(self.model["ad"].shape[0] - 6)
         self.p_kf = np.eye(len(self.x_est)) * KF_P0
         self.e_int = np.zeros(2)
@@ -535,6 +415,10 @@ class MassBalanceMPC:
         x_pred = a @ self.x_est
         if na == 5:  # legacy XY pre-balanced plant uses absolute mass positions
             x_pred += (self.model["ad"][:na, 7:] + self.model["bd"][:na]) @ d_meas
+        else:
+            x_pred += (self.model["ad"][:na, 6:] @ (self.d_measured - self.model["d_op"])
+                       + self.model["bd"][:na] @ (self.d_cmd - self.model["d_op"])
+                       + self.model["bias"][:na])
         p_pred = a @ self.p_kf @ a.T + KF_Q[:na, :na]
         s = p_pred + MPC_KF_R[:na, :na]
         gain = p_pred @ np.linalg.inv(s)
@@ -554,22 +438,21 @@ class MassBalanceMPC:
         d_relative = d_meas - mdl["d_op"]
         u_prev = self.d_cmd - mdl["d_op"]
         state = np.concatenate([self.x_est, self.e_int, d_relative])
-        mats = batch_mats(mdl["ad"], mdl["bd"], mdl["gd"], n, state, setpoint, u_prev)
-        a_ineq = np.vstack([mats["d"], -mats["d"]])
-        b_ineq = np.concatenate([mats["d0"] + mdl["du_max"], -mats["d0"] + mdl["du_max"]])
-        # The first target must also be reachable from the measured position.
+        mats = batch_mats(mdl["ad"], mdl["bd"], mdl["gd"], n, state, setpoint, u_prev, mdl.get("bias"))
+        # Bound next-sample physical travel, allowing the modeled actuator lag.
         first = np.eye(4, 4 * n)
-        a_ineq = np.vstack([a_ineq, first, -first])
-        b_ineq = np.concatenate([b_ineq, d_relative + mdl["du_max"], -d_relative + mdl["du_max"]])
+        c = np.vstack([mats["d"], first])
+        lower = np.concatenate([mats['d0'] - mdl['du_max'], d_relative - self.reach_max])
+        upper = np.concatenate([mats['d0'] + mdl['du_max'], d_relative + self.reach_max])
         zsel = np.kron(np.eye(n), np.ones((1, 4)))  # sum of the 4 masses per horizon step
-        cdbar = np.kron(np.eye(n), np.hstack([np.zeros((4, len(state) - 4)), np.eye(4)]))
-        a_eq = zsel @ cdbar @ mats["gamma"]
-        b_eq = np.full(n, (self.d_init - mdl["d_op"]).sum()) - zsel @ cdbar @ mats["x_free"]
+        # Preserve commanded height; correcting encoder sum noise through the lag model amplifies it.
+        a_eq = zsel
+        b_eq = np.full(n, (self.d_init - mdl["d_op"]).sum())
         u, solved = solve_qp(mdl, state, setpoint, u_prev, D_MIN - mdl["d_op"], D_MAX - mdl["d_op"],
-                             (a_ineq, b_ineq, a_eq, b_eq))
+                             (c, lower, upper, a_eq, b_eq))
         return u + mdl["d_op"], solved
 
-    def step(self, d_meas, rates_and_angles, setpoint=(0.0, 0.0), dt=PLANT_T_MPC):
+    def step(self, d_meas, rates_and_angles, setpoint=(0.0, 0.0), dt=None):
         """One MPC step
 
         Args:
@@ -584,8 +467,12 @@ class MassBalanceMPC:
                 (exitflag -99) or the QP failed (-1), the last targets held)
         """
         d_meas = saturate_d(d_meas)
+        dt = self.model["period"] if dt is None else dt
+        if not math.isfinite(dt) or dt <= 0:
+            raise ValueError("MPC elapsed time must be finite and above 0")
         setpoint = np.asarray(setpoint, float)
         self._filter(np.asarray(rates_and_angles, float), d_meas)
+        self.d_measured = d_meas.copy()
         if np.max(np.abs(d_meas - self.d_cmd)) > self.model["d_track_tol"]:
             u, solved, self.exitflag = self.d_cmd, False, -99
         else:
@@ -594,7 +481,54 @@ class MassBalanceMPC:
             u, solved = self._solve(d_meas, setpoint)
             if not solved:
                 self.e_int = integral
+            elif (np.max(np.abs(u - self.d_cmd)) >= self.model["du_max"] - 1e-7
+                  or np.any(np.abs(u - d_meas) >= self.reach_max - 1e-7)
+                  or np.any(u <= D_MIN + 1e-7) or np.any(u >= D_MAX - 1e-7)):
+                # At a physical limit, allow the integral to unwind without growing.
+                self.e_int = np.where(np.abs(self.e_int) > np.abs(integral), integral, self.e_int)
             self.exitflag = 1 if solved else -1
         self.d_cmd = saturate_d(u)
         self.cycle += 1
         return self.d_cmd.copy(), bool(solved)
+
+
+class MassBalanceLQI(MassBalanceMPC):
+    """MainLQI4.m: MainAutoMass with the QP replaced by the infinite-horizon gain
+    of the same 10-state model, u = d_op - Kx [attitude; d - d_op] - Ki xi,
+    then the per-step travel limit and keepZ. One step per PLANT_T_LQI s.
+
+    The Kalman filter, the tracking gate, the error integral and its freeze at
+    the travel limits are the MPC's. MainLQI4 differs: absolute positions in the
+    state, a one-sided gate (d_meas - d_cmd > tol) and R_MPC; its bumpless
+    transfer is overwritten before use, so there is none here either."""
+
+    def __init__(self, d_start, weights=None):
+        """
+        Args:
+            d_start (list): the 4 mass positions now (m)
+            weights (dict, optional): keys of LQI_WEIGHTS, None for all defaults
+
+        Raises:
+            ValueError: bad weights
+        """
+        super().__init__(d_start, weights={**LQI_WEIGHTS, **(weights or {})}, period=PLANT_T_LQI)
+        m = self.model
+        k = np.linalg.solve(m["r"] + m["bd"].T @ m["pf"] @ m["bd"], m["bd"].T @ m["pf"] @ m["ad"])
+        if not np.all(np.isfinite(k)):
+            raise ValueError(f"weights {weights}: no finite LQI gain")
+        self.kx, self.ki = k[:, [0, 1, 2, 3, 6, 7, 8, 9]], k[:, 4:6]
+
+    def _solve(self, d_meas, setpoint):
+        """The gain, then the closest targets within the travel limit and the rails
+        that keep the startup sum (MainLQI4 projectBoxSum)"""
+        m = self.model
+        u = m["d_op"] - self.kx @ np.r_[self.x_est, d_meas - m["d_op"]] - self.ki @ self.e_int
+        lb = np.maximum(D_MIN, self.d_cmd - m["du_max"])
+        ub = np.minimum(D_MAX, self.d_cmd + m["du_max"])
+        total = self.d_init.sum()
+        try:
+            shift = brentq(lambda lam: np.clip(u - lam, lb, ub).sum() - total,
+                           np.min(u - ub) - 1, np.max(u - lb) + 1, xtol=1e-12)
+        except ValueError:  # not finite, or the sum is out of reach of the limits
+            return self.d_cmd.copy(), False
+        return np.clip(u - shift, lb, ub), True

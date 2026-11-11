@@ -15,28 +15,23 @@ enum AMBState {
 
 // the run modes of the mass-balance app, MPC is its default
 enum AMBController {
-    AMB_MPC = 0;   // constrained MPC on the model linearized at the start positions, one step per 2 s
-    AMB_LQI = 1;   // LQI, one step per 3.25 s
+    AMB_MPC = 0;   // normal MPC: 0.5 s per step; XY pre-balanced: 2 s
+    AMB_LQI = 1;   // LQI of hil_app/MainLQI4.m, one step per 2 s
 }
 enum AMBMode {
     AMB_XY = 0;
     AMB_Z = 1; // batch least squares of the supplied LeastSquare.m reference
 }
 
-// weights and limits of the normal MPC (Q10, R_MPC, du_max, d_track_tol of
-// AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric). Every field is needed:
-// a field left at 0 or empty is refused, there is no default per field
+// weights and limits of the normal MPC and the LQI (Q10, R_MPC or R_LQI,
+// du_max, d_track_tol of AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric).
+// Every field is needed: a field left at 0 or empty is refused, there is no
+// default per field
 message AMBWeights {
     repeated double q = 1;       // 10, Q diagonal: roll, pitch, x rate, y rate, roll integral, pitch integral, mass 1-4 offsets
-    repeated double r = 2;       // 4, R diagonal on the target change of mass 1-4 per step, above 0
-    double du_max = 3;           // m, the most a mass target moves per step
+    repeated double r = 2;       // 4, above 0. MPC: R on the target change of mass 1-4 per step. LQI: R_LQI on the target offset from the startup positions
+    double du_max = 3;           // m per original 2 s interval; resampled MPC scales its per-step bound
     double d_track_tol = 4;      // m, a mass farther than this from its last target holds the targets
-}
-
-message AMBLQIWeights {
-    repeated double qx = 1; // 5: roll, pitch, x/y/z rate, finite and nonnegative
-    repeated double qi = 2; // 2: roll and pitch integral, finite and nonnegative
-    double r = 3;          // scalar torque penalty, finite and above 0
 }
 
 message AMBGoal {
@@ -44,10 +39,11 @@ message AMBGoal {
     double pitch = 2;               // rad, the pitch to hold
     AMBController controller = 3;   // AMB_MPC when not set
     bool post_balance = 4;          // MPC only: the "XY pre-balanced" model preset of the app
-    AMBWeights weights = 5;         // normal MPC only; omitted uses defaults. LQI uses lqi_weights; XY pre-balanced keeps its own
+    AMBWeights weights = 5;         // normal MPC and LQI, each with its own defaults when omitted; XY pre-balanced keeps its own
     AMBMode mode = 6;
     uint32 acc = 7;                 // 1-255, 0 (omitted): legacy acceleration 64
-    AMBLQIWeights lqi_weights = 8;  // LQI only; omitted retains the node's defaults
+    reserved 8;                     // lqi_weights of the old 5-state LQI, use weights
+    reserved "lqi_weights";
 }
 
 message AMBStatus {
@@ -86,7 +82,7 @@ service AMBControlService {
     rpc ZeroMasses(AMBZeroRequest) returns (stream AMBStatus);
 
     // runs one goal and streams its status at 10 Hz. With a mass under the
-    // controller's start minimum (MPC 0.01 m, LQI 0.05 m), all 4 go to 0.20 m
+    // start minimum (0.01 m, MPC and LQI), all 4 go to 0.20 m
     // first (centering). The stream ends after
     // the status that went to AMB_STOP (Stop, a fault), or when a new Execute
     // replaces it. Cancelling the stream stops the masses. Refused with

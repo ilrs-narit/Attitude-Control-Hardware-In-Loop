@@ -18,27 +18,20 @@ function controller(): string {
   return document.querySelector<HTMLInputElement>('input[name="amb-ctrl"]:checked')!.value;
 }
 
-function mpcWeights() {
-  const q = Array.from({ length: 10 }, (_, k) => num(`amb-q-${k + 1}`));
-  const r = Array.from({ length: 4 }, (_, k) => num(`amb-r-${k + 1}`));
-  const du_max = num("amb-du-max") / 1000;
-  const d_track_tol = num("amb-track-tol") / 1000;
+// Q10, R, du_max and d_track_tol of one panel: "amb-" MPC, "amb-lqi-" LQI (MainLQI4)
+function weightsOf(prefix: string, name: string) {
+  const q = Array.from({ length: 10 }, (_, k) => num(`${prefix}q-${k + 1}`));
+  const r = Array.from({ length: 4 }, (_, k) => num(`${prefix}r-${k + 1}`));
+  const du_max = num(`${prefix}du-max`) / 1000;
+  const d_track_tol = num(`${prefix}track-tol`) / 1000;
   if (!q.every((v) => Number.isFinite(v) && v >= 0) ||
       ![...r, du_max, d_track_tol].every((v) => Number.isFinite(v) && v > 0)) {
-    throw new Error("MPC weights: Q must be finite and 0 or more; R and limits must be finite and above 0");
+    throw new Error(`${name} weights: Q must be finite and 0 or more; R and limits must be finite and above 0`);
   }
   return { q, r, du_max, d_track_tol };
 }
-
-function lqiWeights() {
-  const qx = Array.from({ length: 5 }, (_, k) => num(`amb-lqi-qx-${k + 1}`));
-  const qi = [num("amb-lqi-qi-1"), num("amb-lqi-qi-2")];
-  const r = num("amb-lqi-r");
-  if (![...qx, ...qi].every((v) => Number.isFinite(v) && v >= 0) || !Number.isFinite(r) || r <= 0) {
-    throw new Error("LQI weights: Qx and Qi must be finite and 0 or more; R must be finite and above 0");
-  }
-  return { qx, qi, r };
-}
+const mpcWeights = () => weightsOf("amb-", "MPC");
+const lqiWeights = () => weightsOf("amb-lqi-", "LQI");
 
 function savedWeights(kind: "mpc" | "lqi", read: () => unknown) {
   const fieldset = $(kind === "mpc" ? "amb-weights" : "amb-lqi-weights");
@@ -85,12 +78,11 @@ async function balance() {
   const ctrl = controller();
   const postBalance = ctrl === "mpc" && $<HTMLInputElement>("amb-post").checked;
   try {
-    const weights = mode === "xy" && ctrl === "mpc" && !postBalance ? mpcWeights() : undefined;
-    const lqi_weights = mode === "xy" && ctrl === "lqi" ? lqiWeights() : undefined;
+    const weights = mode !== "xy" || postBalance ? undefined : ctrl === "lqi" ? lqiWeights() : mpcWeights();
     await prepareAutomatic();
     live.ambRequested = "BALANCE";
     document.querySelectorAll<HTMLInputElement>('input[name="amb-run"]').forEach((r) => (r.checked = r.value === "BALANCE"));
-    await ambGoal.start({ goal: { roll: rad(sp[0]), pitch: rad(sp[1]), controller: ctrl, post_balance: postBalance, weights, lqi_weights, mode, acc } });
+    await ambGoal.start({ goal: { roll: rad(sp[0]), pitch: rad(sp[1]), controller: ctrl, post_balance: postBalance, weights, mode, acc } });
     live.ambGoal = mode === "z" ? null : sp as [number, number];
     say(`AMB Balance sent, ${ctrl.toUpperCase()}`);
   } catch (e) {

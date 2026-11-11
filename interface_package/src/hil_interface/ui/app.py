@@ -447,7 +447,7 @@ class UINode:
         amb_goal.addWidget(self.balance_button, 2, 0, 1, 3)
         amb_goal.addWidget(button("AMB Stop", self.on_amb_stop, "danger"), 3, 0, 1, 3)
         amb_goal.addWidget(label("a mass near 0: all 4 go to 0.20 m first, then\n"
-                                 "one step per 2 s (MPC) or 3.25 s (LQI)", "muted"), 4, 0, 1, 3)
+                                 "MPC 0.5 s; XY pre-balanced 2 s; LQI 2 s per step", "muted"), 4, 0, 1, 3)
         left.addWidget(amb_box)
 
         # Q10, R_MPC, du_max and d_track_tol of the MATLAB ModelInit_ZOH_10 (hil_app/UI_Requirement.md
@@ -458,7 +458,7 @@ class UINode:
         self.amb_q_spins = [spin(0.0, 1e6, value, decimals=3, step=1.0, width=58)
                             for value in (100, 100, 50, 50, 5, 5, 5, 5, 5, 5)]
         self.amb_r_spins = [spin(0.001, 1e6, 50.0, decimals=3, step=1.0, width=58) for _ in range(4)]
-        self.amb_du_max = spin(0.01, 100.0, 2.0, decimals=2, step=0.5, width=58, suffix=" mm")
+        self.amb_du_max = spin(0.01, 100.0, 2.0, decimals=2, step=0.5, width=58, suffix=" mm / 2 s")
         self.amb_track_tol = spin(0.01, 100.0, 1.0, decimals=2, step=0.5, width=58, suffix=" mm")
         cells = [(f"Q {name}", widget) for name, widget in zip(q_names, self.amb_q_spins)]
         cells += [(f"R Δd{k}", widget) for k, widget in enumerate(self.amb_r_spins, 1)] + [(None, None)]
@@ -467,7 +467,7 @@ class UINode:
             if widget:
                 weights.addWidget(label(name, "muted"), k // 5 * 2, k % 5)
                 weights.addWidget(widget, k // 5 * 2 + 1, k % 5)
-        weights.addWidget(label("normal MPC only, used from the next Balance", "muted"), 8, 0, 1, 5)
+        weights.addWidget(label("normal MPC only (LQI keeps its defaults, R 5000), used from the next Balance", "muted"), 8, 0, 1, 5)
         left.addWidget(amb_weights_box)
 
         def amb_weights_enabled():

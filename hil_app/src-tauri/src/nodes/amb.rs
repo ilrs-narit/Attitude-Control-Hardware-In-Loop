@@ -7,7 +7,7 @@ use tauri::State;
 use crate::link::{GoalEvent, Rig, Slot};
 use crate::pb::amb::{
     AmbController, AmbGoal, AmbHomeRequest, AmbMode, AmbState, AmbStatus, AmbStatusRequest,
-    AmbStopRequest, AmbWeights, AmbZeroRequest, AmblqiWeights,
+    AmbStopRequest, AmbWeights, AmbZeroRequest,
 };
 use crate::status_text;
 
@@ -26,7 +26,7 @@ pub enum Mode {
     Z,
 }
 
-/// Q10 and R_MPC diagonals; travel and tracking limits in metres.
+/// Q10 and R_MPC (MPC) or R_LQI (LQI) diagonals; travel and tracking limits in metres.
 #[derive(Deserialize)]
 pub struct Weights {
     q: [f64; 10],
@@ -46,45 +46,13 @@ impl TryFrom<Weights> for AmbWeights {
                 .chain([&w.du_max, &w.d_track_tol])
                 .all(|v| v.is_finite() && *v > 0.0)
         {
-            return Err("MPC weights: Q must be finite and 0 or more; R and limits must be finite and above 0".into());
+            return Err("Weights: Q must be finite and 0 or more; R and limits must be finite and above 0".into());
         }
         Ok(Self {
             q: w.q.to_vec(),
             r: w.r.to_vec(),
             du_max: w.du_max,
             d_track_tol: w.d_track_tol,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-pub struct LqiWeights {
-    qx: [f64; 5],
-    qi: [f64; 2],
-    r: f64,
-}
-
-impl TryFrom<LqiWeights> for AmblqiWeights {
-    type Error = String;
-
-    fn try_from(w: LqiWeights) -> Result<Self, String> {
-        if !w
-            .qx
-            .iter()
-            .chain(w.qi.iter())
-            .all(|v| v.is_finite() && *v >= 0.0)
-            || !w.r.is_finite()
-            || w.r <= 0.0
-        {
-            return Err(
-                "LQI weights: Qx and Qi must be finite and 0 or more; R must be finite and above 0"
-                    .into(),
-            );
-        }
-        Ok(Self {
-            qx: w.qx.to_vec(),
-            qi: w.qi.to_vec(),
-            r: w.r,
         })
     }
 }
@@ -97,10 +65,9 @@ pub struct AmbGoalIn {
     controller: Controller,
     /// MPC only: the "XY pre-balanced" model preset
     post_balance: bool,
+    /// normal MPC or LQI, each with its own defaults on the node when omitted
     #[serde(default)]
     weights: Option<Weights>,
-    #[serde(default)]
-    lqi_weights: Option<LqiWeights>,
     #[serde(default)]
     zero_masses: bool,
     #[serde(default)]
@@ -122,15 +89,10 @@ impl TryFrom<AmbGoalIn> for AmbGoal {
             Controller::Mpc => (AmbController::AmbMpc, g.post_balance),
             Controller::Lqi => (AmbController::AmbLqi, false),
         };
-        let weights = if matches!(g.controller, Controller::Mpc) && !post_balance {
+        let weights = if post_balance {
+            None
+        } else {
             g.weights.map(AmbWeights::try_from).transpose()?
-        } else {
-            None
-        };
-        let lqi_weights = if matches!(g.controller, Controller::Lqi) && matches!(g.mode, Mode::Xy) {
-            g.lqi_weights.map(AmblqiWeights::try_from).transpose()?
-        } else {
-            None
         };
         Ok(AmbGoal {
             roll: g.roll,
@@ -138,7 +100,6 @@ impl TryFrom<AmbGoalIn> for AmbGoal {
             controller: controller.into(),
             post_balance,
             weights,
-            lqi_weights,
             mode: match g.mode {
                 Mode::Xy => AmbMode::AmbXy as i32,
                 Mode::Z => AmbMode::AmbZ as i32,
@@ -291,7 +252,6 @@ mod tests {
             controller,
             post_balance,
             weights,
-            lqi_weights: None,
             zero_masses: false,
             home_all: false,
             mode: Mode::Xy,
@@ -317,45 +277,21 @@ mod tests {
     }
 
     #[test]
-    fn lqi_weights_are_validated_and_kept_separate_from_mpc() {
-        let lqi = || LqiWeights {
-            qx: [80.0, 90.0, 30.0, 40.0, 60.0],
-            qi: [0.7, 0.8],
-            r: 250.0,
-        };
-        let mut g = goal(Controller::Lqi, false, Some(weights()));
-        g.lqi_weights = Some(lqi());
-        let wire = AmbGoal::try_from(g).unwrap();
-        assert!(wire.weights.is_none());
-        let w = wire.lqi_weights.unwrap();
-        assert_eq!(w.qx, lqi().qx);
-        assert_eq!(w.qi, [0.7, 0.8]);
-        assert_eq!(w.r, 250.0);
-        let mut g = goal(Controller::Mpc, false, Some(weights()));
-        g.lqi_weights = Some(lqi());
-        let wire = AmbGoal::try_from(g).unwrap();
-        assert!(wire.lqi_weights.is_none());
-        assert!(wire.weights.is_some());
-        for bad in [-1.0, f64::NAN, f64::INFINITY] {
-            for integral in [false, true] {
-                let mut w = lqi();
-                if integral {
-                    w.qi[1] = bad;
-                } else {
-                    w.qx[4] = bad;
-                }
-                assert!(AmblqiWeights::try_from(w).is_err());
-            }
-        }
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let mut w = lqi();
-            w.r = bad;
-            assert!(AmblqiWeights::try_from(w).is_err());
-        }
-        let mut w = lqi();
-        w.qx[0] = 0.0;
-        w.qi[0] = 0.0;
-        assert!(AmblqiWeights::try_from(w).is_ok());
+    fn lqi_forwards_its_weights_like_the_mpc() {
+        let mut w = weights();
+        w.r = [5000.0, 5001.0, 5002.0, 5003.0];
+        let wire = AmbGoal::try_from(goal(Controller::Lqi, false, Some(w))).unwrap();
+        assert_eq!(wire.controller, AmbController::AmbLqi as i32);
+        let w = wire.weights.unwrap();
+        assert_eq!(w.q, weights().q);
+        assert_eq!(w.r, [5000.0, 5001.0, 5002.0, 5003.0]);
+        let mut bad = weights();
+        bad.r[3] = 0.0;
+        assert!(AmbGoal::try_from(goal(Controller::Lqi, false, Some(bad))).is_err());
+        assert!(AmbGoal::try_from(goal(Controller::Lqi, false, None))
+            .unwrap()
+            .weights
+            .is_none());
     }
 
     #[test]
@@ -372,13 +308,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_modes_do_not_send_normal_mpc_weights() {
-        for (controller, post_balance) in [(Controller::Lqi, false), (Controller::Mpc, true)] {
-            let mut w = weights();
-            w.r[0] = 0.0;
-            let g = AmbGoal::try_from(goal(controller, post_balance, Some(w))).unwrap();
-            assert!(g.weights.is_none());
-        }
+    fn xy_pre_balanced_does_not_send_weights() {
+        let mut w = weights();
+        w.r[0] = 0.0;
+        let g = AmbGoal::try_from(goal(Controller::Mpc, true, Some(w))).unwrap();
+        assert!(g.weights.is_none());
     }
 
     #[test]
@@ -436,7 +370,6 @@ mod tests {
                 controller,
                 post_balance: true,
                 weights: None,
-                lqi_weights: None,
                 zero_masses: false,
                 home_all: false,
                 mode: Mode::Xy,

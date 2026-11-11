@@ -3,7 +3,7 @@
 A client of the hardware node (attitude and mass positions in, mass moves out)
 and a gRPC server for the UI (goals in, status out). Runs one of the 2
 controllers of control.mass_balance, the run modes of the mass-balance app:
-MPC (its default, one step per 2 s) or LQI (one step per 3.25 s). Each step
+MPC (its default, one step per 0.5 s; XY pre-balanced retains 2 s) or LQI (2 s). Each step
 sends the 4 mass targets as absolute moves. Run it from interface_package/, with the
 hardware node running:
 
@@ -43,8 +43,9 @@ from ..control.mass_balance import (
     D0_CENTER,
     D_MAX,
     INIT_MIN_D_MPC,
-    PLANT_T,
+    PLANT_T_LQI,
     PLANT_T_MPC,
+    PLANT_T_MPC_PRESET,
     MassBalanceLQI,
     MassBalanceMPC,
     MassBalanceZ,
@@ -54,7 +55,7 @@ from ..common import SERVER_OPTIONS, Timer, Topic, serve
 
 GRPC_PORT = 50053
 HARDWARE_HOST = "localhost:50051"
-TICK = 0.1  # s, faults and status, the controller steps run every PLANT_T or PLANT_T_MPC
+TICK = 0.1  # s, faults and status, the controller steps run every PLANT_T_LQI or PLANT_T_MPC
 # the mass-balance app moves the masses at its jog speed 180 x 16 = 2880 in
 # the servo's speed units and acc 64: about 1 mm/s on the rig, a 1 cm move
 # takes longer than a step. A servo refuses a move while it is still moving,
@@ -63,8 +64,8 @@ TICK = 0.1  # s, faults and status, the controller steps run every PLANT_T or PL
 MASS_SPEED = 2880
 MASS_ACC = 64
 # m, every mass at least this far from zero to start the controller (the
-# INIT_MIN_D of each loop of the app)
-START_MIN_D = {"mpc": INIT_MIN_D_MPC, "lqi": 0.05}
+# INIT_MIN_D of MainAutoMass.m and MainLQI4.m)
+START_MIN_D = INIT_MIN_D_MPC
 CENTER_TOL = 0.003  # m, centering is done when every mass is this close to D0_CENTER
 CENTER_TIMEOUT = 240.0  # s for centering, the masses move about 1 mm/s at MASS_SPEED on the rig
 ZERO_TOL = 0.0005  # m, encoder zero reached within 0.5 mm
@@ -100,8 +101,8 @@ def _positions(msg):
     return [msg.dist_one, msg.dist_two, msg.dist_three, msg.dist_four]
 
 
-def _controller(kind, d_now, post_balance, weights, mode=amb_control_pb2.AMB_XY, lqi_weights=None):
-    """Build the selected controller with its own weights; the XY preset keeps its defaults.
+def _controller(kind, d_now, post_balance, weights, mode=amb_control_pb2.AMB_XY):
+    """Build the selected controller with the goal's weights; the XY preset keeps its defaults.
 
     Raises:
         ValueError: unusable weights
@@ -110,22 +111,15 @@ def _controller(kind, d_now, post_balance, weights, mode=amb_control_pb2.AMB_XY,
         return MassBalanceZ(d_now, weights)
     if kind == "mpc":
         return MassBalanceMPC(d_now, post_balance=post_balance, weights=weights)
-    return MassBalanceLQI(d_now, **(lqi_weights or {}))
+    return MassBalanceLQI(d_now, weights)
 
 
 def _weights(goal):
-    """The MPC weights of an AMBGoal as a dict for MassBalanceMPC, None when not set"""
+    """The weights of an AMBGoal as a dict for MassBalanceMPC or MassBalanceLQI, None when not set"""
     if not goal.HasField("weights"):
         return None
     w = goal.weights
     return {"q": tuple(w.q), "r": tuple(w.r), "du_max": w.du_max, "d_track_tol": w.d_track_tol}
-
-
-def _lqi_weights(goal):
-    if not goal.HasField("lqi_weights"):
-        return None
-    w = goal.lqi_weights
-    return {"qx": tuple(w.qx), "qi": tuple(w.qi), "r": w.r}
 
 
 class AMBControlNode:
@@ -150,8 +144,7 @@ class AMBControlNode:
         self.setpoint = (0.0, 0.0)
         self.kind = "mpc"  # controller of the goal, a CONTROLLERS value
         self.post_balance = False  # MPC model preset
-        self.weights = None  # MPC weights of the goal, None for the defaults
-        self.lqi_weights = None
+        self.weights = None  # weights of the goal, None for the controller's defaults
         self.mode = amb_control_pb2.AMB_XY
         self.acc = MASS_ACC
         self.control = None  # MassBalanceMPC or MassBalanceLQI of the goal, None while centering
@@ -159,9 +152,11 @@ class AMBControlNode:
         self.homing = False
         self.center_deadline = 0.0  # time.monotonic centering must be done by
         self.next_step = 0.0  # time.monotonic of the next controller step
+        self.last_step = None
         self.tracking = True
         self.targets = []
         self.busy = []  # masses that refused the last targets, still moving
+        self.busy_since = 0.0  # time.monotonic of the step whose targets they refused
         self.d_good = [math.nan] * 4  # newest position read of each mass (m), see _fault
         self.nan_since = {}  # mass index: time.monotonic its reads started failing
         self.reason = ""
@@ -198,6 +193,7 @@ class AMBControlNode:
         with self.lock:
             if self.state != STOP:
                 self._stop("node closed")
+            self.control = None
         self.running = False
         for stream in list(self.streams.values()):
             stream.cancel()
@@ -206,7 +202,7 @@ class AMBControlNode:
     # ---- goals, from the gRPC workers ----
 
     def start_goal(self, setpoint, kind="mpc", post_balance=False, zero_masses=False, home_all=False, weights=None,
-                   mode=amb_control_pb2.AMB_XY, acc=0, lqi_weights=None):
+                   mode=amb_control_pb2.AMB_XY, acc=0):
         """Starts a Balance goal with a new controller, it replaces the one running.
         With a mass under START_MIN_D, all 4 go to D0_CENTER first
 
@@ -216,9 +212,9 @@ class AMBControlNode:
             post_balance (bool): MPC only, the "XY pre-balanced" model preset
             zero_masses (bool): stop balancing and move all four to absolute zero
             home_all (bool): use the driver's go-home command instead of absolute moves
-            weights (dict, optional): normal MPC only, keys of MPC_WEIGHTS, None for the defaults
+            weights (dict, optional): normal MPC or LQI, keys of MPC_WEIGHTS, None for
+                the controller's defaults (MPC_WEIGHTS, LQI_WEIGHTS)
             acc (int): 1-255, 0 keeps the legacy acceleration 64
-            lqi_weights (dict, optional): qx (5), qi (2), scalar r for LQI
 
         Returns:
             int: the goal id, for end_goal and to match the statuses
@@ -235,11 +231,11 @@ class AMBControlNode:
             if fault:
                 raise GoalRefused(fault)
             d_now = list(self.d_good)
-            centering = zero_masses or min(d_now) < START_MIN_D[kind]
+            centering = zero_masses or min(d_now) < START_MIN_D
             # built before anything changes, so bad weights leave the running goal
             # alone. A centering goal builds it again where the masses arrive
             control = None if zero_masses else _controller(
-                kind, [D0_CENTER] * 4 if centering else d_now, post_balance, weights, mode, lqi_weights)
+                kind, [D0_CENTER] * 4 if centering else d_now, post_balance, weights, mode)
             if zero_masses:
                 self._stop("moving masses to zero")
                 if "MassStop failed" in self.reason:
@@ -249,12 +245,12 @@ class AMBControlNode:
                 self._stop(error)
                 raise GoalRefused(error)
             self.kind, self.post_balance, self.weights = kind, post_balance, weights
-            self.lqi_weights = lqi_weights
             self.mode = mode
             self.acc = acc or MASS_ACC
             self.control = None
             self.zeroing = zero_masses
             self.homing = home_all
+            self.busy = []  # refusals of an older goal are not retried with these targets
             if centering:
                 center = 0.0 if zero_masses else D0_CENTER
                 error = self._home_masses() if home_all else self._move_masses([center] * 4)
@@ -265,8 +261,14 @@ class AMBControlNode:
             else:
                 self.control = control
             self.goal += 1
+            if not zero_masses:  # what the operator sent, to read a run back from the journal
+                print(f"goal {self.goal} start: {kind} {amb_control_pb2.AMBMode.Name(mode)}"
+                      f"{' XY pre-balanced' if post_balance else ''}, acc {self.acc}, setpoint deg "
+                      f"{[round(math.degrees(a), 2) for a in setpoint]}, weights {weights or 'default'}",
+                      flush=True)
             self.state, self.setpoint = BALANCE, setpoint
             self.next_step = time.monotonic()  # the first step on the next tick
+            self.last_step = None
             self.tracking, self.targets, self.reason = True, [0.0] * 4 if zero_masses else [], ""
             return self.goal
 
@@ -378,29 +380,43 @@ class AMBControlNode:
             elif now > self.center_deadline:
                 self._stop(f"zeroing: the masses did not reach zero in {ZERO_TIMEOUT:.0f} s")
             elif self.busy and now >= self.next_step:
-                self.next_step = now + PLANT_T_MPC
+                self.next_step = now + PLANT_T_MPC_PRESET
                 error = self._move_masses(self.targets)
                 if error:
                     self._stop(error)
             return
         if self.control is None:  # centering
             if max(abs(d - D0_CENTER) for d in d_now) <= CENTER_TOL:
-                self.control = _controller(self.kind, d_now, self.post_balance, self.weights, self.mode,
-                                           self.lqi_weights)
+                self.control = _controller(self.kind, d_now, self.post_balance, self.weights, self.mode)
                 self.next_step = now
+                self.busy = []  # the centering targets are reached, nothing to retry
             elif now > self.center_deadline:
                 self._stop(f"centering: the masses did not reach {D0_CENTER} m in {CENTER_TIMEOUT:.0f} s")
             return
+        if self.busy:
+            # a servo refused its target while still moving to an older one. Planning on
+            # top of a refused target queues stale moves (rig 2026-11-10: masses 10 mm
+            # behind for 10 s), so retry every tick and plan only once all 4 took theirs
+            self.tracking = False
+            error = self._move_masses(self.targets, self.busy)
+            if error:
+                self._stop(error)
+            elif not self.busy:
+                print(f"goal {self.goal} masses took their targets {now - self.busy_since:.1f} s late", flush=True)
+                self.next_step = max(self.next_step, now + self._period())  # the accepted move runs first
+            return
         if now < self.next_step:
             return
-        self.next_step = now + (MassBalanceZ.period if self.mode == amb_control_pb2.AMB_Z else
-                                PLANT_T_MPC if self.kind == "mpc" else PLANT_T)
+        period = self._period()
+        self.next_step = now + period
+        dt = period if self.last_step is None else now - self.last_step
+        self.last_step = now
 
         att = self.newest["attitude"][0]
         measured = [ROLL_SIGN * att.roll, PITCH_SIGN * att.pitch, ROLL_SIGN * att.x_rate,
                     PITCH_SIGN * att.y_rate, att.z_rate]  # the z rate only feeds the KF
         setpoint = (ROLL_SIGN * self.setpoint[0], PITCH_SIGN * self.setpoint[1])
-        targets, self.tracking = self.control.step(d_now, measured, setpoint)
+        targets, self.tracking = self.control.step(d_now, measured, setpoint, dt=dt)
         self.targets = [float(d) for d in targets]
         error = self._move_masses(self.targets)
         # one line per step for the journal, to look at a run afterwards
@@ -409,8 +425,17 @@ class AMBControlNode:
               f"{math.degrees(att.y_rate):+.2f} deg/s, masses mm {[round(d * 1000, 1) for d in d_now]}, "
               f"targets mm {[round(d * 1000, 1) for d in self.targets]}, tracking {self.tracking}, "
               f"busy {self.busy}", flush=True)
+        self.busy_since = now
         if error:
             self._stop(error)
+
+    def _period(self):
+        """s between the controller steps of the goal"""
+        if self.mode == amb_control_pb2.AMB_Z:
+            return MassBalanceZ.period
+        if self.kind == "mpc":
+            return PLANT_T_MPC_PRESET if self.post_balance else PLANT_T_MPC
+        return PLANT_T_LQI
 
     def _keepalive(self):
         """Refreshes the hardware mass lease while Balance runs. Caller holds self.lock."""
@@ -420,22 +445,24 @@ class AMBControlNode:
             return f"MassKeepalive: {error.code().name} {error.details()}"
         return ""
 
-    def _move_masses(self, targets):
-        """Sends the 4 targets as absolute moves. A mass that does not take
-        its target goes on to its last one, like in the app, which never read
-        the replies: a servo still moving refuses it, a reply broken by noise
-        on the bus (seen on the rig: fb 01 f5 01 72, one bit off) fails it. A
-        servo that is really gone stops the goal through _fault, its position
+    def _move_masses(self, targets, motors=(1, 2, 3, 4)):
+        """Sends the targets as absolute moves. A mass that does not take its
+        target is listed in self.busy and goes on to its last one: a servo still
+        moving refuses it, a reply broken by noise on the bus (seen on the rig:
+        fb 01 f5 01 72, one bit off) fails it. _step sends it again every tick.
+        A servo that is really gone stops the goal through _fault, its position
         reads stop. Caller holds self.lock
 
         Args:
             targets (list): m, mass 1-4
+            motors (iterable): the masses to send to, 1-4
 
         Returns:
             str: the error when the hardware node itself is gone, empty otherwise
         """
         self.busy = []
-        for motor_id, target in enumerate(targets, start=1):
+        for motor_id in list(motors):
+            target = targets[motor_id - 1]
             try:
                 self.hardware.SetMassPosition(hardware_pb2.MassPositionCommand(
                     motor_id=motor_id, position=target, speed=MASS_SPEED, acc=self.acc,
@@ -549,8 +576,7 @@ class AMBControlServicer(amb_control_pb2_grpc.AMBControlServiceServicer):
                           f"setpoint {setpoint} rad, expected within +-{MAX_TILT:.3f}")
         try:
             goal = self.node.start_goal(setpoint, CONTROLLERS[request.controller], request.post_balance,
-                                        zero_masses, home_all, _weights(request), request.mode, request.acc,
-                                        _lqi_weights(request))
+                                        zero_masses, home_all, _weights(request), request.mode, request.acc)
         except GoalRefused as error:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
         except ValueError as error:
