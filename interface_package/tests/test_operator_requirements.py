@@ -47,7 +47,8 @@ class TestPredictiveControl(unittest.TestCase):
         def derivative(t, x):
             roll, pitch = x[:2]
             wx, wy, wz = x[2:]
-            gravity = 9.81 * np.array([-math.sin(pitch), math.sin(roll) * math.cos(pitch), -math.cos(roll) * math.cos(pitch)])
+            # body-frame gravity of LeastSquare.m and the MPC plant of test_zoh_model
+            gravity = 9.81 * np.array([math.sin(pitch), -math.sin(roll) * math.cos(pitch), -math.cos(roll) * math.cos(pitch)])
             acceleration = np.linalg.solve(mb.J, np.cross(26.7 * com, gravity) - np.cross(x[2:], mb.J @ x[2:]))
             return np.r_[wx + math.sin(roll) * math.tan(pitch) * wy + math.cos(roll) * math.tan(pitch) * wz,
                          math.cos(roll) * wy - math.sin(roll) * wz, acceleration]
@@ -59,6 +60,8 @@ class TestPredictiveControl(unittest.TestCase):
                 targets, _ = control.step([0.2] * 4, sample, dt=period)
             np.testing.assert_allclose(control.com_est, com, atol=1e-5)
             self.assertLessEqual(max(abs(targets - 0.2)), 0.002 + 1e-12)
+            # CoM 3 mm below the pivot: all 4 masses move up their rails to raise it
+            self.assertTrue(np.all(targets > 0.2), targets)
             self.assertTrue(np.all((targets >= mb.D_MIN) & (targets <= mb.D_MAX)))
 
 
