@@ -87,7 +87,7 @@ class AMBControlServiceServicer:
 
     def Execute(self, request, context):
         """runs one goal and streams its status at 10 Hz. With a mass under the
-        controller's start minimum (MPC 0.01 m, LQI 0.05 m), all 4 go to 0.20 m
+        start minimum (0.01 m, MPC and LQI), all 4 go to 0.20 m
         first (centering). The stream ends after
         the status that went to AMB_STOP (Stop, a fault), or when a new Execute
         replaces it. Cancelling the stream stops the masses. Refused with

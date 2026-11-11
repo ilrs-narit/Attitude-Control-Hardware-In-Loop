@@ -51,18 +51,8 @@ class AMBWeights(_message.Message):
     d_track_tol: float
     def __init__(self, q: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ..., du_max: _Optional[float] = ..., d_track_tol: _Optional[float] = ...) -> None: ...
 
-class AMBLQIWeights(_message.Message):
-    __slots__ = ("qx", "qi", "r")
-    QX_FIELD_NUMBER: _ClassVar[int]
-    QI_FIELD_NUMBER: _ClassVar[int]
-    R_FIELD_NUMBER: _ClassVar[int]
-    qx: _containers.RepeatedScalarFieldContainer[float]
-    qi: _containers.RepeatedScalarFieldContainer[float]
-    r: float
-    def __init__(self, qx: _Optional[_Iterable[float]] = ..., qi: _Optional[_Iterable[float]] = ..., r: _Optional[float] = ...) -> None: ...
-
 class AMBGoal(_message.Message):
-    __slots__ = ("roll", "pitch", "controller", "post_balance", "weights", "mode", "acc", "lqi_weights")
+    __slots__ = ("roll", "pitch", "controller", "post_balance", "weights", "mode", "acc")
     ROLL_FIELD_NUMBER: _ClassVar[int]
     PITCH_FIELD_NUMBER: _ClassVar[int]
     CONTROLLER_FIELD_NUMBER: _ClassVar[int]
@@ -70,7 +60,6 @@ class AMBGoal(_message.Message):
     WEIGHTS_FIELD_NUMBER: _ClassVar[int]
     MODE_FIELD_NUMBER: _ClassVar[int]
     ACC_FIELD_NUMBER: _ClassVar[int]
-    LQI_WEIGHTS_FIELD_NUMBER: _ClassVar[int]
     roll: float
     pitch: float
     controller: AMBController
@@ -78,8 +67,7 @@ class AMBGoal(_message.Message):
     weights: AMBWeights
     mode: AMBMode
     acc: int
-    lqi_weights: AMBLQIWeights
-    def __init__(self, roll: _Optional[float] = ..., pitch: _Optional[float] = ..., controller: _Optional[_Union[AMBController, str]] = ..., post_balance: _Optional[bool] = ..., weights: _Optional[_Union[AMBWeights, _Mapping]] = ..., mode: _Optional[_Union[AMBMode, str]] = ..., acc: _Optional[int] = ..., lqi_weights: _Optional[_Union[AMBLQIWeights, _Mapping]] = ...) -> None: ...
+    def __init__(self, roll: _Optional[float] = ..., pitch: _Optional[float] = ..., controller: _Optional[_Union[AMBController, str]] = ..., post_balance: _Optional[bool] = ..., weights: _Optional[_Union[AMBWeights, _Mapping]] = ..., mode: _Optional[_Union[AMBMode, str]] = ..., acc: _Optional[int] = ...) -> None: ...
 
 class AMBStatus(_message.Message):
     __slots__ = ("header", "state", "reason", "goal", "cycle", "tracking", "roll_est", "pitch_est", "targets", "centering", "busy", "controller", "zeroing", "homing", "mode", "com_est", "com_identified", "acc")

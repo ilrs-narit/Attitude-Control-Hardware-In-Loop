@@ -30,51 +30,69 @@ BALANCE = amb_control_pb2.AMBGoal()
 
 
 class TestController(unittest.TestCase):
-    def test_lqi_uses_mass_torque_and_the_real_control_period(self):
-        kx, ki, ku = mbc.lqi_gains()
-        self.assertEqual((kx.shape, ki.shape, ku.shape), ((3, 5), (3, 2), (3, 3)))
-        # A constant 1 rad/s must advance roll by the real elapsed seconds.
-        self.assertEqual((mbc.AD_OP @ [0, 0, 1, 0, 0])[0], 3.25)
+    def test_lqi_is_the_dlqr_gain_of_the_mpc_model_at_2_s(self):
+        control = mbc.MassBalanceLQI([0.2] * 4)
+        m = control.model
+        self.assertEqual(m["period"], mbc.PLANT_T_LQI)
+        self.assertEqual(mbc.PLANT_T_LQI, 2.0)  # MainLQI4.m plantT
+        np.testing.assert_array_equal(np.diag(m["q"]), mbc.MPC_WEIGHTS["q"])
+        np.testing.assert_array_equal(np.diag(m["r"]), mbc.LQI_WEIGHTS["r"])
+        self.assertEqual((control.kx.shape, control.ki.shape), ((4, 8), (4, 2)))
+        k = np.zeros((4, 10))
+        k[:, [0, 1, 2, 3, 6, 7, 8, 9]], k[:, 4:6] = control.kx, control.ki
+        self.assertLess(max(abs(np.linalg.eigvals(m["ad"] - m["bd"] @ k))), 1)
 
     def test_bad_weights_are_refused(self):
-        for qx, qi, r in (((1,) * 5, (1, 1), 0.0), ((1,) * 5, (-1, 1), 1.0), ((float("nan"),) * 5, (1, 1), 1.0)):
-            with self.subTest(qx=qx, qi=qi, r=r), self.assertRaises(ValueError):
-                mbc.MassBalanceLQI([0.2] * 4, qx=qx, qi=qi, r=r)
+        for weights in ({"r": (5000, 5000, 5000, 0)}, {"q": (-1,) + (1,) * 9}, {"r": (float("nan"),) * 4},
+                        {"qx": (1,) * 5}):
+            with self.subTest(weights=weights), self.assertRaises(ValueError):
+                mbc.MassBalanceLQI([0.2] * 4, weights)
 
-    def test_roll_gives_a_torque_against_it(self):
+    def test_a_held_roll_ends_in_a_torque_against_it(self):
+        # the model is an undamped stable pendulum, so the first step may brake the
+        # swing back instead (the MPC does too); a roll that stays builds the integral
         control = mbc.MassBalanceLQI([0.2] * 4)
-        targets, tracking = control.step([0.2] * 4, [0.05, 0.0, 0.0, 0.0, 0.0])
-        self.assertTrue(tracking)
+        targets = np.full(4, 0.2)
+        for _ in range(5):
+            targets, tracking = control.step(targets, [0.05, 0.0, 0.0, 0.0, 0.0])
+            self.assertTrue(tracking)
         torque = mbc.ALLOCATION @ (targets - mbc.D0_CENTER)
         self.assertLess(torque[0], 0)
-        self.assertAlmostEqual(torque[1], 0)
+        self.assertLess(abs(torque[1]), 0.05 * abs(torque[0]))
 
-    def test_targets_move_at_most_du_max_per_step(self):
-        control = mbc.MassBalanceLQI([0.2] * 4)
-        last = np.full(4, mbc.D0_CENTER)
+    def test_targets_move_at_most_du_max_per_step_and_keep_the_startup_sum(self):
+        d0 = np.array([0.19, 0.21, 0.205, 0.195])
+        control = mbc.MassBalanceLQI(d0)
+        last = d0
         for _ in range(5):
             targets, _ = control.step(last, [0.2, -0.2, 0.0, 0.0, 0.0])
-            self.assertLessEqual(np.abs(targets - last).max(), mbc.DU_MAX + 1e-12)
+            self.assertLessEqual(np.abs(targets - last).max(), mbc.LQI_WEIGHTS["du_max"] + 1e-12)
+            self.assertAlmostEqual(targets.sum(), d0.sum(), places=9)
             last = targets
 
-    def test_mass_behind_its_target_holds_the_targets(self):
-        control = mbc.MassBalanceLQI([0.2] * 4)
-        first, _ = control.step([0.2] * 4, [0.05, 0.0, 0.0, 0.0, 0.0])
-        behind = list(first)
-        behind[2] -= mbc.D_TRACK_TOL + 0.001
-        held, tracking = control.step(behind, [0.05, 0.0, 0.0, 0.0, 0.0])
-        self.assertFalse(tracking)
-        np.testing.assert_array_equal(held, first)
+    def test_mass_behind_its_target_either_way_holds_the_targets(self):
+        # MainLQI4 holds only for d_meas - d_cmd > tol, a mass short of a target above it ran on
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                control = mbc.MassBalanceLQI([0.2] * 4)
+                first, _ = control.step([0.2] * 4, [0.05, 0.0, 0.0, 0.0, 0.0])
+                integral = control.e_int.copy()
+                behind = list(first)
+                behind[2] += sign * (mbc.D_TRACK_TOL + 0.001)
+                held, tracking = control.step(behind, [0.05, 0.0, 0.0, 0.0, 0.0])
+                self.assertFalse(tracking)
+                np.testing.assert_array_equal(held, first)
+                np.testing.assert_array_equal(control.e_int, integral)
 
     def test_targets_stay_on_the_rail(self):
-        control = mbc.MassBalanceLQI([0.2] * 4, du_max=1.0, d_track_tol=1.0)
+        control = mbc.MassBalanceLQI([0.2] * 4, {"du_max": 1.0, "d_track_tol": 1.0})
         targets, _ = control.step([0.2] * 4, [0.8, 0.8, 0.0, 0.0, 0.0])
         self.assertTrue(np.all((targets >= mbc.D_MIN) & (targets <= mbc.D_MAX)))
 
 
 class AMBNodeTestBase(unittest.TestCase):
     """Hardware node on fake drivers + AMB node + its gRPC server, one
-    controller step per 0.3 s instead of 2 (MPC) or 3.25 (LQI)"""
+    controller step per 0.3 s instead of 0.5 (MPC) or 2 (LQI)"""
 
     def setUp(self):
         self.vn, self.rs, self.rw = FakeVN(), FakeRS(), FakeRW()
@@ -84,7 +102,7 @@ class AMBNodeTestBase(unittest.TestCase):
             patcher = mock.patch.object(hardware_node, name, return_value=fake)
             patcher.start()
             self.addCleanup(patcher.stop)
-        for patcher in (mock.patch("builtins.print"), mock.patch.object(amb_control_node, "PLANT_T", 0.3),
+        for patcher in (mock.patch("builtins.print"), mock.patch.object(amb_control_node, "PLANT_T_LQI", 0.3),
                         mock.patch.object(amb_control_node, "PLANT_T_MPC", 0.3)):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -259,40 +277,60 @@ class TestZeroing(AMBNodeTestBase):
 
 
 class TestGoals(AMBNodeTestBase):
-    def test_lqi_weights_reach_gains_after_centering_and_do_not_change_mpc(self):
-        weights = amb_control_pb2.AMBLQIWeights(qx=[80, 90, 30, 40, 60], qi=[0.7, 0.8], r=250)
-        expected = mbc.lqi_gains(weights.qx, weights.qi, weights.r)
+    def test_normal_mpc_schedule_and_integral_use_elapsed_time(self):
+        self.node.timer.cancel()
+        self.node.timer.thread.join(timeout=1)
+        self.node.start_goal((0, 0))
+        self.node.next_step = 0
+        with mock.patch.object(amb_control_node, 'PLANT_T_MPC', 0.5), \
+                mock.patch.object(amb_control_node, 'time', wraps=time) as clock, \
+                mock.patch.object(self.node, '_fault', return_value=''), \
+                mock.patch.object(self.node, '_keepalive', return_value=''), \
+                mock.patch.object(self.node, '_move_masses', return_value=''), \
+                mock.patch.object(self.node.control, 'step', return_value=([0.2]*4, True)) as step:
+            clock.monotonic.return_value = 100
+            self.node._step()
+            self.assertEqual(self.node.next_step, 100.5)
+            self.assertEqual(step.call_args.kwargs['dt'], 0.5)
+            clock.monotonic.return_value = 100.2
+            self.node._step()
+            self.assertEqual(step.call_count, 1)
+            clock.monotonic.return_value = 100.6
+            self.node._step()
+            self.assertAlmostEqual(step.call_args.kwargs['dt'], 0.6)
+
+    def test_lqi_takes_the_goal_weights_after_centering_and_its_own_defaults_without(self):
+        weights = amb_control_pb2.AMBWeights(q=range(11, 21), r=(4001, 4002, 4003, 4004), du_max=0.003,
+                                             d_track_tol=0.004)
         self.rs.positions[0] = 0.005
         time.sleep(0.1)
-        stream = self.stub.Execute(amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI,
-                                                          lqi_weights=weights), timeout=5.0)
+        stream = self.stub.Execute(amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI, weights=weights),
+                                   timeout=5.0)
         self.until(stream, lambda s: s.cycle >= 1)
-        for actual, wanted in zip((self.node.control.kx, self.node.control.ki, self.node.control.ku), expected):
-            np.testing.assert_allclose(actual, wanted)
+        control = self.node.control
         stream.cancel()
-        stream = self.stub.Execute(BALANCE, timeout=5.0)
-        self.until(stream, lambda s: s.cycle >= 1)
-        np.testing.assert_array_equal(np.diag(self.node.control.model['q']), mbc.MPC_WEIGHTS['q'])
-        stream.cancel()
+        self.assertIsInstance(control, mbc.MassBalanceLQI)
+        np.testing.assert_array_equal(np.diag(control.model["q"]), list(range(11, 21)))
+        np.testing.assert_array_equal(np.diag(control.model["r"]), (4001, 4002, 4003, 4004))
+        self.assertEqual((control.model["du_max"], control.model["d_track_tol"]), (0.003, 0.004))
         stream = self.stub.Execute(amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI), timeout=5.0)
         self.until(stream, lambda s: s.cycle >= 1)
-        for actual, wanted in zip((self.node.control.kx, self.node.control.ki, self.node.control.ku), mbc.lqi_gains()):
-            np.testing.assert_allclose(actual, wanted)
+        np.testing.assert_array_equal(np.diag(self.node.control.model["r"]), mbc.LQI_WEIGHTS["r"])
         stream.cancel()
 
     def test_invalid_lqi_weights_leave_running_goal_and_masses_untouched(self):
         stream = self.stub.Execute(BALANCE, timeout=5.0)
         self.until(stream, lambda s: s.cycle >= 1)
         goal = self.node.goal
-        for weights in (amb_control_pb2.AMBLQIWeights(),
-                        amb_control_pb2.AMBLQIWeights(qx=[1]*4, qi=[1, 1], r=1),
-                        amb_control_pb2.AMBLQIWeights(qx=[1]*5, qi=[-1, 1], r=1),
-                        amb_control_pb2.AMBLQIWeights(qx=[1]*5, qi=[1, 1], r=float('nan'))):
+        for weights in (amb_control_pb2.AMBWeights(),
+                        amb_control_pb2.AMBWeights(q=[1] * 10, r=[1, 1, 1, 0], du_max=0.002, d_track_tol=0.001),
+                        amb_control_pb2.AMBWeights(q=[1] * 10, r=[float('nan')] * 4, du_max=0.002,
+                                                   d_track_tol=0.001)):
             with self.subTest(weights=weights), \
                     mock.patch.object(self.node.hardware, 'MassStop') as stop:
                 reason = self.assert_refused(grpc.StatusCode.INVALID_ARGUMENT,
                                             amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI,
-                                                                    lqi_weights=weights))
+                                                                    weights=weights))
                 self.assertIn('weights', reason)
                 self.assertEqual(self.node.goal, goal)
                 self.assertEqual(self.node.state, amb_control_pb2.AMB_BALANCE)
@@ -332,6 +370,38 @@ class TestGoals(AMBNodeTestBase):
             move.assert_not_called()
             stop.assert_not_called()
         stream.cancel()
+
+    def test_a_busy_servo_is_retried_every_tick_and_holds_the_controller(self):
+        """The rig, 2026-11-10: a servo still moving refuses its new target, the
+        controller planned on top of it and the masses ran 10 mm behind for 10 s"""
+        error = grpc.RpcError()
+        error.code = lambda: grpc.StatusCode.FAILED_PRECONDITION
+        error.details = lambda: "servo 1 still moving"
+        move = self.node.hardware.SetMassPosition
+        refusals = [3]
+
+        def set_position(request, timeout=None):
+            if request.motor_id == 1 and refusals[0]:
+                refusals[0] -= 1
+                raise error
+            return move(request, timeout=timeout)
+
+        with mock.patch.object(self.node.hardware, "SetMassPosition", side_effect=set_position) as sent:
+            stream = self.stub.Execute(BALANCE, timeout=5.0)
+            statuses = []
+            self.until(stream, lambda s: statuses.append(s) or s.cycle >= 2, timeout=4.0)
+            stream.cancel()
+        waiting = [s for s in statuses if list(s.busy) == [1]]
+        self.assertGreaterEqual(len(waiting), 2)
+        # nothing new was planned while mass 1 refused, the targets of step 1 were held
+        self.assertTrue(all(s.cycle == 1 and list(s.targets) == list(waiting[0].targets) for s in waiting))
+        self.assertTrue(all(not s.tracking for s in waiting[1:]))  # the first is the step itself
+        mass_1 = [call.args[0].position for call in sent.call_args_list if call.args[0].motor_id == 1]
+        self.assertEqual(mass_1[:4], [waiting[0].targets[0]] * 4)  # refused 3 times, a tick apart, then taken
+        accepted = next(s for s in statuses if s.cycle == 1 and not s.busy and s.header.seq > waiting[-1].header.seq)
+        second = next(s for s in statuses if s.cycle == 2)
+        # the accepted move gets a whole period (0.3 s here) before the next plan
+        self.assertGreaterEqual(second.header.stamp.ToNanoseconds() - accepted.header.stamp.ToNanoseconds(), 0.25e9)
 
     def test_each_step_moves_the_4_masses_at_the_app_speed(self):
         stream = self.stub.Execute(BALANCE, timeout=5.0)
@@ -378,21 +448,19 @@ class TestGoals(AMBNodeTestBase):
                 self.assertEqual(status.controller, controller)
                 self.assertEqual(len(status.targets), 4)
 
-    def test_lqi_needs_more_room_to_start_than_mpc(self):
-        self.rs.positions[0] = 0.03  # over the MPC 0.01 m, under the LQI 0.05 m
+    def test_lqi_and_mpc_start_from_the_same_minimum(self):
+        self.rs.positions[0] = 0.03  # over the 0.01 m of MainAutoMass.m and MainLQI4.m
         time.sleep(0.1)
-        stream = self.stub.Execute(BALANCE, timeout=5.0)
-        self.assertFalse(next(stream).centering)
-        stream.cancel()
-        time.sleep(0.2)
-        sent = len(self.rs.moves)
-        stream = self.stub.Execute(amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI), timeout=5.0)
-        next(stream)
-        stream.cancel()
-        self.assertEqual(self.rs.moves[sent:sent + 4], [("abs", i, mbc.D0_CENTER, 2880, 64) for i in (1, 2, 3, 4)])
+        for goal in (BALANCE, amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI)):
+            with self.subTest(controller=goal.controller):
+                stream = self.stub.Execute(goal, timeout=5.0)
+                self.assertFalse(next(stream).centering)
+                stream.cancel()
+                time.sleep(0.2)
 
-    def test_positive_roll_moves_masses_1_and_4_out(self):
-        # on the rig masses 1 and 4 out lowered the VN-100 roll, see ROLL_SIGN
+    def test_positive_vn_roll_is_a_negative_model_roll(self):
+        # on the rig masses 1 and 4 out lowered the VN-100 roll, see ROLL_SIGN; a held
+        # negative model roll moves them out (test_a_held_roll_ends_in_a_torque_against_it)
         self.rs.positions = [0.2] * 4
         self.vn.angles = [0.05, 0.0, 0.0]
         self.vn.rates = [0.0, 0.0, 0.0]
@@ -400,10 +468,9 @@ class TestGoals(AMBNodeTestBase):
         stream = self.stub.Execute(amb_control_pb2.AMBGoal(controller=amb_control_pb2.AMB_LQI, roll=0.0),
                                    timeout=5.0)
         status = self.until(stream, lambda s: s.cycle >= 1)
+        model_roll = self.node.control.x_est[0]
         stream.cancel()
-        d1, d2, d3, d4 = status.targets
-        self.assertGreater(d1, d2)
-        self.assertGreater(d4, d3)
+        self.assertAlmostEqual(model_roll, -0.05, places=3)
         self.assertGreater(status.roll_est, 0)  # shown in the attitude stream frame
 
     def test_goal_weights_reach_the_mpc_and_a_goal_without_them_keeps_the_defaults(self):
@@ -486,7 +553,7 @@ class TestGoals(AMBNodeTestBase):
         status = self.stub.Stop(amb_control_pb2.AMBStopRequest(), timeout=2.0)
         self.assertEqual((status.state, status.reason), (amb_control_pb2.AMB_STOP, "Stop command"))
         sent = len(self.rs.moves)
-        time.sleep(0.5)  # more than one LQI step
+        time.sleep(0.5)  # more than one controller step
         self.assertEqual(len(self.rs.moves), sent)
         self.assertEqual(len(self.stops_sent()), 8)  # relative and absolute stop per mass
 

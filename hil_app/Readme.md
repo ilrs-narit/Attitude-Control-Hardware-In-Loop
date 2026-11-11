@@ -28,19 +28,26 @@ This needs a rig node with the `HomeAll` RPC; older nodes refuse it safely.
 order (roll, pitch, x/y rate, roll/pitch integrals, mass offsets 1–4), four
 R_MPC weights on Δd1–4, `du_max` and `d_track_tol`. The model is
 `AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric`. Q/R defaults match its
-example; travel defaults retain the rig calibration (2 mm/step, 1 mm tracking
+example; travel defaults retain the rig calibration (2 mm per 2 s, 1 mm tracking
 tolerance). Inputs show mm; the app sends metres. Values apply at the next
-**Balance**, only for normal MPC; LQI and XY pre-balanced use their own tuning.
+**Balance**, for normal MPC; LQI has its own panel below and XY pre-balanced its own tuning.
 The rig node must support `AMBGoal.weights` for custom tuning to take effect.
 
-**LQI weights** exposes Qx (roll, pitch, x/y/z rate), Qi (roll/pitch integral)
-and scalar R. Qx/Qi must be finite and nonnegative; R must be finite and positive.
-These weights apply only to LQI in xy mode, including its centering phase;
-older clients that omit `AMBGoal.lqi_weights` retain the existing defaults.
+Normal MPC now replans at 0.5 s with ProxSuite. The existing `du_max` input
+and saved profiles still specify travel over 2 s: 2 mm means 1 mm/s, or
+0.5 mm per new target update. XY pre-balanced retains its 2 s period and LQI
+steps every 2 s. Faster replanning does not increase the configured travel rate.
+
+**LQI weights** is the LQI of `hil_app/MainLQI4.m`: the same Q10, four R and
+travel/tracking limits as the MPC panel, sent as `AMBGoal.weights` with an LQI
+goal in xy mode. R is R_LQI on the target offsets from the startup positions;
+its default is 5000, since MainLQI4's R_MPC of 50 oscillated at the rig's travel
+limits in simulation (not yet tried on the rig). The old Qx/Qi/R panel and
+`AMBGoal.lqi_weights` are gone; a saved old LQI profile shows as invalid and
+restores the defaults.
 
 **Save MPC weights** and **Save LQI weights** store separate profiles on this
-device and restore them when the app opens. MPC also saves its travel/tracking
-limits. Save never starts or changes a running goal; **Apply & Start** uses the
+device and restore them when the app opens, travel/tracking limits included. Save never starts or changes a running goal; **Apply & Start** uses the
 current selected controller's inputs. Storage errors are reported, and invalid
 stored profiles restore defaults. Profiles are local to the app, not shared
 between devices; changing inputs after saving marks them as unsaved.

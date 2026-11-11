@@ -24,7 +24,7 @@ class TestModel(unittest.TestCase):
         x = np.zeros(10)
         target = np.array([0.002, -0.002, -0.002, 0.002])
         future = m["ad"] @ x + m["bd"] @ target
-        np.testing.assert_allclose(future[6:], 0.8 * target, atol=1e-12)
+        np.testing.assert_allclose(future[6:], (1 - np.exp(-0.5 / (-2 / np.log(0.2)))) * target, atol=1e-12)
 
     def test_linearization_at_default(self):
         a, e = mb.mpc_linearize([0.2] * 4, 0.0)
@@ -66,15 +66,16 @@ class TestModel(unittest.TestCase):
         m = mb.mpc_model([0.2] * 4)
         np.testing.assert_allclose(np.diag(m["q"]), [100, 100, 50, 50, 5, 5, 5, 5, 5, 5])
         np.testing.assert_allclose(m["r"], 50 * np.eye(4))
-        self.assertEqual(m["n"], 15)
-        self.assertEqual((m["du_max"], m["d_track_tol"]), (0.002, 0.001))
+        self.assertEqual(m["n"], 30)
+        self.assertEqual(m['period'], 0.5)
+        self.assertEqual((m["du_max"], m["d_track_tol"]), (0.0005, 0.001))
 
     def test_each_q_and_r_entry_reaches_its_diagonal_slot(self):
         q, r = tuple(range(11, 21)), (51.0, 52.0, 53.0, 54.0)
         m = mb.mpc_model([0.2] * 4, weights={"q": q, "r": r, "du_max": 0.003, "d_track_tol": 0.004})
         np.testing.assert_array_equal(m["q"], np.diag(q))
         np.testing.assert_array_equal(m["r"], np.diag(r))
-        self.assertEqual((m["du_max"], m["d_track_tol"]), (0.003, 0.004))
+        self.assertEqual((m["du_max"], m["d_track_tol"]), (0.00075, 0.004))
 
 
 class TestBatchAndQP(unittest.TestCase):
@@ -120,8 +121,8 @@ def run(mpc, steps, rates_and_angles):
 class TestLoop(unittest.TestCase):
     def test_closed_loop_converges_with_masses_moving_at_real_speed(self):
         cases = ((mb.MassBalanceMPC([0.2] * 4), mb.PLANT_T_MPC, 3.0, 0.0),
-                 (mb.MassBalanceMPC([0.2] * 4, post_balance=True), mb.PLANT_T_MPC, 0.1, -0.007),
-                 (mb.MassBalanceLQI([0.2] * 4), mb.PLANT_T, 5.0, 0.0))
+                 (mb.MassBalanceMPC([0.2] * 4, post_balance=True), mb.PLANT_T_MPC_PRESET, 0.1, -0.007),
+                 (mb.MassBalanceLQI([0.2] * 4), mb.PLANT_T_LQI, 3.0, 0.0))
         for control, dt, angle, r0z in cases:
             with self.subTest(controller=type(control).__name__, r0z=r0z):
                 d = np.full(4, 0.2)
@@ -136,7 +137,7 @@ class TestLoop(unittest.TestCase):
                     e = np.zeros((5, 4))
                     e[2:4] = np.linalg.solve(jxy, 0.25 * mb.ALLOCATION[:2])
                 tail = []
-                for _ in range(120):
+                for _ in range(max(120, round(240 / dt))):
                     targets, solved = control.step(d, x)
                     self.assertTrue(solved)
                     self.assertLessEqual(np.max(abs(targets - d)), mb.MASS_TRAVEL_SPEED * dt + 1e-7)
@@ -163,7 +164,7 @@ class TestLoop(unittest.TestCase):
         d0 = np.array([0.189, 0.191, 0.191, 0.190])
         control = mb.MassBalanceLQI(d0)
         targets, _ = control.step(d0, [0.01, 0, 0, 0, 0])
-        self.assertLessEqual(np.max(abs(targets - d0)), 0.001 * mb.PLANT_T + 1e-9)
+        self.assertLessEqual(np.max(abs(targets - d0)), 0.001 * mb.PLANT_T_LQI + 1e-9)
 
     def test_both_presets_solve(self):
         for post in (False, True):

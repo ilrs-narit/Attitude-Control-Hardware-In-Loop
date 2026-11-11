@@ -74,23 +74,27 @@ do not have to fight gravity.
 5. Press **Balance**.
 
 Normal MPC now follows the local MATLAB 10-state ZOH reference, using its example
-tuning and the rig's existing speed limits. LQI and **XY pre-balanced** retain
-their previous models because their MATLAB initializers were not supplied.
-The new MPC has passed numerical and simulated checks; it has not been validated
-on the powered rig. See [controller details](../Readme.md#amb-control-node).
+tuning and the rig's existing speed limits. LQI is `hil_app/MainLQI4.m` on the
+same model (R 5000 instead of its 50, which oscillated in simulation). **XY
+pre-balanced** retains its previous model because its MATLAB initializer was not
+supplied. The new MPC and LQI have passed numerical and simulated checks; they
+have not been validated on the powered rig. See [controller details](../Readme.md#amb-control-node).
 
 What happens:
 
-- If a mass is under the start minimum (MPC 0.01 m, LQI 0.05 m), the 4 masses
+- If a mass is under the start minimum (0.01 m), the 4 masses
   first move together to 0.20 m (**centering**, up to 4 minutes, the masses
   move about 1 mm/s).
-- Then the controller takes one step every 2 s (MPC) or 3.25 s (LQI). The
+- Then the controller takes one step every 0.5 s (normal MPC) or 2 s (XY
+  pre-balanced, LQI). The
   status shows the step, the 4 mass targets (dashed in the masses graph) and
   the estimate.
 - **busy** next to a mass means it is still moving and kept its last target.
   **tracking no** means a mass is more than 1 mm behind its target; the
   targets and error integral wait for it. Target travel is limited to about
-  1 mm/s (2 mm per MPC step, 3.25 mm per LQI step).
+  1 mm/s (0.5 mm per normal MPC update, 2 mm per XY pre-balanced or LQI
+  update). `du_max` still specifies travel over the original
+  2 s interval, so saved tuning keeps the same travel rate.
 
 Balancing is slow: give it several minutes. Watch roll and pitch move to the
 magenta setpoint on the attitude indicator.

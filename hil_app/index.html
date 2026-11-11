@@ -130,26 +130,38 @@
               <label>R Δd4 <input id="amb-r-4" type="number" value="50" min="0" step="any" required /></label>
             </div>
             <div class="grid3">
-              <label>du_max (mm) <input id="amb-du-max" type="number" value="2" min="0" step="any" required /></label>
+              <label>du_max (mm / 2 s) <input id="amb-du-max" type="number" value="2" min="0" step="any" required /></label>
               <label>du_to / track tol (mm) <input id="amb-track-tol" type="number" value="1" min="0" step="any" required /></label>
             </div>
-            <div class="muted small">Normal MPC only; applied on the next Balance. Q ≥ 0, R and limits &gt; 0. Travel defaults use the rig calibration.</div>
+            <div class="muted small">Normal MPC replans every 0.5 s. Travel is specified per 2 s; saved values retain the same speed limit. Q ≥ 0, R and limits &gt; 0.</div>
             <button id="save-amb-mpc" class="wide">Save MPC weights</button>
             <div id="amb-mpc-saved" class="muted small" role="status">Not saved on this device</div>
           </fieldset>
           <fieldset id="amb-lqi-weights">
-            <legend>LQI weights · Qx5 / Qi2 / R</legend>
+            <legend>LQI weights · Q10 / R_LQI</legend>
             <div class="grid3">
-              <label>Qx roll <input id="amb-lqi-qx-1" type="number" value="50" min="0" step="any" required /></label>
-              <label>Qx pitch <input id="amb-lqi-qx-2" type="number" value="50" min="0" step="any" required /></label>
-              <label>Qx x rate <input id="amb-lqi-qx-3" type="number" value="25" min="0" step="any" required /></label>
-              <label>Qx y rate <input id="amb-lqi-qx-4" type="number" value="25" min="0" step="any" required /></label>
-              <label>Qx z rate <input id="amb-lqi-qx-5" type="number" value="50" min="0" step="any" required /></label>
-              <label>R torque <input id="amb-lqi-r" type="number" value="400" min="0" step="any" required /></label>
-              <label>Qi ∫roll <input id="amb-lqi-qi-1" type="number" value="0.3" min="0" step="any" required /></label>
-              <label>Qi ∫pitch <input id="amb-lqi-qi-2" type="number" value="0.3" min="0" step="any" required /></label>
+              <label>Q roll <input id="amb-lqi-q-1" type="number" value="100" min="0" step="any" required /></label>
+              <label>Q pitch <input id="amb-lqi-q-2" type="number" value="100" min="0" step="any" required /></label>
+              <label>Q x rate <input id="amb-lqi-q-3" type="number" value="50" min="0" step="any" required /></label>
+              <label>Q y rate <input id="amb-lqi-q-4" type="number" value="50" min="0" step="any" required /></label>
+              <label>Q ∫roll <input id="amb-lqi-q-5" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q ∫pitch <input id="amb-lqi-q-6" type="number" value="5" min="0" step="any" required /></label>
             </div>
-            <div class="muted small">LQI only; applied on the next Balance. Qx and Qi ≥ 0, R &gt; 0.</div>
+            <div class="grid4">
+              <label>Q d1 <input id="amb-lqi-q-7" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q d2 <input id="amb-lqi-q-8" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q d3 <input id="amb-lqi-q-9" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q d4 <input id="amb-lqi-q-10" type="number" value="5" min="0" step="any" required /></label>
+              <label>R d1 <input id="amb-lqi-r-1" type="number" value="5000" min="0" step="any" required /></label>
+              <label>R d2 <input id="amb-lqi-r-2" type="number" value="5000" min="0" step="any" required /></label>
+              <label>R d3 <input id="amb-lqi-r-3" type="number" value="5000" min="0" step="any" required /></label>
+              <label>R d4 <input id="amb-lqi-r-4" type="number" value="5000" min="0" step="any" required /></label>
+            </div>
+            <div class="grid3">
+              <label>du_max (mm / 2 s) <input id="amb-lqi-du-max" type="number" value="2" min="0" step="any" required /></label>
+              <label>track tol (mm) <input id="amb-lqi-track-tol" type="number" value="1" min="0" step="any" required /></label>
+            </div>
+            <div class="muted small">LQI of MainLQI4: the same 10-state model as the MPC, one step per 2 s. R is on the target offsets from the start positions; MainLQI4's R 50 oscillated at these travel limits in simulation, 5000 settled. Q ≥ 0, R and limits &gt; 0.</div>
             <button id="save-amb-lqi" class="wide">Save LQI weights</button>
             <div id="amb-lqi-saved" class="muted small" role="status">Not saved on this device</div>
           </fieldset>
@@ -160,7 +172,7 @@
           </div>
           <button id="amb-home" class="wide">Home all</button>
           <div class="muted small">Stops balancing and sends all four motors to their stored home point.</div>
-          <div class="muted small">a mass near 0: all 4 go to 0.20 m first, then one step per 2 s (MPC) or 3.25 s (LQI)</div>
+          <div class="muted small">A mass near 0: all 4 go to 0.20 m first. MPC: 0.5 s; XY pre-balanced: 2 s; LQI: 2 s per step.</div>
           <dl class="status">
             <dt>State</dt><dd><span class="state" id="amb-state">—</span></dd>
             <dt>Step</dt><dd id="amb-step">—</dd>
