@@ -1,6 +1,7 @@
 import casadi as ca
 import numpy as np
-
+import scipy
+import control as ct
 
 ## === Property ===
 
@@ -93,6 +94,23 @@ print(A_lin)
 print("Linearization B matrix")
 print(B_lin)
 
+# python control lib state space 
+A = np.array(A_lin.full())
+B = np.array(B_lin.full())
+n, m = B.shape
+C = np.eye(n)
+D = np.zeros((n,m))
+c_sys = ct.ss(A, B, C, D)
+
+# === Discretization ===
+dt = 0.1
+d_sys = ct.c2d(c_sys, dt, method='zoh')
+
 # === DARE calculation ===
+
+Q = np.array([10.0, 10.0, 10.0, 10.0, 5.0, 5.0, 5.0, 0.0, 0.0, 0.0, 0.0])
+R = np.array([5.0, 5.0, 5.0, 5.0])
+
+K, _, _ = ct.dlqr(d_sys, Q, R)
 
 # EOF
