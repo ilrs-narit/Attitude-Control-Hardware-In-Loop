@@ -131,6 +131,17 @@ pub struct AmbStatusOut {
     com_est: Vec<f64>,
     com_identified: bool,
     acc: u32,
+    /// m, xyz from the mass positions and the nominal geometry
+    com_nominal: Vec<f64>,
+    /// Z least squares: the batch being collected and the last result
+    z_batch_s: f64,
+    z_samples: u32,
+    z_rank: u32,
+    z_condition: f64,
+    /// deg, roll and pitch max - min over the batch
+    z_tilt_span: Vec<f64>,
+    z_note: String,
+    z_result: String,
 }
 
 impl From<AmbStatus> for AmbStatusOut {
@@ -166,6 +177,14 @@ impl From<AmbStatus> for AmbStatusOut {
             com_est: s.com_est,
             com_identified: s.com_identified,
             acc: s.acc,
+            com_nominal: s.com_nominal,
+            z_batch_s: s.z_batch_s,
+            z_samples: s.z_samples,
+            z_rank: s.z_rank,
+            z_condition: s.z_condition,
+            z_tilt_span: s.z_tilt_span,
+            z_note: s.z_note,
+            z_result: s.z_result,
         }
     }
 }
@@ -336,6 +355,25 @@ mod tests {
         let mut w = weights();
         w.q[0] = 0.0;
         assert!(AmbWeights::try_from(w).is_ok());
+    }
+
+    #[test]
+    fn z_least_squares_state_reaches_the_page() {
+        let status = AmbStatusOut::from(AmbStatus {
+            com_nominal: vec![0.0, 0.0, -0.005],
+            z_batch_s: 37.5,
+            z_samples: 150,
+            z_rank: 3,
+            z_condition: 2.0e4,
+            z_tilt_span: vec![3.2, 1.8],
+            z_note: String::new(),
+            z_result: "CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm".into(),
+            ..Default::default()
+        });
+        assert_eq!((status.z_batch_s, status.z_samples, status.z_rank), (37.5, 150, 3));
+        assert_eq!(status.z_tilt_span, vec![3.2, 1.8]);
+        assert_eq!(status.com_nominal, vec![0.0, 0.0, -0.005]);
+        assert!(status.z_result.starts_with("CoM"));
     }
 
     #[test]

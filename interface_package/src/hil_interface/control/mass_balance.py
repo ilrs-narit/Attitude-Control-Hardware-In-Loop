@@ -72,8 +72,12 @@ class MassBalanceZ:
 
     Integrate the rigid-body equation instead of differentiating noisy rates.
     No correction is issued without an observable finite CoM estimate.
+    For the status: rank, condition and tilt span of the batch so far, note
+    (why it is not growing) and result (what the last batch gave).
     """
     period = 0.25
+    batch_s = 60.0  # s of samples per estimate, LeastSquare.m batchSize * plantT
+    max_condition = 1e6  # an estimate needs the batch condition number under it
 
     def __init__(self, d_start, weights=None):
         self.d_cmd = np.asarray(d_start, float).copy()
@@ -87,7 +91,23 @@ class MassBalanceZ:
         self.com_positions = None
         self.previous = None
         self.batch_elapsed = 0.0
-        self.rows, self.observations = [], []
+        self.rows, self.observations, self.tilts = [], [], []
+        self.rank, self.condition = 0, 0.0  # of the batch so far
+        self.note = ""  # why the batch is not growing now, empty while it collects
+        self.result = ""  # what the last batch gave
+
+    def _restart(self, note):
+        self.rows.clear()
+        self.observations.clear()
+        self.tilts.clear()
+        self.batch_elapsed, self.rank, self.condition, self.note = 0.0, 0, 0.0, note
+
+    def tilt_span(self):
+        """deg, roll and pitch max - min over the batch, () before 2 samples"""
+        if len(self.tilts) < 2:
+            return ()
+        tilts = np.degrees(np.array(self.tilts))
+        return tuple(tilts.max(axis=0) - tilts.min(axis=0))
 
     def step(self, d_meas, rates_and_angles, setpoint=(0, 0), dt=None):
         self.cycle += 1
@@ -96,9 +116,8 @@ class MassBalanceZ:
             raise ValueError('non-finite Z measurement')
         if np.max(abs(np.asarray(d_meas) - self.d_cmd)) > self.d_track_tol:
             self.previous = None
-            self.rows.clear()
-            self.observations.clear()
-            self.batch_elapsed = 0.0
+            self._restart(f"waiting for the masses: one is more than {self.d_track_tol * 1000:.1f} mm "
+                          "from its target")
             return self.d_cmd.copy(), False
         roll, pitch = self.x_est[:2]
         # body-frame gravity of LeastSquare.m (its phi terms) and of the ZOH model
@@ -112,29 +131,42 @@ class MassBalanceZ:
             previous_time, previous_phi, previous_omega = self.previous
             interval = dt if dt is not None else now - previous_time
             if not 0 < interval <= 1.0:
-                self.rows.clear()
-                self.observations.clear()
-                self.batch_elapsed = 0.0
+                self._restart(f"batch restarted: {interval:.2f} s between samples")
             else:
                 self.batch_elapsed += interval
                 self.rows.append((phi + previous_phi) * interval / 2)
                 gyro = np.cross(omega, J @ omega) + np.cross(previous_omega, J @ previous_omega)
                 self.observations.append(J @ (omega - previous_omega) + interval * gyro / 2)
+                self.tilts.append((roll, pitch))
+                singular = np.linalg.svd(np.vstack(self.rows), compute_uv=False)
+                # the rank rule of np.linalg.lstsq(rcond=None)
+                self.rank = int((singular > singular[0] * 3 * len(self.rows) * np.finfo(float).eps).sum())
+                self.condition = float(singular[0] / singular[-1]) if self.rank == 3 else 0.0
+                self.note = ""
         self.previous = (now, phi, omega.copy())
-        if self.batch_elapsed >= 60.0 - 1e-9 and len(self.rows) >= 3:
+        if self.batch_elapsed >= self.batch_s - 1e-9 and len(self.rows) >= 3:
             a, b = np.vstack(self.rows), np.concatenate(self.observations)
             estimate, _, rank, singular = np.linalg.lstsq(a, b, rcond=None)
-            self.rows.clear()
-            self.observations.clear()
-            self.batch_elapsed = 0.0
-            if rank == 3 and singular[0] / singular[-1] < 1e6 and np.all(np.isfinite(estimate)):
+            if rank == 3 and singular[0] / singular[-1] < self.max_condition and np.all(np.isfinite(estimate)):
                 self.com_est = estimate
                 self.com_positions = np.asarray(d_meas, float).copy()
+                com = ", ".join(f"{v * 1000:+.2f}" for v in estimate)
                 if estimate[2] <= 0:
                     shift = np.linalg.pinv(rail_directions().T) @ (-0.04 * estimate) * (M + 4 * MASS) / MASS
                     shift *= min(1.0, self.du_max / max(abs(shift).max(), 1e-12))
                     self.d_cmd = np.clip(self.d_cmd + shift, D_MIN, D_MAX)
                     self.previous = None
+                    self.result = f"CoM {com} mm: masses moved up to {abs(shift).max() * 1000:.2f} mm"
+                else:
+                    self.result = f"CoM {com} mm, z above the pivot: no move (LeastSquare.m moves only for z <= 0)"
+            elif rank < 3:
+                self.result = f"not observable, rank {rank} of 3: swing the platform in roll and pitch"
+            elif not np.all(np.isfinite(estimate)):
+                self.result = "no finite estimate"
+            else:
+                self.result = (f"condition {singular[0] / singular[-1]:.1e} over {self.max_condition:.0e}: "
+                               "swing the platform wider")
+            self._restart("")
         return self.d_cmd.copy(), True
 
 
@@ -368,8 +400,10 @@ def solve_qp(model, x0, ref, u_prev, dmin, dmax, extra=None):
             qp.update(g=f, b=b_eq if len(b_eq) else None,
                       l=lower if len(lower) else None, u=upper if len(lower) else None,
                       l_box=lo, u_box=hi)
-            # A previous solve must exist before requesting a warm start.
-            qp.settings.initial_guess = proxsuite.proxqp.InitialGuess.WARM_START_WITH_PREVIOUS_RESULT
+            # Start from the previous result with fresh proximal parameters. A full warm
+            # start (WARM_START_WITH_PREVIOUS_RESULT) diverged to NaN in the XY pre-balanced
+            # QP near the rail end, 1.5M iterations (~4.7 s) under the node lock.
+            qp.settings.initial_guess = proxsuite.proxqp.InitialGuess.COLD_START_WITH_PREVIOUS_RESULT
         qp.solve()
         x = np.asarray(qp.results.x)
         ok = (qp.results.info.status == proxsuite.proxqp.QPSolverOutput.PROXQP_SOLVED

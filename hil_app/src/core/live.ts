@@ -35,6 +35,17 @@ export type AmbStatus = {
   com_est: Num[];
   com_identified: boolean;
   acc: number;
+  /** m, xyz from the mass positions and the nominal geometry */
+  com_nominal: Num[];
+  /** Z least squares: the 60 s batch being collected and the last result */
+  z_batch_s: number;
+  z_samples: number;
+  z_rank: number;
+  z_condition: number;
+  /** deg, roll and pitch max - min over the batch */
+  z_tilt_span: Num[];
+  z_note: string;
+  z_result: string;
 };
 
 export const live = {

@@ -186,6 +186,10 @@
             <dt>Confirmed Acc</dt><dd id="amb-acc-confirmed">—</dd>
             <dt>Estimated COM m</dt><dd id="amb-com">—</dd>
             <dt>COM source</dt><dd id="amb-com-source">—</dd>
+            <dt>Z batch</dt><dd id="amb-z-batch">—</dd>
+            <dt>Z observability</dt><dd id="amb-z-observability">—</dd>
+            <dt>Z now</dt><dd id="amb-z-note">—</dd>
+            <dt>Z last batch</dt><dd id="amb-z-result">—</dd>
           </dl>
         </div>
         <div class="card">
@@ -213,6 +217,9 @@
         <div class="card"><h2>Body torque commanded, mNm</h2><div class="chart" id="chart-torque"></div></div>
         <div class="card"><h2>Mass position, mm <span class="muted">dashed: AMB target</span></h2><div class="chart" id="chart-masses"></div></div>
         <div class="card"><h2>Motor power, W</h2><div class="chart" id="chart-power"></div></div>
+        <div class="card"><h2>Centre of mass, mm <span class="muted">solid: from the mass positions and the geometry · dashed: Z least-squares estimate · last 5 min</span></h2><div class="chart" id="chart-com"></div></div>
+        <div class="card"><h2>Z least squares: batch collected, s of 60 <span class="muted">one sample per 0.25 s; at 60 s it estimates the CoM and may move the masses; back to 0 while a mass moves or samples stop · Z mode only</span></h2><div class="chart" id="chart-z-batch"></div></div>
+        <div class="card"><h2>Z least squares: tilt span over the batch, deg <span class="muted">roll and pitch max − min; the swing must make the batch rank 3 with condition under 1e6</span></h2><div class="chart" id="chart-z-tilt"></div></div>
         <div class="card">
           <h2>Reaction wheels</h2>
           <table class="numbers">

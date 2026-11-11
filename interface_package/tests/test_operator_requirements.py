@@ -41,6 +41,18 @@ class TestPredictiveControl(unittest.TestCase):
             target, _ = control.step([0.2] * 4, np.zeros(5), dt=0.25)
             np.testing.assert_array_equal(target, [0.2] * 4)
         self.assertIsNone(control.com_est)
+        # level and still: gravity never changes direction, the z axis is not observable
+        self.assertTrue(control.result.startswith("not observable, rank 2"), control.result)
+
+    def test_z_batch_restarts_while_a_mass_moves(self):
+        control = mb.MassBalanceZ([0.2] * 4)
+        for _ in range(5):
+            control.step([0.2] * 4, [0.1, -0.1, 0.01, 0.0, 0.0], dt=0.25)
+        self.assertEqual((len(control.rows), control.batch_elapsed, control.note), (4, 1.0, ""))
+        _, tracking = control.step([0.2, 0.2, 0.2, 0.205], [0.1, -0.1, 0.01, 0.0, 0.0], dt=0.25)
+        self.assertFalse(tracking)
+        self.assertEqual((len(control.rows), control.batch_elapsed, control.rank, control.tilt_span()), (0, 0.0, 0, ()))
+        self.assertTrue(control.note.startswith("waiting for the masses"), control.note)
 
     def test_z_identifies_com_from_independent_rigid_body_trajectory(self):
         com = np.array([-0.0001, 0.0002, -0.003])
@@ -56,8 +68,14 @@ class TestPredictiveControl(unittest.TestCase):
             trajectory = solve_ivp(derivative, (0, 60), [0.2, -0.15, 0.01, -0.01, 0.005],
                                    t_eval=np.linspace(0, 60, round(60 / period) + 1), rtol=1e-10, atol=1e-12).y.T
             control = mb.MassBalanceZ([0.2] * 4)
-            for sample in trajectory:
+            for k, sample in enumerate(trajectory):
                 targets, _ = control.step([0.2] * 4, sample, dt=period)
+                if k == len(trajectory) // 2:  # the batch so far, as the status shows it
+                    self.assertEqual((control.rank, control.note, control.result), (3, "", ""))
+                    self.assertTrue(0 < control.condition < mb.MassBalanceZ.max_condition)
+                    self.assertTrue(all(span > 1 for span in control.tilt_span()), control.tilt_span())
+            self.assertTrue(control.result.startswith("CoM ") and "masses moved" in control.result, control.result)
+            self.assertEqual((len(control.rows), control.batch_elapsed), (0, 0.0))
             np.testing.assert_allclose(control.com_est, com, atol=1e-5)
             self.assertLessEqual(max(abs(targets - 0.2)), 0.002 + 1e-12)
             # CoM 3 mm below the pivot: all 4 masses move up their rails to raise it
@@ -149,6 +167,11 @@ class TestAMBOperatorRPC(AMBNodeTestBase):
         self.assertEqual(status.mode, amb.AMB_Z)
         self.assertIsInstance(self.node.control, mb.MassBalanceZ)
         self.assertFalse(status.com_identified)
+        np.testing.assert_allclose(status.com_nominal, status.com_est)  # nominal until identified
+        status = self.until(stream, lambda status: status.z_samples >= 2)
+        self.assertGreater(status.z_batch_s, 0)
+        self.assertEqual(len(status.z_tilt_span), 2)
+        self.assertEqual(status.z_note, "")
 
 
 if __name__ == '__main__':

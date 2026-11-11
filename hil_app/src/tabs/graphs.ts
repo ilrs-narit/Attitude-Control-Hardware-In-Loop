@@ -1,6 +1,7 @@
 // The Graphs tab: the last 10 s of every stream, sampled from `live` on one
 // 30 Hz clock (like app.py's tick), so the measured and commanded wheel
-// torques line up. All charts keep sampling; only a visible tab draws.
+// torques line up; the CoM and Z least-squares charts keep 5 min at 4 Hz,
+// a Z batch is 60 s. All charts keep sampling; only a visible tab draws.
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { $, deg, fmt, type Num } from "../core/dom";
@@ -9,7 +10,26 @@ import { live, supply } from "../core/live";
 const WINDOW_S = 10;
 const SAMPLE_MS = 33;
 
-type Spec = { id: string; names: string[]; goals: boolean; minSpan: number; digits: number; sample: () => Num[] };
+type Spec = {
+  id: string;
+  names: string[];
+  goals: boolean;
+  minSpan: number;
+  digits: number;
+  sample: () => Num[];
+  /** s shown, WINDOW_S when not set */
+  window?: number;
+  /** s between samples, every clock tick when not set */
+  every?: number;
+  /** the dashed series label, "goal" when not set */
+  dashed?: string;
+  /** a fixed y range instead of fitting the data */
+  fixed?: [number, number];
+};
+
+const LONG_S = 300;
+const zMode = () => live.amb?.mode === "z";
+const three = (a: Num[] | undefined) => [0, 1, 2].map((k) => (a && a.length === 3 ? ms(a[k]) : null));
 
 const ms = (v: Num | undefined) => (v === null || v === undefined ? null : v * 1000);
 const four = (a: Num[] | undefined, f: (v: Num) => Num = (v) => v) => [0, 1, 2, 3].map((k) => (a && a.length === 4 ? f(a[k]) : null));
@@ -61,6 +81,45 @@ const specs: Spec[] = [
     },
   },
   { id: "chart-power", names: ["RW1", "RW2", "RW3", "RW4"], goals: false, minSpan: 1, digits: 2, sample: () => four(live.wheels?.power) },
+  {
+    // solid: from the mass positions and the geometry; dashed: the Z least-squares estimate
+    id: "chart-com",
+    names: ["x", "y", "z"],
+    goals: true,
+    dashed: "LS",
+    minSpan: 2,
+    digits: 2,
+    window: LONG_S,
+    every: 0.25,
+    sample: () => {
+      const a = live.amb;
+      return [...three(a?.com_nominal), ...(a?.com_identified ? three(a.com_est) : nulls(3))];
+    },
+  },
+  {
+    id: "chart-z-batch",
+    names: ["batch"],
+    goals: false,
+    minSpan: 60,
+    digits: 1,
+    window: LONG_S,
+    every: 0.25,
+    fixed: [0, 62],
+    sample: () => [zMode() ? live.amb!.z_batch_s ?? null : null],
+  },
+  {
+    id: "chart-z-tilt",
+    names: ["roll", "pitch"],
+    goals: false,
+    minSpan: 1,
+    digits: 2,
+    window: LONG_S,
+    every: 0.25,
+    sample: () => {
+      const span = zMode() ? live.amb!.z_tilt_span : undefined;
+      return span && span.length === 2 ? span : nulls(2);
+    },
+  },
 ];
 
 type Chart = { spec: Spec; plot: uPlot; t: number[]; series: Num[][] };
@@ -84,7 +143,7 @@ function make(spec: Spec): Chart {
   const series: uPlot.Series[] = [
     { label: "s", class: "time", value: (_: uPlot, v: number | null) => fmt(v, 1) },
     ...spec.names.map((n, k) => line(n, k)),
-    ...(spec.goals ? spec.names.map((n, k) => line(`${n} goal`, k, [6, 4])) : []),
+    ...(spec.goals ? spec.names.map((n, k) => line(`${n} ${spec.dashed ?? "goal"}`, k, [6, 4])) : []),
   ];
   const axis = { stroke: token("--muted"), grid: { stroke: token("--line"), width: 1 }, ticks: { stroke: token("--line") } };
   const plot = new uPlot(
@@ -93,10 +152,11 @@ function make(spec: Spec): Chart {
       height: 160,
       series,
       scales: {
-        x: { time: false, range: [-WINDOW_S, 0] },
+        x: { time: false, range: [-(spec.window ?? WINDOW_S), 0] },
         y: {
           // fits the data, but never spans less than minSpan: sensor noise stays flat
           range: (_u, lo, hi) => {
+            if (spec.fixed) return spec.fixed;
             if (lo === null || hi === null || !Number.isFinite(lo)) return [-spec.minSpan / 2, spec.minSpan / 2];
             const mid = (lo + hi) / 2;
             const half = Math.max(hi - lo, spec.minSpan) * 0.55;
@@ -117,9 +177,10 @@ function make(spec: Spec): Chart {
 function sample() {
   const now = performance.now() / 1000;
   for (const c of charts) {
+    if (c.spec.every && c.t.length && now - c.t[c.t.length - 1] < c.spec.every) continue;
     c.t.push(now);
     c.spec.sample().forEach((v, k) => c.series[k].push(v));
-    while (c.t.length && now - c.t[0] > WINDOW_S) {
+    while (c.t.length && now - c.t[0] > (c.spec.window ?? WINDOW_S)) {
       c.t.shift();
       c.series.forEach((s) => s.shift());
     }
