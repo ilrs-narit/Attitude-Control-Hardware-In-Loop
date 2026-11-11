@@ -252,22 +252,63 @@ class ReactionWheelControl:
             Q_matrix: 6x6 state weight.
             R_matrix: 4x4 wheel torque weight.
             N: horizon length in steps.
-            u_max, u_min: wheel torque limits [Nm], +-0.05 by default.
+            u_max, u_min: wheel torque limits [Nm], +-0.05 by default. One value
+                for all wheels or 4 values, one per wheel. Change them later
+                with MPC_set_input_limits.
         """
         import proxsuite
 
         _, P, Ad, Bd = self.LQR_gain_calculation(Q_matrix, R_matrix)
         H, F = self._condensed_matrices(Ad, Bd, Q_matrix, R_matrix, P, N)
+        u_min, u_max = self._input_limits(u_max, u_min)
 
         # ==== QP Formulation ====
         n = N * self._nu
         self._F = F
+        self._mpc_N = N
         self.QP = proxsuite.proxqp.dense.QP(n, 0, n)    # n variables, 0 equality, n inequality constraints
         self.QP.settings.eps_abs = 1e-9
         self.QP.settings.eps_rel = 1e-9
         self._mpc_bounds = (u_min, u_max)
         self.QP.init(H, np.zeros(n), None, None,          # H, g (set at each step), no A, b
-                     np.eye(n), u_min * np.ones(n), u_max * np.ones(n))   # u_min <= U <= u_max
+                     np.eye(n), np.tile(u_min, N), np.tile(u_max, N))   # u_min <= U <= u_max
+
+    def _input_limits(self, u_max, u_min):
+        """Check the wheel torque limits and expand them to one value per wheel.
+
+        Args:
+            u_max, u_min: one value for all wheels or 4 values, one per wheel [Nm].
+
+        Returns:
+            u_min, u_max: 4 values each.
+        """
+        u_max, u_min = np.asarray(u_max, float), np.asarray(u_min, float)
+        if u_max.shape not in ((), (self._nu,)) or u_min.shape not in ((), (self._nu,)):
+            raise ValueError("input limits must be one value or 4 values, one per wheel")
+        u_max = np.broadcast_to(u_max, (self._nu,)).copy()
+        u_min = np.broadcast_to(u_min, (self._nu,)).copy()
+        if not (np.all(np.isfinite(u_max)) and np.all(np.isfinite(u_min))):
+            raise ValueError("input limits must be finite")
+        if np.any(u_min > u_max):
+            raise ValueError("u_min must not be above u_max")
+        return u_min, u_max
+
+    def MPC_set_input_limits(self, u_max, u_min):
+        """Change the wheel torque limits of the online MPC.
+
+        Only the bounds of the QP change, so it is cheap and can be called at any
+        step. The next MPC_controller call uses the new limits. Call
+        MPC_formulation first.
+
+        Args:
+            u_max, u_min: wheel torque limits [Nm]. One value for all wheels or
+                4 values, one per wheel.
+        """
+        if not hasattr(self, 'QP'):
+            raise ValueError("call MPC_formulation before MPC_set_input_limits")
+        u_min, u_max = self._input_limits(u_max, u_min)
+        self.QP.update(l=np.tile(u_min, self._mpc_N), u=np.tile(u_max, self._mpc_N))
+        self._mpc_bounds = (u_min, u_max)
 
     def exMPC_formulation(self, Q_matrix, R_matrix, state_max=[], N=3, u_max=0.05, u_min=-0.05):
         """Solve the explicit MPC offline with pdaqp.
