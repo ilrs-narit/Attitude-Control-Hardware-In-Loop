@@ -165,6 +165,23 @@
             <button id="save-amb-lqi" class="wide">Save LQI weights</button>
             <div id="amb-lqi-saved" class="muted small" role="status">Not saved on this device</div>
           </fieldset>
+          <fieldset id="amb-z-settings">
+            <legend>Z least squares · Kr / batch / sample</legend>
+            <div class="grid3">
+              <label>Kr x <input id="amb-z-kr-1" type="number" value="0.04" min="0" max="1" step="any" required /></label>
+              <label>Kr y <input id="amb-z-kr-2" type="number" value="0.04" min="0" max="1" step="any" required /></label>
+              <label>Kr z <input id="amb-z-kr-3" type="number" value="0.04" min="0" max="1" step="any" required /></label>
+              <label>Batch (s) <input id="amb-z-batch-s" type="number" value="60" min="5" max="600" step="any" required /></label>
+              <label>Sample period (s) <input id="amb-z-period-s" type="number" value="0.25" min="0.1" max="1" step="any" required /></label>
+            </div>
+            <div class="grid3">
+              <label>Max move / batch (mm) <input id="amb-z-du-max" type="number" value="2" min="0" step="any" required /></label>
+              <label>Track tol (mm) <input id="amb-z-track-tol" type="number" value="1" min="0" step="any" required /></label>
+            </div>
+            <div class="muted small">Z only; applied on the next Apply &amp; Start. Kr: the share of the estimated CoM offset moved back each batch, 0–1. LeastSquare.m: Kr 0.04, batch 60 s, sample 0.25 s. The node steps every 0.1 s, so the sample period is 0.1–1 s and lands on a multiple of 0.1 s.</div>
+            <button id="save-amb-z" class="wide">Save Z settings</button>
+            <div id="amb-z-saved" class="muted small" role="status">Not saved on this device</div>
+          </fieldset>
           <div class="muted small">Save keeps each controller's weights on this device and restores them when the app opens. Save does not start balancing.</div>
           <div class="row">
             <button id="balance" class="primary grow">Apply & Start</button>
@@ -187,6 +204,7 @@
             <dt>Estimated COM m</dt><dd id="amb-com">—</dd>
             <dt>COM source</dt><dd id="amb-com-source">—</dd>
             <dt>Z batch</dt><dd id="amb-z-batch">—</dd>
+            <dt>Z settings</dt><dd id="amb-z-confirmed">—</dd>
             <dt>Z observability</dt><dd id="amb-z-observability">—</dd>
             <dt>Z now</dt><dd id="amb-z-note">—</dd>
             <dt>Z last batch</dt><dd id="amb-z-result">—</dd>
@@ -218,7 +236,7 @@
         <div class="card"><h2>Mass position, mm <span class="muted">dashed: AMB target</span></h2><div class="chart" id="chart-masses"></div></div>
         <div class="card"><h2>Motor power, W</h2><div class="chart" id="chart-power"></div></div>
         <div class="card"><h2>Centre of mass, mm <span class="muted">solid: from the mass positions and the geometry · dashed: Z least-squares estimate · last 5 min</span></h2><div class="chart" id="chart-com"></div></div>
-        <div class="card"><h2>Z least squares: batch collected, s of 60 <span class="muted">one sample per 0.25 s; at 60 s it estimates the CoM and may move the masses; back to 0 while a mass moves or samples stop · Z mode only</span></h2><div class="chart" id="chart-z-batch"></div></div>
+        <div class="card"><h2>Z least squares: batch collected, s <span class="muted">one sample per sample period; at the batch length (60 s default) it estimates the CoM and may move the masses; back to 0 while a mass moves or samples stop · Z mode only</span></h2><div class="chart" id="chart-z-batch"></div></div>
         <div class="card"><h2>Z least squares: tilt span over the batch, deg <span class="muted">roll and pitch max − min; the swing must make the batch rank 3 with condition under 1e6</span></h2><div class="chart" id="chart-z-tilt"></div></div>
         <div class="card">
           <h2>Reaction wheels</h2>

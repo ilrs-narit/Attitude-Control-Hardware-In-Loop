@@ -48,6 +48,12 @@ limits in simulation (not yet tried on the rig). The old Qx/Qi/R panel and
 `AMBGoal.lqi_weights` are gone; a saved old LQI profile shows as invalid and
 restores the defaults.
 
+**Z least squares** (enabled in z mode) sends `AMBGoal.z`: Kr x/y/z (the share
+of the estimated CoM offset moved back each batch, 0.04), the batch length
+(60 s), the sample period (0.25 s, 0.1–1 s), the most a mass moves per batch
+(2 mm) and the tracking tolerance (1 mm). **Save Z settings** keeps them like
+the weights.
+
 **Save MPC weights** and **Save LQI weights** store separate profiles on this
 device and restore them when the app opens, travel/tracking limits included. Save never starts or changes a running goal; **Apply & Start** uses the
 current selected controller's inputs. Storage errors are reported, and invalid

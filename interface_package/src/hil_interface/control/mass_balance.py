@@ -67,24 +67,51 @@ def center_of_mass(positions):
     return (M * R0 + MASS * masses.sum(axis=0)) / (M + 4 * MASS)
 
 
+# Z least squares settings, LeastSquare.m defaults except the travel and tracking limits
+Z_SETTINGS = {
+    "kr": (0.04, 0.04, 0.04),  # x y z share of the estimated CoM offset moved back per batch (Kr)
+    "batch_s": 60.0,  # s of samples per estimate (batchSize * plantT)
+    "period_s": 0.25,  # s between samples (plantT)
+    "du_max": 0.002,  # m, the most a mass moves per batch
+    "d_track_tol": D_TRACK_TOL,  # m, a mass this far from its target restarts the batch
+}
+Z_PERIOD_RANGE = (0.1, 1.0)  # s, the AMB node steps on a 0.1 s tick
+Z_BATCH_RANGE = (5.0, 600.0)  # s
+
+
 class MassBalanceZ:
-    """60 s batches of gravity-torque least squares, following LeastSquare.m.
+    """Batches of gravity-torque least squares, following LeastSquare.m.
 
     Integrate the rigid-body equation instead of differentiating noisy rates.
     No correction is issued without an observable finite CoM estimate.
     For the status: rank, condition and tilt span of the batch so far, note
     (why it is not growing) and result (what the last batch gave).
     """
-    period = 0.25
-    batch_s = 60.0  # s of samples per estimate, LeastSquare.m batchSize * plantT
     max_condition = 1e6  # an estimate needs the batch condition number under it
 
-    def __init__(self, d_start, weights=None):
+    def __init__(self, d_start, settings=None):
+        """
+        Args:
+            d_start (list): the 4 mass positions now (m)
+            settings (dict, optional): keys of Z_SETTINGS, missing ones take the default
+
+        Raises:
+            ValueError: an unknown key or a value out of its range
+        """
+        s = {**Z_SETTINGS, **(settings or {})}
+        kr = np.asarray(s["kr"], float) if set(s) == set(Z_SETTINGS) else np.zeros(0)
+        values = [s.get(k, math.nan) for k in ("batch_s", "period_s", "du_max", "d_track_tol")]
+        if (kr.shape != (3,) or not all(math.isfinite(v) for v in [*kr, *values])
+                or not np.all((kr > 0) & (kr <= 1))
+                or not Z_BATCH_RANGE[0] <= values[0] <= Z_BATCH_RANGE[1]
+                or not Z_PERIOD_RANGE[0] <= values[1] <= Z_PERIOD_RANGE[1]
+                or not (values[2] > 0 and values[3] > 0)):
+            raise ValueError(f"Z settings {settings}: expected keys {sorted(Z_SETTINGS)}, 3 kr in (0, 1], "
+                             f"batch_s {Z_BATCH_RANGE[0]:g}-{Z_BATCH_RANGE[1]:g} s, period_s "
+                             f"{Z_PERIOD_RANGE[0]:g}-{Z_PERIOD_RANGE[1]:g} s, du_max and d_track_tol above 0")
+        self.kr = kr
+        self.batch_s, self.period, self.du_max, self.d_track_tol = values
         self.d_cmd = np.asarray(d_start, float).copy()
-        self.du_max = (weights or {}).get('du_max', 0.002)
-        self.d_track_tol = (weights or {}).get('d_track_tol', D_TRACK_TOL)
-        if not all(math.isfinite(v) and v > 0 for v in (self.du_max, self.d_track_tol)):
-            raise ValueError('Z travel and tracking limits must be finite and above zero')
         self.cycle = 0
         self.x_est = np.zeros(5)
         self.com_est = None
@@ -130,7 +157,7 @@ class MassBalanceZ:
         if self.previous is not None:
             previous_time, previous_phi, previous_omega = self.previous
             interval = dt if dt is not None else now - previous_time
-            if not 0 < interval <= 1.0:
+            if not 0 < interval <= max(1.0, 2 * self.period):
                 self._restart(f"batch restarted: {interval:.2f} s between samples")
             else:
                 self.batch_elapsed += interval
@@ -152,7 +179,7 @@ class MassBalanceZ:
                 self.com_positions = np.asarray(d_meas, float).copy()
                 com = ", ".join(f"{v * 1000:+.2f}" for v in estimate)
                 if estimate[2] <= 0:
-                    shift = np.linalg.pinv(rail_directions().T) @ (-0.04 * estimate) * (M + 4 * MASS) / MASS
+                    shift = np.linalg.pinv(rail_directions().T) @ (-self.kr * estimate) * (M + 4 * MASS) / MASS
                     shift *= min(1.0, self.du_max / max(abs(shift).max(), 1e-12))
                     self.d_cmd = np.clip(self.d_cmd + shift, D_MIN, D_MAX)
                     self.previous = None

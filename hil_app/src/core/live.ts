@@ -46,6 +46,10 @@ export type AmbStatus = {
   z_tilt_span: Num[];
   z_note: string;
   z_result: string;
+  /** s per batch, s between samples and x y z Kr of the goal */
+  z_batch_target_s: number;
+  z_period_s: number;
+  z_kr: Num[];
 };
 
 export const live = {

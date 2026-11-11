@@ -49,6 +49,7 @@ from ..control.mass_balance import (
     MassBalanceLQI,
     MassBalanceMPC,
     MassBalanceZ,
+    Z_SETTINGS,
     center_of_mass,
 )
 from ..common import SERVER_OPTIONS, Timer, Topic, serve
@@ -101,17 +102,26 @@ def _positions(msg):
     return [msg.dist_one, msg.dist_two, msg.dist_three, msg.dist_four]
 
 
-def _controller(kind, d_now, post_balance, weights, mode=amb_control_pb2.AMB_XY):
+def _controller(kind, d_now, post_balance, weights, mode=amb_control_pb2.AMB_XY, z_settings=None):
     """Build the selected controller with the goal's weights; the XY preset keeps its defaults.
 
     Raises:
         ValueError: unusable weights
     """
     if mode == amb_control_pb2.AMB_Z:
-        return MassBalanceZ(d_now, weights)
+        return MassBalanceZ(d_now, z_settings)
     if kind == "mpc":
         return MassBalanceMPC(d_now, post_balance=post_balance, weights=weights)
     return MassBalanceLQI(d_now, weights)
+
+
+def _z_settings(goal):
+    """The Z settings of an AMBGoal as a dict for MassBalanceZ, None when not set"""
+    if not goal.HasField("z"):
+        return None
+    z = goal.z
+    return {"kr": tuple(z.kr), "batch_s": z.batch_s, "period_s": z.period_s, "du_max": z.du_max,
+            "d_track_tol": z.d_track_tol}
 
 
 def _weights(goal):
@@ -145,6 +155,7 @@ class AMBControlNode:
         self.kind = "mpc"  # controller of the goal, a CONTROLLERS value
         self.post_balance = False  # MPC model preset
         self.weights = None  # weights of the goal, None for the controller's defaults
+        self.z_settings = None  # Z settings of the goal, None for Z_SETTINGS
         self.mode = amb_control_pb2.AMB_XY
         self.acc = MASS_ACC
         self.control = None  # MassBalanceMPC or MassBalanceLQI of the goal, None while centering
@@ -202,7 +213,7 @@ class AMBControlNode:
     # ---- goals, from the gRPC workers ----
 
     def start_goal(self, setpoint, kind="mpc", post_balance=False, zero_masses=False, home_all=False, weights=None,
-                   mode=amb_control_pb2.AMB_XY, acc=0):
+                   mode=amb_control_pb2.AMB_XY, acc=0, z_settings=None):
         """Starts a Balance goal with a new controller, it replaces the one running.
         With a mass under START_MIN_D, all 4 go to D0_CENTER first
 
@@ -215,6 +226,7 @@ class AMBControlNode:
             weights (dict, optional): normal MPC or LQI, keys of MPC_WEIGHTS, None for
                 the controller's defaults (MPC_WEIGHTS, LQI_WEIGHTS)
             acc (int): 1-255, 0 keeps the legacy acceleration 64
+            z_settings (dict, optional): Z mode, keys of Z_SETTINGS, None for the defaults
 
         Returns:
             int: the goal id, for end_goal and to match the statuses
@@ -235,7 +247,7 @@ class AMBControlNode:
             # built before anything changes, so bad weights leave the running goal
             # alone. A centering goal builds it again where the masses arrive
             control = None if zero_masses else _controller(
-                kind, [D0_CENTER] * 4 if centering else d_now, post_balance, weights, mode)
+                kind, [D0_CENTER] * 4 if centering else d_now, post_balance, weights, mode, z_settings)
             if zero_masses:
                 self._stop("moving masses to zero")
                 if "MassStop failed" in self.reason:
@@ -245,6 +257,7 @@ class AMBControlNode:
                 self._stop(error)
                 raise GoalRefused(error)
             self.kind, self.post_balance, self.weights = kind, post_balance, weights
+            self.z_settings = z_settings
             self.mode = mode
             self.acc = acc or MASS_ACC
             self.control = None
@@ -262,9 +275,10 @@ class AMBControlNode:
                 self.control = control
             self.goal += 1
             if not zero_masses:  # what the operator sent, to read a run back from the journal
+                z_text = f", z settings {z_settings or 'default'}" if mode == amb_control_pb2.AMB_Z else ""
                 print(f"goal {self.goal} start: {kind} {amb_control_pb2.AMBMode.Name(mode)}"
                       f"{' XY pre-balanced' if post_balance else ''}, acc {self.acc}, setpoint deg "
-                      f"{[round(math.degrees(a), 2) for a in setpoint]}, weights {weights or 'default'}",
+                      f"{[round(math.degrees(a), 2) for a in setpoint]}, weights {weights or 'default'}{z_text}",
                       flush=True)
             self.state, self.setpoint = BALANCE, setpoint
             self.next_step = time.monotonic()  # the first step on the next tick
@@ -352,6 +366,9 @@ class AMBControlNode:
             z_tilt_span=z.tilt_span() if z else (),
             z_note=z.note if z else "",
             z_result=z.result if z else "",
+            z_batch_target_s=z.batch_s if z else 0.0,
+            z_period_s=z.period if z else 0.0,
+            z_kr=z.kr if z is not None else (),
         )
         status.header.stamp.FromNanoseconds(time.time_ns())
         status.header.seq = self.seq
@@ -397,7 +414,8 @@ class AMBControlNode:
             return
         if self.control is None:  # centering
             if max(abs(d - D0_CENTER) for d in d_now) <= CENTER_TOL:
-                self.control = _controller(self.kind, d_now, self.post_balance, self.weights, self.mode)
+                self.control = _controller(self.kind, d_now, self.post_balance, self.weights, self.mode,
+                                           self.z_settings)
                 self.next_step = now
                 self.busy = []  # the centering targets are reached, nothing to retry
             elif now > self.center_deadline:
@@ -442,7 +460,7 @@ class AMBControlNode:
     def _period(self):
         """s between the controller steps of the goal"""
         if self.mode == amb_control_pb2.AMB_Z:
-            return MassBalanceZ.period
+            return self.control.period if isinstance(self.control, MassBalanceZ) else Z_SETTINGS["period_s"]
         if self.kind == "mpc":
             return PLANT_T_MPC_PRESET if self.post_balance else PLANT_T_MPC
         return PLANT_T_LQI
@@ -586,7 +604,8 @@ class AMBControlServicer(amb_control_pb2_grpc.AMBControlServiceServicer):
                           f"setpoint {setpoint} rad, expected within +-{MAX_TILT:.3f}")
         try:
             goal = self.node.start_goal(setpoint, CONTROLLERS[request.controller], request.post_balance,
-                                        zero_masses, home_all, _weights(request), request.mode, request.acc)
+                                        zero_masses, home_all, _weights(request), request.mode, request.acc,
+                                        _z_settings(request))
         except GoalRefused as error:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
         except ValueError as error:

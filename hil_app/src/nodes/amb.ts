@@ -33,8 +33,24 @@ function weightsOf(prefix: string, name: string) {
 const mpcWeights = () => weightsOf("amb-", "MPC");
 const lqiWeights = () => weightsOf("amb-lqi-", "LQI");
 
-function savedWeights(kind: "mpc" | "lqi", read: () => unknown) {
-  const fieldset = $(kind === "mpc" ? "amb-weights" : "amb-lqi-weights");
+// Z least squares (LeastSquare.m): Kr x y z, batch and sample period s, limits mm on the page
+function zSettings() {
+  const kr = [1, 2, 3].map((k) => num(`amb-z-kr-${k}`));
+  const batch_s = num("amb-z-batch-s");
+  const period_s = num("amb-z-period-s");
+  const du_max = num("amb-z-du-max") / 1000;
+  const d_track_tol = num("amb-z-track-tol") / 1000;
+  if (!kr.every((v) => Number.isFinite(v) && v > 0 && v <= 1) || !(batch_s >= 5 && batch_s <= 600) ||
+      !(period_s >= 0.1 && period_s <= 1) || ![du_max, d_track_tol].every((v) => Number.isFinite(v) && v > 0)) {
+    throw new Error("Z settings: Kr in (0, 1], batch 5–600 s, sample period 0.1–1 s, limits above 0");
+  }
+  return { kr, batch_s, period_s, du_max, d_track_tol };
+}
+
+const FIELDSETS = { mpc: "amb-weights", lqi: "amb-lqi-weights", z: "amb-z-settings" };
+
+function savedWeights(kind: "mpc" | "lqi" | "z", read: () => unknown) {
+  const fieldset = $(FIELDSETS[kind]);
   const fields = Array.from(fieldset.querySelectorAll<HTMLInputElement>("input"));
   const status = $(`amb-${kind}-saved`);
   const key = `amb-${kind}-weights`;
@@ -79,10 +95,11 @@ async function balance() {
   const postBalance = ctrl === "mpc" && $<HTMLInputElement>("amb-post").checked;
   try {
     const weights = mode !== "xy" || postBalance ? undefined : ctrl === "lqi" ? lqiWeights() : mpcWeights();
+    const z = mode === "z" ? zSettings() : undefined;
     await prepareAutomatic();
     live.ambRequested = "BALANCE";
     document.querySelectorAll<HTMLInputElement>('input[name="amb-run"]').forEach((r) => (r.checked = r.value === "BALANCE"));
-    await ambGoal.start({ goal: { roll: rad(sp[0]), pitch: rad(sp[1]), controller: ctrl, post_balance: postBalance, weights, mode, acc } });
+    await ambGoal.start({ goal: { roll: rad(sp[0]), pitch: rad(sp[1]), controller: ctrl, post_balance: postBalance, weights, z, mode, acc } });
     live.ambGoal = mode === "z" ? null : sp as [number, number];
     say(`AMB Balance sent, ${ctrl.toUpperCase()}`);
   } catch (e) {
@@ -126,7 +143,10 @@ export function showAmb() {
   $("amb-com-source").textContent = s.com_identified ? "Least Square estimate" : "Nominal geometry; Z waits for an observable 60 s batch";
   const z = s.mode === "z" && s.state !== "STOP";
   const span = s.z_tilt_span?.length === 2 ? ` · tilt span ${fmt(s.z_tilt_span[0], 2)}° / ${fmt(s.z_tilt_span[1], 2)}°` : "";
-  $("amb-z-batch").textContent = z ? `${fmt(s.z_batch_s ?? 0, 1)} of 60 s · ${s.z_samples ?? 0} samples` : "—";
+  $("amb-z-batch").textContent = z
+    ? `${fmt(s.z_batch_s ?? 0, 1)} of ${fmt(s.z_batch_target_s || 60, 0)} s · ${s.z_samples ?? 0} samples, one per ${fmt(s.z_period_s || 0.25, 2)} s`
+    : "—";
+  $("amb-z-confirmed").textContent = z && s.z_kr?.length === 3 ? `Kr ${s.z_kr.map((v) => fmt(v, 3)).join(" / ")}` : "—";
   $("amb-z-observability").textContent = !z ? "—" : s.z_rank === 3
     ? `rank 3 · condition ${(s.z_condition ?? 0).toExponential(1)} (needs < 1e6)${span}`
     : `rank ${s.z_rank ?? 0} of 3: swing in roll and pitch${span}`;
@@ -148,6 +168,7 @@ export function showAmb() {
 export function setupAmb() {
   savedWeights("mpc", mpcWeights);
   savedWeights("lqi", lqiWeights);
+  savedWeights("z", zSettings);
   $("balance").onclick = balance;
   $("amb-stop").onclick = ambStop;
   $("amb-home").onclick = homeAll;
@@ -167,6 +188,7 @@ export function setupAmb() {
     post.disabled = z || controller() === "lqi";
     $<HTMLFieldSetElement>("amb-weights").disabled = z || post.disabled || post.checked;
     $<HTMLFieldSetElement>("amb-lqi-weights").disabled = z || controller() !== "lqi";
+    $<HTMLFieldSetElement>("amb-z-settings").disabled = !z;
     for (const id of ["amb-roll", "amb-pitch", "amb-use"]) $<HTMLInputElement>(id).disabled = z;
     document.querySelectorAll<HTMLInputElement>('input[name="amb-ctrl"]').forEach((r) => (r.disabled = z));
   };
