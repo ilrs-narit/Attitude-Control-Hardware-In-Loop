@@ -370,8 +370,10 @@ and LQI; the XY pre-balanced MPC retains its previous model:
   is sampled at 0.5 s; physical actuator lag remains 1.243 s (the reference's
   pole 0.2 at 2 s), rather than changing when the sampling period changes.
   States, previous commands and rail bounds use offsets from the fixed startup
-  snapshot; commands sent to hardware remain absolute metres. Terminal cost
-  comes from SciPy DARE and the prediction horizon is 30 steps (15 s). Physical constants match
+  snapshot; commands sent to hardware remain absolute metres. ZOH discretization
+  (`control.c2d`) and the terminal cost (`control.dlqr`, scipy method, the same call
+  that gives the LQI gain) come from python-control, as in `reaction_wheel.py`; the
+  prediction horizon is 30 steps (15 s). Physical constants match
   the numerical reference (platform 25.7 kg, masses 0.25 kg, full XY inertia,
   R0 z = -0.005 m). **XY pre-balanced** retains the previous 11-state, five-step
   preset because the supplied folder does not contain `ModelInit_PostBalance.m`.

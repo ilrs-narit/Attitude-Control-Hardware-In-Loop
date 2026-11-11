@@ -13,11 +13,10 @@ on or home), the masses work between D_MIN and D_MAX around D0_CENTER.
 import math
 import time
 
+import control as ct
 import numpy as np
 import proxsuite
-from scipy.linalg import solve_discrete_are
 from scipy.optimize import brentq
-from scipy.signal import cont2discrete
 
 D_MIN = 0.001  # m, rail limits the controller keeps the masses in
 D_MAX = 0.495
@@ -174,16 +173,18 @@ def zoh_model(d_op, weights=None, period=None):
     bc[6:, :4] = np.eye(4) / tau
     bc[4:6, 4:6] = -np.eye(2)
     bc[2:4, 6] = np.linalg.solve(J[:2, :2], np.cross(moment, GRAVITY)[:2])
-    ad, inputs, _, _, _ = cont2discrete((ac, bc, np.eye(10), np.zeros((10, 7))), period)
+    plant = ct.c2d(ct.ss(ac, bc, np.eye(10), np.zeros((10, 7))), period, "zoh")
+    ad, inputs = plant.A, plant.B
     bd, gd, bias = inputs[:, :4], inputs[:, 4:6], inputs[:, 6]
     q, r = np.diag(q), np.diag(r)
     try:
-        pf = solve_discrete_are(ad, bd, q, r)
+        # the LQI gain and the MPC terminal cost; scipy also where slycot is installed (the rig)
+        k, pf, _ = ct.dlqr(ad, bd, q, r, method="scipy")
     except (ValueError, np.linalg.LinAlgError) as error:
         raise ValueError(f"weights {weights}: no terminal cost, {error}") from error
-    if not np.all(np.isfinite(pf)):
+    if not (np.all(np.isfinite(pf)) and np.all(np.isfinite(k))):
         raise ValueError(f"weights {weights}: no finite terminal cost")
-    return dict(ad=ad, bd=bd, gd=gd, q=q, r=r, pf=(pf + pf.T) / 2,
+    return dict(ad=ad, bd=bd, gd=gd, q=q, r=r, pf=(pf + pf.T) / 2, k=k,
                 n=N_MPC, du_max=w["du_max"] * period / MPC_REFERENCE_PERIOD,
                 d_track_tol=w["d_track_tol"], d_op=d_op.copy(), period=period, bias=bias)
 
@@ -262,7 +263,8 @@ def mpc_model(d_op, post_balance=False, weights=None, period=None):
             default, ignored by the post balance preset
 
     Returns:
-        dict: ad, bd, gd, q, r, pf, n, du_max, d_track_tol, d_op
+        dict: ad, bd, gd, q, r, pf, n, du_max, d_track_tol, d_op; the normal
+            model also k, the dlqr gain of the LQI
 
     Raises:
         ValueError: unusable weights
@@ -278,7 +280,8 @@ def mpc_model(d_op, post_balance=False, weights=None, period=None):
     bc = np.zeros((11, 6))  # 4 mass velocities, 2 attitude references
     bc[range(7, 11), range(4)] = 1.0
     bc[5, 4] = bc[6, 5] = -1.0
-    ad, inputs, _, _, _ = cont2discrete((ac, bc, np.eye(11), np.zeros((11, 6))), PLANT_T_MPC_PRESET)
+    plant = ct.c2d(ct.ss(ac, bc, np.eye(11), np.zeros((11, 6))), PLANT_T_MPC_PRESET, "zoh")
+    ad, inputs = plant.A.copy(), plant.B
     bd, gd = inputs[:, :4] / PLANT_T_MPC_PRESET, inputs[:, 4:]
     ad[:, 7:] -= bd
     q = np.diag([100.0, 100.0, 50.0, 50.0, 25.0, 0.3, 0.3, 15.0, 15.0, 15.0, 15.0])
@@ -512,10 +515,7 @@ class MassBalanceLQI(MassBalanceMPC):
             ValueError: bad weights
         """
         super().__init__(d_start, weights={**LQI_WEIGHTS, **(weights or {})}, period=PLANT_T_LQI)
-        m = self.model
-        k = np.linalg.solve(m["r"] + m["bd"].T @ m["pf"] @ m["bd"], m["bd"].T @ m["pf"] @ m["ad"])
-        if not np.all(np.isfinite(k)):
-            raise ValueError(f"weights {weights}: no finite LQI gain")
+        k = self.model["k"]
         self.kx, self.ki = k[:, [0, 1, 2, 3, 6, 7, 8, 9]], k[:, 4:6]
 
     def _solve(self, d_meas, setpoint):
