@@ -393,11 +393,14 @@ and LQI; the XY pre-balanced MPC retains its previous model:
   faster than the masses (10 mm per 2 s at 1 mm/s) limit-cycles at 9-15 deg
   (the MPC drifts too, 4-6 deg). Not tried on the rig yet.
 - **Z** (`MassBalanceZ`, `AutoMassBalancing/LeastSquare.m`, goal mode `AMB_Z`):
-  one sample of attitude and rates per 0.25 s; each 60 s batch solves the
+  one sample of attitude and rates per sample period; each batch solves the
   gravity-torque least squares for the CoM (x, y, z) and, when it is observable
   (rank 3, condition under 1e6) with z <= 0, moves the masses to shift the CoM
-  back by Kr = 0.04 of it, at most `du_max` per mass. A moving mass or a sample
-  gap restarts the batch. `AMBStatus` carries the batch so far (`z_batch_s`,
+  back by Kr of it, at most `du_max` per mass. A moving mass or a sample gap
+  restarts the batch. `AMBGoal.z` (`AMBZSettings`) sets Kr x y z (0.04), the
+  batch (60 s, 5-600), the sample period (0.25 s, 0.1-1: the node steps on a
+  0.1 s tick, so 0.25 s lands on 0.3 s), `du_max` (2 mm) and `d_track_tol`
+  (1 mm); Z no longer reads them from `AMBGoal.weights`. `AMBStatus` carries the batch so far (`z_batch_s`,
   `z_samples`, `z_rank`, `z_condition`, `z_tilt_span`), why it is not growing
   (`z_note`), the last result (`z_result`) and `com_nominal` next to `com_est`.
 

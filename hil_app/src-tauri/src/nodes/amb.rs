@@ -7,7 +7,7 @@ use tauri::State;
 use crate::link::{GoalEvent, Rig, Slot};
 use crate::pb::amb::{
     AmbController, AmbGoal, AmbHomeRequest, AmbMode, AmbState, AmbStatus, AmbStatusRequest,
-    AmbStopRequest, AmbWeights, AmbZeroRequest,
+    AmbStopRequest, AmbWeights, AmbZeroRequest, AmbzSettings,
 };
 use crate::status_text;
 
@@ -57,6 +57,39 @@ impl TryFrom<Weights> for AmbWeights {
     }
 }
 
+/// Z least squares: Kr x y z, batch and sample period in s, limits in metres.
+#[derive(Deserialize)]
+pub struct ZSettings {
+    kr: [f64; 3],
+    batch_s: f64,
+    period_s: f64,
+    du_max: f64,
+    d_track_tol: f64,
+}
+
+impl TryFrom<ZSettings> for AmbzSettings {
+    type Error = String;
+
+    fn try_from(z: ZSettings) -> Result<Self, String> {
+        if !z.kr.iter().all(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+            || !(5.0..=600.0).contains(&z.batch_s)
+            || !(0.1..=1.0).contains(&z.period_s)
+            || ![z.du_max, z.d_track_tol]
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+        {
+            return Err("Z settings: Kr in (0, 1], batch 5–600 s, sample period 0.1–1 s, limits finite and above 0".into());
+        }
+        Ok(Self {
+            kr: z.kr.to_vec(),
+            batch_s: z.batch_s,
+            period_s: z.period_s,
+            du_max: z.du_max,
+            d_track_tol: z.d_track_tol,
+        })
+    }
+}
+
 /// A Balance goal from the page: the roll, pitch to hold in rad
 #[derive(Deserialize)]
 pub struct AmbGoalIn {
@@ -68,6 +101,9 @@ pub struct AmbGoalIn {
     /// normal MPC or LQI, each with its own defaults on the node when omitted
     #[serde(default)]
     weights: Option<Weights>,
+    /// Z mode only, the node's defaults when omitted
+    #[serde(default)]
+    z: Option<ZSettings>,
     #[serde(default)]
     zero_masses: bool,
     #[serde(default)]
@@ -94,12 +130,18 @@ impl TryFrom<AmbGoalIn> for AmbGoal {
         } else {
             g.weights.map(AmbWeights::try_from).transpose()?
         };
+        let z = if matches!(g.mode, Mode::Z) {
+            g.z.map(AmbzSettings::try_from).transpose()?
+        } else {
+            None
+        };
         Ok(AmbGoal {
             roll: g.roll,
             pitch: g.pitch,
             controller: controller.into(),
             post_balance,
             weights,
+            z,
             mode: match g.mode {
                 Mode::Xy => AmbMode::AmbXy as i32,
                 Mode::Z => AmbMode::AmbZ as i32,
@@ -142,6 +184,9 @@ pub struct AmbStatusOut {
     z_tilt_span: Vec<f64>,
     z_note: String,
     z_result: String,
+    z_batch_target_s: f64,
+    z_period_s: f64,
+    z_kr: Vec<f64>,
 }
 
 impl From<AmbStatus> for AmbStatusOut {
@@ -185,6 +230,9 @@ impl From<AmbStatus> for AmbStatusOut {
             z_tilt_span: s.z_tilt_span,
             z_note: s.z_note,
             z_result: s.z_result,
+            z_batch_target_s: s.z_batch_target_s,
+            z_period_s: s.z_period_s,
+            z_kr: s.z_kr,
         }
     }
 }
@@ -271,6 +319,7 @@ mod tests {
             controller,
             post_balance,
             weights,
+            z: None,
             zero_masses: false,
             home_all: false,
             mode: Mode::Xy,
@@ -358,6 +407,38 @@ mod tests {
     }
 
     #[test]
+    fn z_settings_are_validated_and_sent_only_in_z_mode() {
+        let z = || ZSettings {
+            kr: [0.04, 0.04, 0.08],
+            batch_s: 30.0,
+            period_s: 0.1,
+            du_max: 0.002,
+            d_track_tol: 0.001,
+        };
+        let mut g = goal(Controller::Mpc, false, None);
+        g.mode = Mode::Z;
+        g.z = Some(z());
+        let wire = AmbGoal::try_from(g).unwrap().z.unwrap();
+        assert_eq!(wire.kr, [0.04, 0.04, 0.08]);
+        assert_eq!((wire.batch_s, wire.period_s), (30.0, 0.1));
+        let mut g = goal(Controller::Mpc, false, None);
+        g.z = Some(z());
+        assert!(AmbGoal::try_from(g).unwrap().z.is_none());
+        for bad in 0..6 {
+            let mut s = z();
+            match bad {
+                0 => s.kr[0] = 0.0,
+                1 => s.kr[2] = 1.5,
+                2 => s.batch_s = 2.0,
+                3 => s.period_s = 0.05,
+                4 => s.du_max = f64::NAN,
+                _ => s.d_track_tol = 0.0,
+            }
+            assert!(AmbzSettings::try_from(s).is_err());
+        }
+    }
+
+    #[test]
     fn z_least_squares_state_reaches_the_page() {
         let status = AmbStatusOut::from(AmbStatus {
             com_nominal: vec![0.0, 0.0, -0.005],
@@ -408,6 +489,7 @@ mod tests {
                 controller,
                 post_balance: true,
                 weights: None,
+                z: None,
                 zero_masses: false,
                 home_all: false,
                 mode: Mode::Xy,

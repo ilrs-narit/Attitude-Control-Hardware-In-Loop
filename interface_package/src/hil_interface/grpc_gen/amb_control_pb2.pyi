@@ -51,8 +51,22 @@ class AMBWeights(_message.Message):
     d_track_tol: float
     def __init__(self, q: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ..., du_max: _Optional[float] = ..., d_track_tol: _Optional[float] = ...) -> None: ...
 
+class AMBZSettings(_message.Message):
+    __slots__ = ("kr", "batch_s", "period_s", "du_max", "d_track_tol")
+    KR_FIELD_NUMBER: _ClassVar[int]
+    BATCH_S_FIELD_NUMBER: _ClassVar[int]
+    PERIOD_S_FIELD_NUMBER: _ClassVar[int]
+    DU_MAX_FIELD_NUMBER: _ClassVar[int]
+    D_TRACK_TOL_FIELD_NUMBER: _ClassVar[int]
+    kr: _containers.RepeatedScalarFieldContainer[float]
+    batch_s: float
+    period_s: float
+    du_max: float
+    d_track_tol: float
+    def __init__(self, kr: _Optional[_Iterable[float]] = ..., batch_s: _Optional[float] = ..., period_s: _Optional[float] = ..., du_max: _Optional[float] = ..., d_track_tol: _Optional[float] = ...) -> None: ...
+
 class AMBGoal(_message.Message):
-    __slots__ = ("roll", "pitch", "controller", "post_balance", "weights", "mode", "acc")
+    __slots__ = ("roll", "pitch", "controller", "post_balance", "weights", "mode", "acc", "z")
     ROLL_FIELD_NUMBER: _ClassVar[int]
     PITCH_FIELD_NUMBER: _ClassVar[int]
     CONTROLLER_FIELD_NUMBER: _ClassVar[int]
@@ -60,6 +74,7 @@ class AMBGoal(_message.Message):
     WEIGHTS_FIELD_NUMBER: _ClassVar[int]
     MODE_FIELD_NUMBER: _ClassVar[int]
     ACC_FIELD_NUMBER: _ClassVar[int]
+    Z_FIELD_NUMBER: _ClassVar[int]
     roll: float
     pitch: float
     controller: AMBController
@@ -67,10 +82,11 @@ class AMBGoal(_message.Message):
     weights: AMBWeights
     mode: AMBMode
     acc: int
-    def __init__(self, roll: _Optional[float] = ..., pitch: _Optional[float] = ..., controller: _Optional[_Union[AMBController, str]] = ..., post_balance: _Optional[bool] = ..., weights: _Optional[_Union[AMBWeights, _Mapping]] = ..., mode: _Optional[_Union[AMBMode, str]] = ..., acc: _Optional[int] = ...) -> None: ...
+    z: AMBZSettings
+    def __init__(self, roll: _Optional[float] = ..., pitch: _Optional[float] = ..., controller: _Optional[_Union[AMBController, str]] = ..., post_balance: _Optional[bool] = ..., weights: _Optional[_Union[AMBWeights, _Mapping]] = ..., mode: _Optional[_Union[AMBMode, str]] = ..., acc: _Optional[int] = ..., z: _Optional[_Union[AMBZSettings, _Mapping]] = ...) -> None: ...
 
 class AMBStatus(_message.Message):
-    __slots__ = ("header", "state", "reason", "goal", "cycle", "tracking", "roll_est", "pitch_est", "targets", "centering", "busy", "controller", "zeroing", "homing", "mode", "com_est", "com_identified", "acc", "com_nominal", "z_batch_s", "z_samples", "z_rank", "z_condition", "z_tilt_span", "z_note", "z_result")
+    __slots__ = ("header", "state", "reason", "goal", "cycle", "tracking", "roll_est", "pitch_est", "targets", "centering", "busy", "controller", "zeroing", "homing", "mode", "com_est", "com_identified", "acc", "com_nominal", "z_batch_s", "z_samples", "z_rank", "z_condition", "z_tilt_span", "z_note", "z_result", "z_batch_target_s", "z_period_s", "z_kr")
     HEADER_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     REASON_FIELD_NUMBER: _ClassVar[int]
@@ -97,6 +113,9 @@ class AMBStatus(_message.Message):
     Z_TILT_SPAN_FIELD_NUMBER: _ClassVar[int]
     Z_NOTE_FIELD_NUMBER: _ClassVar[int]
     Z_RESULT_FIELD_NUMBER: _ClassVar[int]
+    Z_BATCH_TARGET_S_FIELD_NUMBER: _ClassVar[int]
+    Z_PERIOD_S_FIELD_NUMBER: _ClassVar[int]
+    Z_KR_FIELD_NUMBER: _ClassVar[int]
     header: Header
     state: AMBState
     reason: str
@@ -123,7 +142,10 @@ class AMBStatus(_message.Message):
     z_tilt_span: _containers.RepeatedScalarFieldContainer[float]
     z_note: str
     z_result: str
-    def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., state: _Optional[_Union[AMBState, str]] = ..., reason: _Optional[str] = ..., goal: _Optional[int] = ..., cycle: _Optional[int] = ..., tracking: _Optional[bool] = ..., roll_est: _Optional[float] = ..., pitch_est: _Optional[float] = ..., targets: _Optional[_Iterable[float]] = ..., centering: _Optional[bool] = ..., busy: _Optional[_Iterable[int]] = ..., controller: _Optional[_Union[AMBController, str]] = ..., zeroing: _Optional[bool] = ..., homing: _Optional[bool] = ..., mode: _Optional[_Union[AMBMode, str]] = ..., com_est: _Optional[_Iterable[float]] = ..., com_identified: _Optional[bool] = ..., acc: _Optional[int] = ..., com_nominal: _Optional[_Iterable[float]] = ..., z_batch_s: _Optional[float] = ..., z_samples: _Optional[int] = ..., z_rank: _Optional[int] = ..., z_condition: _Optional[float] = ..., z_tilt_span: _Optional[_Iterable[float]] = ..., z_note: _Optional[str] = ..., z_result: _Optional[str] = ...) -> None: ...
+    z_batch_target_s: float
+    z_period_s: float
+    z_kr: _containers.RepeatedScalarFieldContainer[float]
+    def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., state: _Optional[_Union[AMBState, str]] = ..., reason: _Optional[str] = ..., goal: _Optional[int] = ..., cycle: _Optional[int] = ..., tracking: _Optional[bool] = ..., roll_est: _Optional[float] = ..., pitch_est: _Optional[float] = ..., targets: _Optional[_Iterable[float]] = ..., centering: _Optional[bool] = ..., busy: _Optional[_Iterable[int]] = ..., controller: _Optional[_Union[AMBController, str]] = ..., zeroing: _Optional[bool] = ..., homing: _Optional[bool] = ..., mode: _Optional[_Union[AMBMode, str]] = ..., com_est: _Optional[_Iterable[float]] = ..., com_identified: _Optional[bool] = ..., acc: _Optional[int] = ..., com_nominal: _Optional[_Iterable[float]] = ..., z_batch_s: _Optional[float] = ..., z_samples: _Optional[int] = ..., z_rank: _Optional[int] = ..., z_condition: _Optional[float] = ..., z_tilt_span: _Optional[_Iterable[float]] = ..., z_note: _Optional[str] = ..., z_result: _Optional[str] = ..., z_batch_target_s: _Optional[float] = ..., z_period_s: _Optional[float] = ..., z_kr: _Optional[_Iterable[float]] = ...) -> None: ...
 
 class AMBStopRequest(_message.Message):
     __slots__ = ()

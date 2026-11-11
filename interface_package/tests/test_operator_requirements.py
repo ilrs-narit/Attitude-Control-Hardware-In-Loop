@@ -54,6 +54,36 @@ class TestPredictiveControl(unittest.TestCase):
         self.assertEqual((len(control.rows), control.batch_elapsed, control.rank, control.tilt_span()), (0, 0.0, 0, ()))
         self.assertTrue(control.note.startswith("waiting for the masses"), control.note)
 
+    @staticmethod
+    def z_trajectory(com, seconds, period):
+        """Independent rigid-body swing of a platform with its CoM at com (m)"""
+        def derivative(t, x):
+            roll, pitch = x[:2]
+            gravity = 9.81 * np.array([math.sin(pitch), -math.sin(roll) * math.cos(pitch), -math.cos(roll) * math.cos(pitch)])
+            acceleration = np.linalg.solve(mb.J, np.cross(26.7 * com, gravity) - np.cross(x[2:], mb.J @ x[2:]))
+            return np.r_[x[2] + math.sin(roll) * math.tan(pitch) * x[3] + math.cos(roll) * math.tan(pitch) * x[4],
+                         math.cos(roll) * x[3] - math.sin(roll) * x[4], acceleration]
+        return solve_ivp(derivative, (0, seconds), [0.2, -0.15, 0.01, -0.01, 0.005],
+                         t_eval=np.linspace(0, seconds, round(seconds / period) + 1), rtol=1e-10, atol=1e-12).y.T
+
+    def test_z_settings_set_the_batch_the_sample_period_and_kr(self):
+        com = np.array([-0.0001, 0.0002, -0.003])
+        kr = np.array([0.04, 0.04, 0.08])
+        control = mb.MassBalanceZ([0.2] * 4, {"kr": tuple(kr), "batch_s": 30.0, "period_s": 0.1, "du_max": 1.0})
+        self.assertEqual((control.batch_s, control.period), (30.0, 0.1))
+        for sample in self.z_trajectory(com, 30, 0.1):
+            targets, _ = control.step([0.2] * 4, sample, dt=0.1)
+        np.testing.assert_allclose(control.com_est, com, atol=1e-5)
+        expected = np.linalg.pinv(mb.rail_directions().T) @ (-kr * control.com_est) * 26.7 / 0.25
+        np.testing.assert_allclose(targets - 0.2, expected, atol=1e-12)
+
+    def test_z_settings_out_of_range_are_refused(self):
+        for settings in ({"kr": (0.0, 0.04, 0.04)}, {"kr": (0.04, 0.04)}, {"kr": (1.5, 0.04, 0.04)},
+                         {"period_s": 0.05}, {"period_s": 2.0}, {"batch_s": 2.0}, {"du_max": 0.0},
+                         {"d_track_tol": float("nan")}, {"q": (1,) * 10}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                mb.MassBalanceZ([0.2] * 4, settings)
+
     def test_z_identifies_com_from_independent_rigid_body_trajectory(self):
         com = np.array([-0.0001, 0.0002, -0.003])
         def derivative(t, x):
@@ -172,6 +202,29 @@ class TestAMBOperatorRPC(AMBNodeTestBase):
         self.assertGreater(status.z_batch_s, 0)
         self.assertEqual(len(status.z_tilt_span), 2)
         self.assertEqual(status.z_note, "")
+        self.assertEqual((status.z_batch_target_s, status.z_period_s), (60.0, 0.25))
+        np.testing.assert_allclose(status.z_kr, [0.04] * 3)
+
+    def test_z_settings_reach_the_controller_and_its_sample_rate(self):
+        settings = amb.AMBZSettings(kr=[0.05, 0.06, 0.07], batch_s=30, period_s=0.1, du_max=0.003, d_track_tol=0.002)
+        stream = self.stub.Execute(amb.AMBGoal(mode=amb.AMB_Z, z=settings), timeout=3)
+        self.addCleanup(stream.cancel)
+        first = self.until(stream, lambda status: status.z_samples >= 1)
+        later = self.until(stream, lambda status: status.header.stamp.ToNanoseconds() - first.header.stamp.ToNanoseconds() >= 1e9)
+        control = self.node.control
+        np.testing.assert_allclose(control.kr, [0.05, 0.06, 0.07])
+        self.assertEqual((control.batch_s, control.period, control.du_max, control.d_track_tol), (30, 0.1, 0.003, 0.002))
+        self.assertEqual((later.z_batch_target_s, later.z_period_s), (30, 0.1))
+        np.testing.assert_allclose(later.z_kr, [0.05, 0.06, 0.07])
+        self.assertGreaterEqual(later.z_samples - first.z_samples, 7)  # 10 per s at 0.1 s, the node's tick
+
+    def test_bad_z_settings_are_refused_before_anything_moves(self):
+        for settings in (amb.AMBZSettings(), amb.AMBZSettings(kr=[0.04] * 3, batch_s=60, period_s=0.01, du_max=0.002,
+                                                               d_track_tol=0.001)):
+            with self.subTest(settings=settings), self.assertRaises(grpc.RpcError) as caught:
+                next(self.stub.Execute(amb.AMBGoal(mode=amb.AMB_Z, z=settings), timeout=3))
+            self.assertEqual(caught.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+            self.assertIn("Z settings", caught.exception.details())
 
 
 if __name__ == '__main__':

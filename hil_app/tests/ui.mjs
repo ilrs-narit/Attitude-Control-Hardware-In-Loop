@@ -53,7 +53,7 @@ try {
     const t = window.__test;
     t.weights = ['lqr','mpc','exmpc'].map(controller => ({controller, q:[100,100,100,10,10,10],r:[100,100,100,100]}));
     t.rw = {seq:1,state:'STOP',holding:false,reason:'',goal:0,controller:'PD',torque:[0,0,0],wheel_torques:[0,0,0,0],failed:t.failed};
-    t.amb = {seq:1,state:'STOP',reason:'',goal:0,cycle:0,tracking:true,roll_est:0,pitch_est:0,targets:[],centering:false,zeroing:false,homing:false,busy:[],controller:'MPC',mode:'xy',com_est:[0,0,-.005],com_identified:false,com_nominal:[0,0,-.005],z_batch_s:0,z_samples:0,z_rank:0,z_condition:0,z_tilt_span:[],z_note:'',z_result:''};
+    t.amb = {seq:1,state:'STOP',reason:'',goal:0,cycle:0,tracking:true,roll_est:0,pitch_est:0,targets:[],centering:false,zeroing:false,homing:false,busy:[],controller:'MPC',mode:'xy',com_est:[0,0,-.005],com_identified:false,com_nominal:[0,0,-.005],z_batch_s:0,z_samples:0,z_rank:0,z_condition:0,z_tilt_span:[],z_note:'',z_result:'',z_batch_target_s:0,z_period_s:0,z_kr:[]};
     t.emit = () => {
       const seq = ++t.seq;
       const messages = {
@@ -80,7 +80,7 @@ try {
         if (command === 'set_pd_gains') return args.gains;
         if (command === 'rw_execute') { t.rwGoal=args.onEvent; t.rw.state = args.goal.mode.toUpperCase(); t.rw.controller = args.goal.controller.toUpperCase(); t.emit(); return; }
         if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
-        if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; if (t.amb.mode === 'z') Object.assign(t.amb, {z_batch_s:37.5,z_samples:150,z_rank:3,z_condition:2e4,z_tilt_span:[3.2,1.8],z_result:'CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm'}); t.amb.homing=!!args.goal.home_all; t.emit(); return; }
+        if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; if (t.amb.mode === 'z') Object.assign(t.amb, {z_batch_target_s:args.goal.z?.batch_s ?? 60,z_period_s:args.goal.z?.period_s ?? .25,z_kr:args.goal.z?.kr ?? [.04,.04,.04],z_batch_s:37.5,z_samples:150,z_rank:3,z_condition:2e4,z_tilt_span:[3.2,1.8],z_result:'CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm'}); t.amb.homing=!!args.goal.home_all; t.emit(); return; }
         if (command === 'amb_stop') { t.amb.state='STOP'; t.emit(); return 'AMB stopped'; }
         if (command === 'set_wheel_failures') { t.failed=args.failed; t.rw.state='STOP'; t.emit(); return t.failed; }
         if (command === 'mass_move' && t.holdMass) return new Promise(resolve => t.releaseMass=resolve);
@@ -126,12 +126,21 @@ try {
     assert.deepEqual((await calls("set_controller_weights")).at(-1).args.weights.r, [11,12,13,14]);
   }
   await click("nav-fly");
+  assert.equal(await evaluate("document.getElementById('amb-z-settings').disabled"), true);
   await radio("amb-mode", "z");
   assert.equal(await evaluate("document.getElementById('amb-weights').disabled"), true);
+  assert.equal(await evaluate("document.getElementById('amb-z-settings').disabled"), false);
+  await fill("amb-z-period-s", 0.05);
+  const zCalls = (await calls("amb_execute")).length;
+  await click("balance"); await pause();
+  assert.equal((await calls("amb_execute")).length, zCalls, "a sample period under 0.1 s must not start Z");
+  await fill("amb-z-period-s", 0.1); await fill("amb-z-kr-3", 0.08); await fill("amb-z-batch-s", 30);
   await radio("amb-run", "BALANCE"); await pause();
   assert.equal((await calls("amb_execute")).at(-1).args.goal.mode, "z");
+  assert.deepEqual((await calls("amb_execute")).at(-1).args.goal.z, {kr:[.04,.04,.08],batch_s:30,period_s:.1,du_max:.002,d_track_tol:.001});
   assert.equal((await calls("amb_execute")).at(-1).args.goal.acc, 64);
-  assert.equal(await evaluate("document.getElementById('amb-z-batch').textContent"), "37.5 of 60 s · 150 samples");
+  assert.equal(await evaluate("document.getElementById('amb-z-batch').textContent"), "37.5 of 30 s · 150 samples, one per 0.10 s");
+  assert.equal(await evaluate("document.getElementById('amb-z-confirmed').textContent"), "Kr 0.040 / 0.040 / 0.080");
   assert.match(await evaluate("document.getElementById('amb-z-observability').textContent"), /^rank 3 · condition 2\.0e\+4 \(needs < 1e6\) · tilt span 3\.20° \/ 1\.80°$/);
   assert.equal(await evaluate("document.getElementById('amb-z-note').textContent"), "collecting");
   assert.match(await evaluate("document.getElementById('amb-z-result').textContent"), /^CoM .* masses moved/);

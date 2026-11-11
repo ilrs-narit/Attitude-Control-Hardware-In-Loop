@@ -23,8 +23,8 @@ type Spec = {
   every?: number;
   /** the dashed series label, "goal" when not set */
   dashed?: string;
-  /** a fixed y range instead of fitting the data */
-  fixed?: [number, number];
+  /** a y range instead of fitting the data */
+  fixed?: () => [number, number];
 };
 
 const LONG_S = 300;
@@ -104,7 +104,7 @@ const specs: Spec[] = [
     digits: 1,
     window: LONG_S,
     every: 0.25,
-    fixed: [0, 62],
+    fixed: () => [0, (live.amb?.z_batch_target_s || 60) * 1.03],
     sample: () => [zMode() ? live.amb!.z_batch_s ?? null : null],
   },
   {
@@ -156,7 +156,7 @@ function make(spec: Spec): Chart {
         y: {
           // fits the data, but never spans less than minSpan: sensor noise stays flat
           range: (_u, lo, hi) => {
-            if (spec.fixed) return spec.fixed;
+            if (spec.fixed) return spec.fixed();
             if (lo === null || hi === null || !Number.isFinite(lo)) return [-spec.minSpan / 2, spec.minSpan / 2];
             const mid = (lo + hi) / 2;
             const half = Math.max(hi - lo, spec.minSpan) * 0.55;
