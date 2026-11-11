@@ -2,7 +2,9 @@
 
 Operator app for the rig, desktop and Android, the PyQt UI's controls on a
 phone. Tabs: **Fly** (attitude, RW Hover / MoveTo, AMB Balance), **Graphs**
-(the last 10 s of attitude, wheels, body torque, masses, and the numbers),
+(the last 10 s of attitude, wheels, body torque, masses, and the numbers; the
+last 5 min of the centre of mass, nominal and Z least-squares estimate, and of
+the Z batch: seconds collected of 60 and the roll/pitch span it holds),
 **Tune** (PD gains, LQR weights, hold-to-run Manual torque), **Settings** (the
 rig link). STOP ALL (masses, RW, AMB at once) is on every tab. The Rust side
 (`src-tauri/src`) calls the nodes over gRPC on their TLS ports (50061-50063,

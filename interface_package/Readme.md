@@ -364,7 +364,8 @@ and LQI; the XY pre-balanced MPC retains its previous model:
 - **MPC** (`MassBalanceMPC`, the app's default and the goal's default): the
   model linearized once at the startup encoder positions, 10 states
   `[roll, pitch, x rate, y rate, integral roll, integral pitch, mass offsets 1–4]`, a
-  constrained QP (ProxSuite dense ProxQP, native bounds, warm starts) with rail
+  constrained QP (ProxSuite dense ProxQP, native bounds, each solve starting from the
+  previous result with fresh proximal parameters) with rail
   and travel bounds. `keepZ` fixes the sum of commanded positions to the startup
   sum, so encoder noise is not amplified through the actuator lag. Exact ZOH
   is sampled at 0.5 s; physical actuator lag remains 1.243 s (the reference's
@@ -391,6 +392,14 @@ and LQI; the XY pre-balanced MPC retains its previous model:
   it has not settled after 600 s (the MPC settles within 300 s), and a `du_max`
   faster than the masses (10 mm per 2 s at 1 mm/s) limit-cycles at 9-15 deg
   (the MPC drifts too, 4-6 deg). Not tried on the rig yet.
+- **Z** (`MassBalanceZ`, `AutoMassBalancing/LeastSquare.m`, goal mode `AMB_Z`):
+  one sample of attitude and rates per 0.25 s; each 60 s batch solves the
+  gravity-torque least squares for the CoM (x, y, z) and, when it is observable
+  (rank 3, condition under 1e6) with z <= 0, moves the masses to shift the CoM
+  back by Kr = 0.04 of it, at most `du_max` per mass. A moving mass or a sample
+  gap restarts the batch. `AMBStatus` carries the batch so far (`z_batch_s`,
+  `z_samples`, `z_rank`, `z_condition`, `z_tilt_span`), why it is not growing
+  (`z_note`), the last result (`z_result`) and `com_nominal` next to `com_est`.
 
 Normal MPC defaults to the reference's **example tuning**, since actual UI
 weights were not supplied: attitude `(100,100,50,50)`, integrals `(5,5)`, mass

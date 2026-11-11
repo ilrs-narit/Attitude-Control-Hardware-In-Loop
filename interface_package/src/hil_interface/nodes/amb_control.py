@@ -319,11 +319,13 @@ class AMBControlNode:
         identified = isinstance(self.control, MassBalanceZ) and self.control.com_est is not None
         positions = _positions(self.newest['masses'][0]) if self.newest['masses'] is not None else []
         valid_positions = len(positions) == 4 and all(math.isfinite(d) for d in positions)
+        nominal = center_of_mass(positions) if valid_positions else []
         if identified and valid_positions:
-            com = self.control.com_est + center_of_mass(positions) - center_of_mass(self.control.com_positions)
+            com = self.control.com_est + nominal - center_of_mass(self.control.com_positions)
         else:
-            com = center_of_mass(positions) if valid_positions else []
+            com = nominal
         identified = identified and valid_positions
+        z = self.control if isinstance(self.control, MassBalanceZ) else None
         status = amb_control_pb2.AMBStatus(
             state=self.state,
             reason=self.reason,
@@ -342,6 +344,14 @@ class AMBControlNode:
             com_est=com,
             com_identified=identified,
             acc=self.acc,
+            com_nominal=nominal,
+            z_batch_s=z.batch_elapsed if z else 0.0,
+            z_samples=len(z.rows) if z else 0,
+            z_rank=z.rank if z else 0,
+            z_condition=z.condition if z else 0.0,
+            z_tilt_span=z.tilt_span() if z else (),
+            z_note=z.note if z else "",
+            z_result=z.result if z else "",
         )
         status.header.stamp.FromNanoseconds(time.time_ns())
         status.header.seq = self.seq

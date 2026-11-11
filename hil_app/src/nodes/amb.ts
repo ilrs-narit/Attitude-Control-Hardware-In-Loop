@@ -124,6 +124,14 @@ export function showAmb() {
   $("amb-acc-confirmed").textContent = s.acc ? String(s.acc) : "—";
   $("amb-com").textContent = s.com_est?.map((v) => fmt(v, 6, true)).join("  ") || "—";
   $("amb-com-source").textContent = s.com_identified ? "Least Square estimate" : "Nominal geometry; Z waits for an observable 60 s batch";
+  const z = s.mode === "z" && s.state !== "STOP";
+  const span = s.z_tilt_span?.length === 2 ? ` · tilt span ${fmt(s.z_tilt_span[0], 2)}° / ${fmt(s.z_tilt_span[1], 2)}°` : "";
+  $("amb-z-batch").textContent = z ? `${fmt(s.z_batch_s ?? 0, 1)} of 60 s · ${s.z_samples ?? 0} samples` : "—";
+  $("amb-z-observability").textContent = !z ? "—" : s.z_rank === 3
+    ? `rank 3 · condition ${(s.z_condition ?? 0).toExponential(1)} (needs < 1e6)${span}`
+    : `rank ${s.z_rank ?? 0} of 3: swing in roll and pitch${span}`;
+  $("amb-z-note").textContent = z ? s.z_note || "collecting" : "—";
+  $("amb-z-result").textContent = s.z_result || "—";
   $("amb-state").textContent = s.homing ? "HOMING" : s.zeroing ? "ZEROING" : s.state;
   $("amb-state").dataset.state = s.state;
   $("amb-step").textContent = s.homing ? "homing all four motors" : s.zeroing ? "moving masses to 0 0 0 0" : s.centering ? "centering at 0.20 m" : `${s.controller} ${s.cycle}`;
