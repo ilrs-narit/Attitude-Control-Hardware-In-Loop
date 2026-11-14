@@ -22,7 +22,7 @@ class ReactionWheelControl:
         Args:
             sf: sampling frequency [Hz] the controllers run at.
         """
-        self._beta = self._deg_to_rad(36)
+        self._beta = np.deg2rad(32)
         self._Ixx = 2.9953719874
         self._Iyy = 2.8885735238
         self._Izz = 4.6605057746
@@ -33,10 +33,6 @@ class ReactionWheelControl:
         self._map_matrix = self._torque_mapping_cal()
         self._pinv_map_matrix = np.linalg.pinv(self._map_matrix)
         self.PD_gain_setter(0.5, 0.5, 0.5, 1, 1, 1)
-
-    def _deg_to_rad(self, deg):
-        """Convert degrees to radians."""
-        return math.radians(deg)
 
     def _torque_mapping_cal(self):
         """Build the 3x4 matrix that maps the motor torques to the torque on the wheels.
