@@ -53,6 +53,8 @@ from ..control.mass_balance import (
     center_of_mass,
 )
 from ..common import SERVER_OPTIONS, Timer, Topic, serve
+from ..control.mass_balance_rls import AlignedSamples, Calibration, MassBalanceRLS, Phase, RLSSettings
+from ..control.reaction_wheel import ReactionWheelControl
 
 GRPC_PORT = 50053
 HARDWARE_HOST = "localhost:50051"
@@ -132,6 +134,32 @@ def _weights(goal):
     return {"q": tuple(w.q), "r": tuple(w.r), "du_max": w.du_max, "d_track_tol": w.d_track_tol}
 
 
+def _wheel_rpm(msg):
+    by_id = {motor.motor_id: motor.rpm for motor in msg.motors}
+    if len(msg.motors) != 4 or set(by_id) != {1, 2, 3, 4}:
+        raise ValueError("RLS requires RPM from motors 1–4")
+    return tuple(by_id[k] for k in range(1, 5))
+
+
+def _rls_controller(request, positions):
+    if request is None or len(request.rail_axes) != 12:
+        raise ValueError("RLS requires four calibrated body-frame rail axes")
+    rw = ReactionWheelControl()
+    cal = Calibration(
+        total_mass=26.7, moving_masses=[0.25] * 4, wheel_axes=rw.wheel_axes,
+        rail_axes=[request.rail_axes[i:i+4] for i in (0, 4, 8)],
+        wheel_inertia=list(request.wheel_inertia) or None,
+    )
+    options = {field.name: value for field, value in request.ListFields()
+               if field.has_presence}
+    moves = {key: options.pop(key) for key in ("gain", "max_step", "settle_s", "com_tolerance")
+             if key in options}
+    if moves.get("max_step", 0.002) > 0.002:
+        raise ValueError("Maximum RLS move is 2 mm per rail")
+    return MassBalanceRLS(cal, rw.inertia_matrix, positions, settings=RLSSettings(**options),
+                          desired_com=list(request.desired_com) or (0., 0., 0.), **moves)
+
+
 class AMBControlNode:
     """Owns the controller, the goal and the hardware node connection.
 
@@ -177,11 +205,15 @@ class AMBControlNode:
 
         # newest (message, time.monotonic when it came) per hardware stream, None until the first
         self.newest = {"attitude": None, "masses": None}
+        self.wheel_telemetry = None
+        self.rls_samples = None
+        self.rls_sample_start = math.inf
         self.running = True
         self.streams = {}
         for name, subscribe, request in (
             ("attitude", self.hardware.SubscribeAttitude, hardware_pb2.AttitudeSubscribeRequest()),
             ("masses", self.hardware.SubscribeMassDist, hardware_pb2.MassDistSubscribeRequest()),
+            ("wheels", self.hardware.SubscribeRWTele, hardware_pb2.RWTeleSubscribeRequest()),
         ):
             threading.Thread(target=self._listen, args=(name, subscribe, request), daemon=True).start()
 
@@ -213,7 +245,7 @@ class AMBControlNode:
     # ---- goals, from the gRPC workers ----
 
     def start_goal(self, setpoint, kind="mpc", post_balance=False, zero_masses=False, home_all=False, weights=None,
-                   mode=amb_control_pb2.AMB_XY, acc=0, z_settings=None):
+                   mode=amb_control_pb2.AMB_XY, acc=0, z_settings=None, rls_settings=None):
         """Starts a Balance goal with a new controller, it replaces the one running.
         With a mass under START_MIN_D, all 4 go to D0_CENTER first
 
@@ -239,17 +271,22 @@ class AMBControlNode:
             raise ValueError("acc must be an integer 1-255, or 0 for the default 64")
         with self.lock:
             zero_masses = zero_masses or home_all
-            fault = self._fault()
+            rls = mode == amb_control_pb2.AMB_RLS and not zero_masses
+            fault = self._fault() or (self._rls_fault() if rls else "")
             if fault:
                 raise GoalRefused(fault)
             d_now = list(self.d_good)
-            centering = zero_masses or min(d_now) < START_MIN_D
+            centering = zero_masses or (not rls and min(d_now) < START_MIN_D)
             # built before anything changes, so bad weights leave the running goal
             # alone. A centering goal builds it again where the masses arrive
-            control = None if zero_masses else _controller(
-                kind, [D0_CENTER] * 4 if centering else d_now, post_balance, weights, mode, z_settings)
-            if zero_masses:
-                self._stop("moving masses to zero")
+            control = None
+            if rls:
+                control = _rls_controller(rls_settings, d_now)
+            elif not zero_masses:
+                control = _controller(kind, [D0_CENTER] * 4 if centering else d_now,
+                                      post_balance, weights, mode, z_settings)
+            if zero_masses or rls:
+                self._stop("settling masses for RLS" if rls else "moving masses to zero")
                 if "MassStop failed" in self.reason:
                     raise GoalRefused(self.reason)
             error = self._keepalive()
@@ -284,6 +321,9 @@ class AMBControlNode:
             self.next_step = time.monotonic()  # the first step on the next tick
             self.last_step = None
             self.tracking, self.targets, self.reason = True, [0.0] * 4 if zero_masses else [], ""
+            self.rls_samples = AlignedSamples() if rls else None
+            if rls:
+                self.tracking = False
             return self.goal
 
     def end_goal(self, goal):
@@ -316,6 +356,9 @@ class AMBControlNode:
         """
         print(f"goal {self.goal} stopped: {reason}", flush=True)
         self.state, self.reason = STOP, reason
+        self.rls_samples = None
+        if isinstance(self.control, MassBalanceRLS) and self.control.phase not in (Phase.COMPLETE, Phase.FAILED):
+            self.control.stop(reason)
         self.zeroing = False
         self.homing = False
         try:
@@ -340,13 +383,17 @@ class AMBControlNode:
             com = nominal
         identified = identified and valid_positions
         z = self.control if isinstance(self.control, MassBalanceZ) else None
+        rls = self.control if isinstance(self.control, MassBalanceRLS) else None
+        if rls is not None:
+            identified = rls.estimator.converged
+            com = rls.estimator.com_est if rls.estimator.windows else ()
         status = amb_control_pb2.AMBStatus(
             state=self.state,
             reason=self.reason,
             goal=self.goal,
             cycle=self.control.cycle if self.control else 0,
             tracking=self.tracking,
-            roll_est=ROLL_SIGN * x_est[0],  # back in the attitude stream frame
+            roll_est=(1.0 if rls is not None else ROLL_SIGN) * x_est[0],
             pitch_est=PITCH_SIGN * x_est[1],
             targets=self.targets,
             centering=self.state == BALANCE and self.control is None and not self.zeroing,
@@ -370,6 +417,13 @@ class AMBControlNode:
             z_period_s=z.period if z else 0.0,
             z_kr=z.kr if z is not None else (),
         )
+        if rls is not None:
+            est = rls.estimator
+            status.rls.CopyFrom(amb_control_pb2.RlsStatus(
+                phase=rls.phase.value, detail=rls.reason, rank=est.rank, windows=est.windows,
+                adjustments=rls.rounds, com_std=est.std[6:] if est.windows else (),
+                inertia=est.theta[:6] if est.windows else (),
+            ))
         status.header.stamp.FromNanoseconds(time.time_ns())
         status.header.seq = self.seq
         return status
@@ -421,6 +475,9 @@ class AMBControlNode:
             elif now > self.center_deadline:
                 self._stop(f"centering: the masses did not reach {D0_CENTER} m in {CENTER_TIMEOUT:.0f} s")
             return
+        if isinstance(self.control, MassBalanceRLS):
+            self._step_rls(d_now, now)
+            return
         if self.busy:
             # a servo refused its target while still moving to an older one. Planning on
             # top of a refused target queues stale moves (rig 2026-11-10: masses 10 mm
@@ -456,6 +513,55 @@ class AMBControlNode:
         self.busy_since = now
         if error:
             self._stop(error)
+
+    def _rls_fault(self):
+        now = time.time()
+        att = self.newest["attitude"][0]
+        wheels = self.wheel_telemetry
+        for name, msg in (("attitude", att), ("wheel", wheels)):
+            if msg is None or abs(now - msg.header.stamp.ToNanoseconds() / 1e9) > 0.1:
+                return f"RLS requires fresh {name} telemetry"
+        if not all(math.isfinite(v) for v in (att.yaw, att.x_rate, att.y_rate, att.z_rate)):
+            return "Invalid RLS attitude or body rates"
+        if max(abs(att.roll), abs(att.pitch)) > math.radians(30):
+            return "RLS tilt exceeds 30 degrees"
+        try:
+            rpm = _wheel_rpm(wheels)
+        except ValueError as error:
+            return str(error)
+        if not all(abs(v) < 7000 for v in rpm):
+            return "RLS wheel RPM is invalid or at the 7000 rpm limit"
+        if not all(math.isfinite(v) for v in _positions(self.newest["masses"][0])):
+            return "RLS requires all four encoder positions"
+        return ""
+
+    def _step_rls(self, positions, now):
+        fault = self._rls_fault()
+        if fault:
+            self._stop(fault)
+            return
+        control, samples = self.control, self.rls_samples
+        was_estimating = control.phase == Phase.ESTIMATING
+        if was_estimating:
+            for _ in range(256):  # bound work by the sample buffer capacity
+                sample = samples.pop()
+                if sample is None:
+                    break
+                if sample[0] >= self.rls_sample_start:
+                    control.observe(*sample)
+        targets = control.tick(positions, now, commands_accepted=not self.busy)
+        self.tracking = control.phase == Phase.ESTIMATING
+        if self.tracking and not was_estimating:
+            self.rls_sample_start = time.time()
+            samples.clear()
+        if control.phase in (Phase.COMPLETE, Phase.FAILED):
+            self._stop(control.reason)
+        elif targets is not None or self.busy:
+            if targets is not None:
+                self.targets = targets.tolist()
+            error = self._move_masses(self.targets, self.busy or (1, 2, 3, 4))
+            if error:
+                self._stop(error)
 
     def _period(self):
         """s between the controller steps of the goal"""
@@ -556,7 +662,21 @@ class AMBControlNode:
                 stream = subscribe(request)
                 self.streams[name] = stream
                 for msg in stream:
-                    self.newest[name] = (msg, time.monotonic())
+                    if name == "wheels":
+                        self.wheel_telemetry = msg
+                    else:
+                        self.newest[name] = (msg, time.monotonic())
+                    samples = self.rls_samples
+                    if samples is not None and name in ("attitude", "wheels"):
+                        stamp = msg.header.stamp.ToNanoseconds() / 1e9
+                        try:
+                            if name == "wheels":
+                                samples.add_wheels(stamp, _wheel_rpm(msg))
+                            else:
+                                samples.add_attitude(stamp, (msg.roll, msg.pitch, msg.yaw),
+                                                     (msg.x_rate, msg.y_rate, msg.z_rate))
+                        except ValueError:
+                            continue  # _rls_fault reports invalid live telemetry
             except grpc.RpcError:
                 pass  # node away or cancelled by close, _fault sees the stamp get old
             except ValueError:
@@ -595,8 +715,8 @@ class AMBControlServicer(amb_control_pb2_grpc.AMBControlServiceServicer):
 
     def _execute(self, request, context, zero_masses=False, home_all=False):
         setpoint = (request.roll, request.pitch)
-        if request.mode not in (amb_control_pb2.AMB_XY, amb_control_pb2.AMB_Z):
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, 'mode must be xy or z')
+        if request.mode not in (amb_control_pb2.AMB_XY, amb_control_pb2.AMB_Z, amb_control_pb2.AMB_RLS):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "mode must be xy, z or rls")
         if request.controller not in CONTROLLERS:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"controller {request.controller}, expected AMB_MPC or AMB_LQI")
         if not all(abs(angle) < MAX_TILT for angle in setpoint):  # also catches NaN
@@ -605,7 +725,7 @@ class AMBControlServicer(amb_control_pb2_grpc.AMBControlServiceServicer):
         try:
             goal = self.node.start_goal(setpoint, CONTROLLERS[request.controller], request.post_balance,
                                         zero_masses, home_all, _weights(request), request.mode, request.acc,
-                                        _z_settings(request))
+                                        _z_settings(request), request.rls if request.HasField("rls") else None)
         except GoalRefused as error:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
         except ValueError as error:

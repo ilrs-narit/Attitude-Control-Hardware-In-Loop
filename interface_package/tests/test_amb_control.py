@@ -156,6 +156,28 @@ class AMBNodeTestBase(unittest.TestCase):
         return [move for move in self.rs.moves if move[0].startswith("stop")]
 
 
+class TestRLSGoal(AMBNodeTestBase):
+    def test_rls_collects_aligned_samples_with_goal_overrides(self):
+        goal = amb_control_pb2.AMBGoal(
+            mode=amb_control_pb2.AMB_RLS,
+            rls=amb_control_pb2.RlsSettings(
+                rail_axes=[1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1, 0],
+                window_s=0.25, settle_s=0.1, max_step=0.001,
+            ),
+        )
+        stream = self.stub.Execute(goal, timeout=6.0)
+        self.addCleanup(stream.cancel)
+        status = self.until(stream, lambda s: s.rls.windows > 0, timeout=5.0)
+        self.assertEqual(status.rls.phase, "estimating")
+        self.assertLess(status.rls.rank, 9)
+        self.assertEqual(len(status.rls.inertia), 6)
+        self.assertEqual(self.node.control.settings.window_s, 0.25)
+        self.assertEqual(self.node.control.max_step, 0.001)
+        stopped = self.stub.Stop(amb_control_pb2.AMBStopRequest(), timeout=2.0)
+        self.assertEqual(stopped.rls.phase, "stopped")
+        self.assertFalse(any(move[0] == "abs" for move in self.rs.moves))
+
+
 class TestHomeAll(AMBNodeTestBase):
     def test_home_all_stops_balance_then_uses_home_commands_for_all_four(self):
         old = self.stub.Execute(BALANCE, timeout=5.0)
@@ -608,6 +630,7 @@ class TestStartupCancellationAndSourceAge(unittest.TestCase):
                 node = AMBControlNode.__new__(AMBControlNode)
                 node.lock = threading.Lock()
                 node.goal = 0
+                node.control = None
                 node.state = amb_control_pb2.AMB_STOP if starting else amb_control_pb2.AMB_BALANCE
                 node.d_good = [0.2] * 4
                 node._fault = mock.Mock(return_value="")

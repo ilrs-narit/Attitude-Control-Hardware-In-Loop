@@ -84,18 +84,23 @@ const specs: Spec[] = [
   },
   { id: "chart-power", names: ["RW1", "RW2", "RW3", "RW4"], goals: false, minSpan: 1, digits: 2, sample: () => four(live.wheels?.power) },
   {
-    // solid: from the mass positions and the geometry; dashed: the Z least-squares estimate
+    // Solid: nominal geometry. Dashed: the current Z or RLS estimate.
     id: "chart-com",
     names: ["x", "y", "z"],
     goals: true,
-    dashed: "LS",
+    dashed: "estimate",
     minSpan: 2,
     digits: 2,
     window: LONG_S,
     every: 0.25,
     sample: () => {
       const a = live.amb;
-      return [...three(a?.com_nominal), ...(a?.com_identified ? three(a.com_est) : nulls(3))];
+      const rls = a?.mode === "rls" ? a.rls : undefined;
+      const rlsEstimate = rls && rls.windows > 0 &&
+        (rls.phase === "estimating" || rls.phase === "complete") &&
+        performance.now() - live.ambAt <= 1000;
+      const estimate = a?.mode === "rls" ? rlsEstimate : a?.com_identified;
+      return [...three(a?.com_nominal), ...three(estimate ? a?.com_est : undefined)];
     },
   },
   {

@@ -33,7 +33,16 @@ export type AmbStatus = {
   homing: boolean;
   busy: number[];
   controller: string;
-  mode: "xy" | "z";
+  mode: "xy" | "z" | "rls";
+  rls?: {
+    phase: string;
+    detail: string;
+    rank: number;
+    windows: number;
+    adjustments: number;
+    com_std: Num[];
+    inertia: Num[];
+  } | null;
   com_est: Num[];
   com_identified: boolean;
   acc: number;

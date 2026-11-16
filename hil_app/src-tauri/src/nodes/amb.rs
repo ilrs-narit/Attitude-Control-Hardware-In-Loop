@@ -7,7 +7,7 @@ use tauri::State;
 use crate::link::{GoalEvent, Rig, Slot};
 use crate::pb::amb::{
     AmbController, AmbGoal, AmbHomeRequest, AmbMode, AmbState, AmbStatus, AmbStatusRequest,
-    AmbStopRequest, AmbWeights, AmbZeroRequest, AmbzSettings,
+    AmbStopRequest, AmbWeights, AmbZeroRequest, AmbzSettings, RlsSettings, RlsStatus,
 };
 use crate::status_text;
 
@@ -24,6 +24,7 @@ pub enum Mode {
     #[default]
     Xy,
     Z,
+    Rls,
 }
 
 /// Q10 and R_MPC (MPC) or R_LQI (LQI) diagonals; travel and tracking limits in metres.
@@ -105,6 +106,8 @@ pub struct AmbGoalIn {
     #[serde(default)]
     z: Option<ZSettings>,
     #[serde(default)]
+    rls: Option<RlsSettings>,
+    #[serde(default)]
     zero_masses: bool,
     #[serde(default)]
     home_all: bool,
@@ -142,9 +145,15 @@ impl TryFrom<AmbGoalIn> for AmbGoal {
             post_balance,
             weights,
             z,
+            rls: if matches!(g.mode, Mode::Rls) {
+                Some(g.rls.ok_or("RLS calibration is required")?)
+            } else {
+                None
+            },
             mode: match g.mode {
                 Mode::Xy => AmbMode::AmbXy as i32,
                 Mode::Z => AmbMode::AmbZ as i32,
+                Mode::Rls => AmbMode::AmbRls as i32,
             },
             acc: g.acc,
         })
@@ -187,6 +196,7 @@ pub struct AmbStatusOut {
     z_batch_target_s: f64,
     z_period_s: f64,
     z_kr: Vec<f64>,
+    rls: Option<RlsStatus>,
 }
 
 impl From<AmbStatus> for AmbStatusOut {
@@ -216,6 +226,8 @@ impl From<AmbStatus> for AmbStatusOut {
             },
             mode: if s.mode == AmbMode::AmbZ as i32 {
                 "z"
+            } else if s.mode == AmbMode::AmbRls as i32 {
+                "rls"
             } else {
                 "xy"
             },
@@ -233,6 +245,7 @@ impl From<AmbStatus> for AmbStatusOut {
             z_batch_target_s: s.z_batch_target_s,
             z_period_s: s.z_period_s,
             z_kr: s.z_kr,
+            rls: s.rls,
         }
     }
 }
@@ -320,6 +333,7 @@ mod tests {
             post_balance,
             weights,
             z: None,
+            rls: None,
             zero_masses: false,
             home_all: false,
             mode: Mode::Xy,
@@ -490,6 +504,7 @@ mod tests {
                 post_balance: true,
                 weights: None,
                 z: None,
+                rls: None,
                 zero_masses: false,
                 home_all: false,
                 mode: Mode::Xy,

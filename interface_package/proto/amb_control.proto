@@ -21,6 +21,7 @@ enum AMBController {
 enum AMBMode {
     AMB_XY = 0;
     AMB_Z = 1; // batch least squares of the supplied LeastSquare.m reference
+    AMB_RLS = 2;
 }
 
 // weights and limits of the normal MPC and the LQI (Q10, R_MPC or R_LQI,
@@ -44,6 +45,33 @@ message AMBZSettings {
     double d_track_tol = 5;     // m, a mass farther than this from its target restarts the batch, above 0 (0.001)
 }
 
+message RlsSettings {
+    repeated double rail_axes = 1; // body XYZ rows, motor IDs 1–4 columns
+    repeated double wheel_inertia = 2; // kg·m² in motor order, empty uses nominal inertia
+    repeated double desired_com = 3; // m from bearing pivot
+    optional double window_s = 4;
+    optional double min_s = 5;
+    optional double max_s = 6;
+    optional double stable_s = 7;
+    optional double regression_std = 8;
+    optional double max_condition = 9;
+    optional double max_prediction_nis = 10;
+    optional double gain = 11;
+    optional double max_step = 12; // m
+    optional double settle_s = 13;
+    optional double com_tolerance = 14; // m
+}
+
+message RlsStatus {
+    string phase = 1;
+    string detail = 2;
+    uint32 rank = 3;
+    uint32 windows = 4;
+    uint32 adjustments = 5;
+    repeated double com_std = 6; // m, XYZ
+    repeated double inertia = 7; // kg·m², Jxx Jyy Jzz Jxy Jxz Jyz
+}
+
 message AMBGoal {
     double roll = 1;                // rad, the roll to hold, 0 for level
     double pitch = 2;               // rad, the pitch to hold
@@ -55,6 +83,7 @@ message AMBGoal {
     reserved 8;                     // lqi_weights of the old 5-state LQI, use weights
     reserved "lqi_weights";
     AMBZSettings z = 9;             // Z mode only; omitted keeps the defaults
+    RlsSettings rls = 10;
 }
 
 message AMBStatus {
@@ -88,6 +117,7 @@ message AMBStatus {
     double z_batch_target_s = 27;     // s per batch of this goal
     double z_period_s = 28;           // s between samples of this goal
     repeated double z_kr = 29;        // x y z Kr of this goal
+    RlsStatus rls = 30;
 }
 
 message AMBStopRequest {}

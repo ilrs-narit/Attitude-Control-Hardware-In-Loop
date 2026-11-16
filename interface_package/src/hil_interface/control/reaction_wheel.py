@@ -34,6 +34,16 @@ class ReactionWheelControl:
         self._pinv_map_matrix = np.linalg.pinv(self._map_matrix)
         self.PD_gain_setter(0.5, 0.5, 0.5, 1, 1, 1)
 
+    @property
+    def wheel_axes(self):
+        """Positive wheel spin axes as columns in the body frame."""
+        return self._map_matrix.copy()
+
+    @property
+    def inertia_matrix(self):
+        """Nominal platform inertia tensor in kg·m²."""
+        return np.diag([self._Ixx, self._Iyy, self._Izz])
+
     def _torque_mapping_cal(self):
         """Build the 3x4 matrix that maps the motor torques to the torque on the wheels.
 

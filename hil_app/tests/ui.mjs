@@ -145,6 +145,41 @@ try {
   assert.equal(await evaluate("document.getElementById('amb-z-note').textContent"), "collecting");
   assert.match(await evaluate("document.getElementById('amb-z-result').textContent"), /^CoM .* masses moved/);
   await radio("amb-run", "STOP");
+  await radio("amb-mode", "rls");
+  assert.equal(await evaluate("document.getElementById('amb-rls-settings').hidden"), false);
+  const railDefaults = await evaluate("[1,2,3,4].map(k => document.getElementById('amb-rls-rail-' + k).value)");
+  assert.deepEqual(railDefaults.map(v => v.split(" ").map(Math.sign)),
+    [[1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, -1]]);
+  for (const value of railDefaults) assert.ok(Math.abs(Math.hypot(...value.split(" ").map(Number)) - 1) < 1e-6);
+  const rlsCalls = (await calls("amb_execute")).length;
+  await fill("amb-rls-rail-1", "");
+  await click("balance");
+  assert.equal((await calls("amb_execute")).length, rlsCalls, "RLS requires rail calibration");
+  for (const [index, axis] of ["1 0 0", "0 1 0", "0 0 1", "-1 0 0"].entries()) {
+    await fill(`amb-rls-rail-${index + 1}`, axis);
+  }
+  await fill("amb-rls-com", "0 0 -1");
+  await fill("amb-rls-max_step", "1.5");
+  await click("balance"); await pause();
+  const rlsGoal = (await calls("amb_execute")).at(-1).args.goal;
+  assert.equal(rlsGoal.mode, "rls");
+  assert.deepEqual(rlsGoal.rls, {
+    rail_axes: [1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1, 0],
+    wheel_inertia: [], desired_com: [0, 0, -.001], max_step: .0015,
+  });
+  await evaluate("Object.assign(__test.amb, {rls:{phase:'estimating',detail:'collecting',rank:7,windows:5,adjustments:0,com_std:[.0001,.0001,.0001],inertia:[3,3,4,0,0,0]}}); __test.emit()");
+  await pause();
+  assert.match(await evaluate("document.getElementById('amb-rls-status').textContent"), /estimating.*rank 7\/9/);
+  await evaluate("Object.assign(__test.amb, {com_est:[.00123,.00234,-.00345],com_identified:false}); __test.emit()");
+  await click("nav-graphs"); await pause(); await pause();
+  const comLegend = () => evaluate("[...document.querySelectorAll('#chart-com .u-value')].map(cell => cell.textContent)");
+  assert.deepEqual((await comLegend()).slice(-3), ["1.23", "2.34", "-3.45"]);
+  await evaluate("__test.amb.rls.phase = 'moving'; __test.emit()");
+  await pause(); await pause();
+  assert.deepEqual((await comLegend()).slice(-3), ["—", "—", "—"]);
+  await click("nav-fly");
+  await evaluate("delete __test.amb.rls");
+  await radio("amb-run", "STOP");
   await radio("amb-mode", "xy");
   await fill("amb-du-max", 3.5); await fill("amb-track-tol", 0.5);
   const ambCount = (await calls("amb_execute")).length;
