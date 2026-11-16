@@ -15,6 +15,8 @@ export type RwStatus = {
   torque: Num[];
   wheel_torques: Num[];
   failed: boolean[];
+  /** Nm on the body x y z from the measured wheel torques (Km x I) */
+  measured_torque: Num[];
 };
 export type AmbStatus = {
   seq: number;

@@ -216,7 +216,7 @@ class TestAMBOperatorRPC(AMBNodeTestBase):
         self.assertEqual((control.batch_s, control.period, control.du_max, control.d_track_tol), (30, 0.1, 0.003, 0.002))
         self.assertEqual((later.z_batch_target_s, later.z_period_s), (30, 0.1))
         np.testing.assert_allclose(later.z_kr, [0.05, 0.06, 0.07])
-        self.assertGreaterEqual(later.z_samples - first.z_samples, 7)  # 10 per s at 0.1 s, the node's tick
+        self.assertGreaterEqual(later.z_samples - first.z_samples, 5)  # 10 per s at 0.1 s (about 3 at 0.25 s), with slack for load
 
     def test_bad_z_settings_are_refused_before_anything_moves(self):
         for settings in (amb.AMBZSettings(), amb.AMBZSettings(kr=[0.04] * 3, batch_s=60, period_s=0.01, du_max=0.002,

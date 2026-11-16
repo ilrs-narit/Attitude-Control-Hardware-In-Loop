@@ -47,6 +47,7 @@ message RWStatus {
     RWController controller = 9;   // of the running goal, RW_PD for RW_MANUAL and RW_STOP
     repeated double wheel_torques = 10;   // Nm, the 4 torques sent to wheels 1-4 in this step (u), 0 in RW_STOP
     repeated bool failed = 11; // confirmed commanded failures, wheel 1-4
+    repeated double measured_torque = 12; // Nm on the body x y z from the measured wheel torques (Km x motor current): -map_matrix @ measured; empty without fresh telemetry of all 4
 }
 
 message RWStopRequest {}
