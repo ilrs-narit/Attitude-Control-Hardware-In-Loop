@@ -201,8 +201,79 @@ hardware (this needs `requirements.txt` too).
 
 ## Updating the rig
 
-The rig computer cannot pull from GitHub. Push the commit to it from the
-laptop over ssh, then fast-forward its branch:
+### Continuous integration
+
+The [Simulated rig tests workflow](../../.github/workflows/tests.yml) runs on
+pushes and pull requests, and can be started from GitHub Actions with **Run
+workflow**. Both jobs must pass before updating the rig:
+
+- Python 3.12 installs the server requirements and runs the existing driver,
+  controller, TLS/gRPC, recorder and UI tests with simulated hardware.
+- The desktop job builds the TypeScript frontend, runs Rust Clippy and tests
+  against `Cargo.lock`, and runs the browser UI tests with simulated Tauri IPC.
+  It installs the [Tauri Linux build dependencies](https://v2.tauri.app/start/prerequisites/#linux)
+  and protobuf compiler on Ubuntu 24.04; it does not build mobile targets.
+
+After both jobs pass, pushes to `Interface` (or a manual run on `Interface`)
+deploy the exact tested commit using a self-hosted runner on Latte with label
+`hil-latte`. Pull requests and other branches never run the deployment job.
+Tests run on GitHub-hosted runners; only deployment runs on Latte. The runner
+makes outbound HTTPS connections, so a WiFi IP change needs no CI secret update
+and no inbound port forwarding. Use the rig's current IP for manual SSH commands.
+
+The deploy script requires a clean production checkout on `Interface` and a
+fast-forward from its current commit. It refuses divergent history or local
+edits. It also refuses changes to requirements, package metadata or service
+units: install those manually with the steps below before retrying. Frontend,
+test and documentation-only updates do not restart the server.
+
+For server updates, read-only RPCs must show stopped RW/AMB controllers, fresh
+hardware telemetry, wheels at rest and unchanged mass positions over one second.
+The script then fast-forwards `~/HIL_Interface`, restarts the three services and
+checks each service and fresh RPC telemetry on both loopback and authenticated
+TLS ports 50061–50063 using the existing local certificate and token. A failure restores the previous
+commit and restarts it, without discarding local edits. Deployments are serialized
+and a new push does not cancel a deployment already running. Keep the rig idle
+until deployment finishes; the preflight check does not lock out operator commands.
+
+### One-time Latte runner setup
+
+This requires the repository owner's GitHub access and sudo on Latte. See
+[GitHub's runner setup](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners).
+
+1. On GitHub, open **Settings → Actions → Runners → New self-hosted runner**;
+   select **Linux / x64**. Run the displayed download/checksum/extract commands
+   on Latte as `lunarteam`, in a dedicated directory such as `~/actions-runner`.
+   Keep it outside `~/HIL_Interface`.
+2. Run the displayed `./config.sh` command with its short-lived registration
+   token, adding `--name latte --labels hil-latte --unattended`. Do not commit or
+   paste that token into source code. No hardware TLS token is needed by CI.
+3. From the runner directory, install and start its service:
+
+   ```bash
+   sudo ./svc.sh install lunarteam
+   sudo ./svc.sh start
+   ```
+
+4. Use `sudo visudo -f /etc/sudoers.d/hil-deploy` to allow exactly the restart
+   used by the deploy script (the command must remain on one line):
+
+   ```sudoers
+   lunarteam ALL=(root) NOPASSWD: /usr/bin/systemctl restart hil-hardware hil-rw-control hil-amb-control
+   ```
+
+5. Reconcile any Latte-only commits into `Interface` and ensure its checkout is
+   clean. Do not force-reset the production branch. Confirm the runner shows
+   **Idle** in GitHub, stop rig activity, then push a tested commit to `Interface`.
+
+Only trusted repository writers should be able to change this deployment
+workflow; a runner on Latte executes those writers' code as `lunarteam`. These
+checks do not replace validation on powered hardware.
+
+### Deploying a tested commit
+
+Without a configured runner, push the tested commit from the laptop over SSH,
+then fast-forward the rig's branch; this needs no GitHub credentials on the rig:
 
 ```bash
 # on the laptop, in the repo
