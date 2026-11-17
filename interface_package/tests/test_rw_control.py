@@ -205,6 +205,13 @@ class TestGoals(RWNodeTestBase):
         status = self.stub.Stop(rw_control_pb2.RWStopRequest(), timeout=1.0)
         self.assertEqual(list(status.wheel_torques), [0.0] * 4)
 
+    def test_status_has_the_body_torque_of_the_measured_wheel_torques(self):
+        stream = self.stub.SubscribeStatus(rw_control_pb2.RWStatusRequest(), timeout=3.0)
+        self.addCleanup(stream.cancel)
+        status = next(s for s in stream if len(s.measured_torque) == 3)
+        wheels = [0.01, 0.02, 0.03, 0.04]  # FakeRW: Km x motor current of wheels 1-4
+        np.testing.assert_allclose(status.measured_torque, -self.node.control._map_matrix @ wheels)
+
     def test_goal_without_a_controller_runs_the_pd(self):
         stream, statuses = self.execute(HOVER, 5)
         stream.cancel()

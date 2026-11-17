@@ -527,8 +527,8 @@ class UINode:
                         ("RW1", "RW2", "RW3", "RW4"), "rpm", min_span=100.0),
             "wheel_torque": Plot(pg, graphs.addPlot(row=1, col=1), "Wheel torque, mNm   dashed: commanded u",
                                  ("RW1", "RW2", "RW3", "RW4"), "mNm", min_span=2.0, setpoints=True),
-            "torque": Plot(pg, graphs.addPlot(row=2, col=0), "Body torque commanded, mNm",
-                           ("x", "y", "z"), "mNm", min_span=2.0),
+            "torque": Plot(pg, graphs.addPlot(row=2, col=0), "Body torque, mNm   solid: measured Km·I   dashed: commanded",
+                           ("x", "y", "z"), "mNm", min_span=2.0, setpoints=True),
             "masses": Plot(pg, graphs.addPlot(row=2, col=1), "Mass position, m   dashed: AMB target",
                            ("M1", "M2", "M3", "M4"), "m", min_span=0.01, setpoints=True),
         }
@@ -1022,8 +1022,10 @@ class UINode:
             else (math.nan,) * 4
         self.plots["wheel_torque"].add(((math.nan,) * 4 if tele is None else
                                         tuple(1000 * m.torque for m in tele[1].motors)) + u)
-        self.plots["torque"].add((math.nan,) * 3 if status is None else
-                                 tuple(1000 * t for t in (status.torque_x, status.torque_y, status.torque_z)))
+        measured = tuple(1000 * t for t in status.measured_torque) \
+            if status is not None and len(status.measured_torque) == 3 else (math.nan,) * 3
+        self.plots["torque"].add(measured + ((math.nan,) * 3 if status is None else
+                                             tuple(1000 * t for t in (status.torque_x, status.torque_y, status.torque_z))))
         targets = tuple(amb_status.targets) if amb_running and len(amb_status.targets) == 4 else (math.nan,) * 4
         self.plots["masses"].add(((math.nan,) * 4 if masses is None else
                                   (masses[1].dist_one, masses[1].dist_two, masses[1].dist_three,

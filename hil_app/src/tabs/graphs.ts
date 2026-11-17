@@ -62,12 +62,14 @@ const specs: Spec[] = [
     },
   },
   {
+    // solid: from the measured wheel torques (Km x I); dashed: commanded
     id: "chart-torque",
     names: ["x", "y", "z"],
-    goals: false,
+    goals: true,
+    dashed: "cmd",
     minSpan: 2,
     digits: 1,
-    sample: () => (live.rw ? live.rw.torque.map(ms) : nulls(3)),
+    sample: () => [...three(live.rw?.measured_torque), ...(live.rw ? live.rw.torque.map(ms) : nulls(3))],
   },
   {
     id: "chart-masses",

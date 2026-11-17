@@ -52,7 +52,7 @@ try {
     window.__test = { calls: [], channels: {}, seq: 1, failed: [false,false,false,false], holdMass: false };
     const t = window.__test;
     t.weights = ['lqr','mpc','exmpc'].map(controller => ({controller, q:[100,100,100,10,10,10],r:[100,100,100,100]}));
-    t.rw = {seq:1,state:'STOP',holding:false,reason:'',goal:0,controller:'PD',torque:[0,0,0],wheel_torques:[0,0,0,0],failed:t.failed};
+    t.rw = {seq:1,state:'STOP',holding:false,reason:'',goal:0,controller:'PD',torque:[0,0,0],wheel_torques:[0,0,0,0],failed:t.failed,measured_torque:[0,0,0]};
     t.amb = {seq:1,state:'STOP',reason:'',goal:0,cycle:0,tracking:true,roll_est:0,pitch_est:0,targets:[],centering:false,zeroing:false,homing:false,busy:[],controller:'MPC',mode:'xy',com_est:[0,0,-.005],com_identified:false,com_nominal:[0,0,-.005],z_batch_s:0,z_samples:0,z_rank:0,z_condition:0,z_tilt_span:[],z_note:'',z_result:'',z_batch_target_s:0,z_period_s:0,z_kr:[]};
     t.emit = () => {
       const seq = ++t.seq;

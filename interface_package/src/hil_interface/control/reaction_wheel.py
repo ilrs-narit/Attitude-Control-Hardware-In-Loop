@@ -9,10 +9,12 @@ class ReactionWheelControl:
     """Attitude controllers for the 4 reaction wheel pyramid.
 
     The state is x = [q_e.x, q_e.y, q_e.z, w_e.x, w_e.y, w_e.z]: the vector part
-    of the attitude error quaternion and the rate error, both in the body frame.
+    of the attitude error quaternion and the rate error, both in the body frame,
+    with the textbook convention q_e = conj(q_d) * q_c and w_e = w_c - w_d
+    (Wie, Markley), so the error dynamics are q_e_dot = 0.5 * w_e and
+    J w_e_dot = body torque.
     Every controller returns the 4 wheel torques [Nm] to command the motors.
-    The body gets the opposite of the motor torque, and the signs in the
-    controllers already account for it.
+    The body gets the opposite of the motor torque: body torque = -map_matrix @ u.
     """
     def __init__(self, sf = 100):
         """Set the rig constants, build the torque mapping and set the default PD gains.
@@ -20,7 +22,7 @@ class ReactionWheelControl:
         Args:
             sf: sampling frequency [Hz] the controllers run at.
         """
-        self._beta = self._deg_to_rad(36)
+        self._beta = np.deg2rad(32)
         self._Ixx = 2.9953719874
         self._Iyy = 2.8885735238
         self._Izz = 4.6605057746
@@ -32,19 +34,16 @@ class ReactionWheelControl:
         self._pinv_map_matrix = np.linalg.pinv(self._map_matrix)
         self.PD_gain_setter(0.5, 0.5, 0.5, 1, 1, 1)
 
-    def _deg_to_rad(self, deg):
-        """Convert degrees to radians."""
-        return math.radians(deg)
-
     def _torque_mapping_cal(self):
-        """Build the 3x4 matrix that maps wheel torques to body torque.
+        """Build the 3x4 matrix that maps the motor torques to the torque on the wheels.
 
-        Wheels sit in a pyramid tilted by beta = 36 deg: body torque = map_matrix @ wheel torques.
+        Wheels sit in a pyramid tilted by beta = 36 deg. The body gets the
+        opposite: body torque = -map_matrix @ wheel torques.
         """
         cos_beta = math.cos(self._beta)
         sin_beta = math.sin(self._beta)
 
-        # 3x4 pyramid mapping: body torque = map_matrix @ wheel torques
+        # 3x4 pyramid mapping: wheel torque = map_matrix @ motor torques, body torque = -wheel torque
         return np.array(
             [
                 [-cos_beta, 0, cos_beta, 0],
@@ -91,13 +90,14 @@ class ReactionWheelControl:
             w_d: desired rate [rad/s], 3 values in the desired frame.
 
         Returns:
-            q_e: error quaternion conj(q_c) * q_d, taking the short way (q_e.w >= 0).
-            w_e: rate error w_d - w_c in the body frame, 3 values [rad/s].
+            q_e: error quaternion conj(q_d) * q_c, the current attitude seen from the
+                desired one, taking the short way (q_e.w >= 0).
+            w_e: rate error w_c - w_d in the body frame, 3 values [rad/s].
         """
-        q_e = (q_c.conjugate() * q_d).normalized()
+        q_e = (q_d.conjugate() * q_c).normalized()
         if q_e.w < 0:
-            q_e = -q_e  # q and -q are the same attitude, take the short way
-        w_e = quaternion.rotate_vectors(q_e, np.asarray(w_d, float)) - np.asarray(w_c, float)
+            q_e = -q_e  
+        w_e = np.asarray(w_c, float) - quaternion.rotate_vectors(q_e.conjugate(), np.asarray(w_d, float))
         return q_e, w_e
     
     # === Control system === 
@@ -133,12 +133,13 @@ class ReactionWheelControl:
         """
         q_e, w_e = self._error_calculation(q_c, w_c, q_d, w_d)
         
-        # the motor torque reacts opposite on the body, so both terms are negative
+        # textbook PD on the body: body torque = -kp * q_e - kd * w_e
         t_x = -2.0 * (q_e.w * q_e.x * self._kp_x) - (w_e[0] * self._kd_x)
         t_y = -2.0 * (q_e.w * q_e.y * self._kp_y) - (w_e[1] * self._kd_y)
         t_z = -2.0 * (q_e.w * q_e.z * self._kp_z) - (w_e[2] * self._kd_z)
-        
-        torque_axis = self._inverse_torque_map(t_x, t_y, t_z)
+
+        # the body gets the opposite of the motor torque, so command the opposite
+        torque_axis = self._inverse_torque_map(-t_x, -t_y, -t_z)
         return torque_axis
         
     def LQR_gain_calculation(self, Q_matrix, R_matrix):
@@ -161,17 +162,10 @@ class ReactionWheelControl:
         A[1, 4] = 0.5
         A[2, 5] = 0.5
 
+        # J w_e_dot = body torque = -map_matrix @ u
+        inertia = np.array([self._Ixx, self._Iyy, self._Izz])
         B = np.zeros([6, 4])
-        B[3, 0] = -np.cos(self._beta)/self._Ixx
-        B[3, 2] = np.cos(self._beta)/self._Ixx
-
-        B[4, 1] = -np.cos(self._beta)/self._Iyy
-        B[4, 3] = np.cos(self._beta)/self._Iyy
-
-        B[5, 0] = np.sin(self._beta)/self._Izz
-        B[5, 1] = np.sin(self._beta)/self._Izz
-        B[5, 2] = np.sin(self._beta)/self._Izz
-        B[5, 3] = np.sin(self._beta)/self._Izz
+        B[3:6, :] = -self._map_matrix / inertia[:, None]
         B *= self._wheel_mask
 
         sys_c = ct.ss(A, B, np.eye(6), np.zeros((6,4)))

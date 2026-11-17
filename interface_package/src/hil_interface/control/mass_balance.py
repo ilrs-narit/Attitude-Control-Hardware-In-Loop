@@ -244,6 +244,10 @@ def zoh_model(d_op, weights=None, period=None):
         raise ValueError(f"weights {weights}: no terminal cost, {error}") from error
     if not (np.all(np.isfinite(pf)) and np.all(np.isfinite(k))):
         raise ValueError(f"weights {weights}: no finite terminal cost")
+    # Some BLAS builds return a finite but non-stabilizing solution (q of 0: the integrators
+    # stay at 1) instead of raising, so check the closed loop itself; the defaults give about 0.91.
+    if np.max(np.abs(np.linalg.eigvals(ad - bd @ k))) >= 1 - 1e-6:
+        raise ValueError(f"weights {weights}: the LQI does not stabilize the model")
     return dict(ad=ad, bd=bd, gd=gd, q=q, r=r, pf=(pf + pf.T) / 2, k=k,
                 n=N_MPC, du_max=w["du_max"] * period / MPC_REFERENCE_PERIOD,
                 d_track_tol=w["d_track_tol"], d_op=d_op.copy(), period=period, bias=bias)

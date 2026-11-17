@@ -107,6 +107,8 @@ pub struct RwStatusOut {
     /// Nm sent to wheels 1-4 (u)
     wheel_torques: Vec<f64>,
     failed: Vec<bool>,
+    /// Nm on the body x y z from the measured wheel torques (Km x I), empty without telemetry
+    measured_torque: Vec<f64>,
 }
 
 impl From<RwStatus> for RwStatusOut {
@@ -126,6 +128,7 @@ impl From<RwStatus> for RwStatusOut {
             torque: [s.torque_x, s.torque_y, s.torque_z],
             wheel_torques: s.wheel_torques,
             failed: s.failed,
+            measured_torque: s.measured_torque,
         }
     }
 }

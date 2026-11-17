@@ -301,6 +301,17 @@ class RWControlNode:
             # the hardware node sets 0 A when it stops, so a dead node is safe
             self.reason = f"{reason}, 0 Nm not sent: {error.code().name}"
 
+    def _measured_torque(self):
+        """Nm on the body x y z from the measured wheel torques (Km x motor current),
+        () without fresh telemetry of all 4 wheels"""
+        tele = self.newest["rwtele"]
+        if tele is None or time.monotonic() - tele[1] > STREAM_TIMEOUT:
+            return ()
+        wheels = [m.torque for m in sorted(tele[0].motors, key=lambda m: m.motor_id)]
+        if len(wheels) != 4 or not all(math.isfinite(t) for t in wheels):
+            return ()
+        return -self.control._map_matrix @ wheels  # the body gets the opposite of the wheels
+
     def _status(self):
         """Status of now. Caller holds self.lock
 
@@ -318,6 +329,7 @@ class RWControlNode:
             controller=self.controller,
             wheel_torques=self.wheel_u,
             failed=self.failed,
+            measured_torque=self._measured_torque(),
         )
         status.header.stamp.FromNanoseconds(time.time_ns())
         status.header.seq = self.seq
