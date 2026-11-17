@@ -37,6 +37,7 @@ import threading
 import time
 
 import grpc
+import numpy as np
 
 from ..grpc_gen import amb_control_pb2, amb_control_pb2_grpc, hardware_pb2, hardware_pb2_grpc
 from ..control.mass_balance import (
@@ -90,6 +91,9 @@ RECONNECT_PERIOD = 1.0  # s between tries when the hardware node is not there
 # -38 deg. Pitch not measured yet, kept
 ROLL_SIGN = -1.0
 PITCH_SIGN = 1.0
+# Rotation by pi about Y, its own inverse. The RLS API uses IMU coordinates.
+_IMU_TO_AMB = np.array([-1.0, 1.0, -1.0])
+_RLS_INERTIA_SIGNS = np.array([1., 1., 1., -1., 1., -1.])
 
 STOP, BALANCE = amb_control_pb2.AMB_STOP, amb_control_pb2.AMB_BALANCE
 CONTROLLERS = {amb_control_pb2.AMB_MPC: "mpc", amb_control_pb2.AMB_LQI: "lqi"}
@@ -145,10 +149,16 @@ def _rls_controller(request, positions):
     if request is None or len(request.rail_axes) != 12:
         raise ValueError("RLS requires four calibrated body-frame rail axes")
     rw = ReactionWheelControl()
+    rail_axes = np.asarray(request.rail_axes).reshape(3, 4)
+    desired_com = np.asarray(list(request.desired_com) or [0., 0., 0.])
+    if desired_com.shape != (3,):
+        raise ValueError("RLS target CoM requires three coordinates")
     cal = Calibration(
-        total_mass=26.7, moving_masses=[0.25] * 4, wheel_axes=rw.wheel_axes,
-        rail_axes=[request.rail_axes[i:i+4] for i in (0, 4, 8)],
+        total_mass=26.7, moving_masses=[0.25] * 4,
+        wheel_axes=_IMU_TO_AMB[:, None] * rw.wheel_axes,
+        rail_axes=_IMU_TO_AMB[:, None] * rail_axes,
         wheel_inertia=list(request.wheel_inertia) or None,
+        gravity_reference=_IMU_TO_AMB * [0., 0., 9.81],
     )
     options = {field.name: value for field, value in request.ListFields()
                if field.has_presence}
@@ -156,8 +166,9 @@ def _rls_controller(request, positions):
              if key in options}
     if moves.get("max_step", 0.002) > 0.002:
         raise ValueError("Maximum RLS move is 2 mm per rail")
-    return MassBalanceRLS(cal, rw.inertia_matrix, positions, settings=RLSSettings(**options),
-                          desired_com=list(request.desired_com) or (0., 0., 0.), **moves)
+    initial_j = rw.inertia_matrix * np.outer(_IMU_TO_AMB, _IMU_TO_AMB)
+    return MassBalanceRLS(cal, initial_j, positions, settings=RLSSettings(**options),
+                          desired_com=_IMU_TO_AMB * desired_com, **moves)
 
 
 class AMBControlNode:
@@ -386,14 +397,16 @@ class AMBControlNode:
         rls = self.control if isinstance(self.control, MassBalanceRLS) else None
         if rls is not None:
             identified = rls.estimator.converged
-            com = rls.estimator.com_est if rls.estimator.windows else ()
+            com = _IMU_TO_AMB * rls.estimator.com_est if rls.estimator.windows else ()
+            if valid_positions:
+                nominal = _IMU_TO_AMB * nominal
         status = amb_control_pb2.AMBStatus(
             state=self.state,
             reason=self.reason,
             goal=self.goal,
             cycle=self.control.cycle if self.control else 0,
             tracking=self.tracking,
-            roll_est=(1.0 if rls is not None else ROLL_SIGN) * x_est[0],
+            roll_est=ROLL_SIGN * x_est[0],
             pitch_est=PITCH_SIGN * x_est[1],
             targets=self.targets,
             centering=self.state == BALANCE and self.control is None and not self.zeroing,
@@ -422,7 +435,7 @@ class AMBControlNode:
             status.rls.CopyFrom(amb_control_pb2.RlsStatus(
                 phase=rls.phase.value, detail=rls.reason, rank=est.rank, windows=est.windows,
                 adjustments=rls.rounds, com_std=est.std[6:] if est.windows else (),
-                inertia=est.theta[:6] if est.windows else (),
+                inertia=_RLS_INERTIA_SIGNS * est.theta[:6] if est.windows else (),
             ))
         status.header.stamp.FromNanoseconds(time.time_ns())
         status.header.seq = self.seq
@@ -547,8 +560,10 @@ class AMBControlNode:
                 sample = samples.pop()
                 if sample is None:
                     break
-                if sample[0] >= self.rls_sample_start:
-                    control.observe(*sample)
+                stamp, rpy, rates, rpm = sample
+                if stamp >= self.rls_sample_start:
+                    # Conjugating the ZYX rotation by the Y half-turn reverses roll and yaw.
+                    control.observe(stamp, _IMU_TO_AMB * rpy, _IMU_TO_AMB * rates, rpm)
         targets = control.tick(positions, now, commands_accepted=not self.busy)
         self.tracking = control.phase == Phase.ESTIMATING
         if self.tracking and not was_estimating:
