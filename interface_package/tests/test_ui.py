@@ -198,7 +198,9 @@ class TestRWClient(RWNodeTestBase):
         self.client.execute(HOVER)
         self.wait_for(lambda status, age, error: status, "no status")
         self.client.close()
-        time.sleep(0.1)
+        deadline = time.monotonic() + 2  # the node notices the closed stream asynchronously; CI can be slow
+        while self.node.state != rw_control_pb2.RW_STOP and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual((self.node.state, self.node.reason), (rw_control_pb2.RW_STOP, "goal stream closed"))
         self.assertEqual(self.rw.torques[-1], (0.0, 0.0, 0.0, 0.0))
 
