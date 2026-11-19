@@ -72,10 +72,41 @@ class NonLinearReactionWheelControl:
         self.B = np.array(ca.Function('B_matrix', [self.x, self.h], [B_expr])(np.zeros(6), np.zeros(4)))
 
         # === Tuning ===
-        self.Q = np.diag([10.0, 10.0, 10.0, 5.0, 5.0, 5.0]) if Q is None else np.asarray(Q, float)
-        self.R = np.eye(4) if R is None else np.asarray(R, float)
+        self.Q = np.diag([10.0, 10.0, 10.0, 5.0, 5.0, 5.0])
+        self.R = np.eye(4)
+        self.SDRE_Gain_setter(Q, R)     # validate and apply user weights, if given
         self.tau_max = tau_max          # wheel torque limit [N*m]
         self.Ts = Ts                    # control sample time [s]; None = continuous-time SDRE
+
+    def SDRE_Gain_setter(self, Q=None, R=None):
+        """Set the LQR weights used by the SDRE law.
+
+        Args:
+            Q: state weight, 6x6 matrix or 6 diagonal values; None keeps the current one.
+            R: input weight, 4x4 matrix or 4 diagonal values; None keeps the current one.
+
+        Raises:
+            ValueError: wrong shape, Q not symmetric positive semi-definite,
+                or R not symmetric positive definite.
+        """
+        if Q is not None:
+            Q = np.array(Q, dtype=float)    # copy, so later caller edits don't leak in
+            if Q.ndim == 1:
+                Q = np.diag(Q)
+            if Q.shape != (6, 6):
+                raise ValueError(f"Q must be 6x6 (or 6 diagonal values), got {Q.shape}")
+            if not np.allclose(Q, Q.T) or np.linalg.eigvalsh(Q).min() < -1e-12:
+                raise ValueError("Q must be symmetric positive semi-definite")
+            self.Q = Q
+        if R is not None:
+            R = np.array(R, dtype=float)
+            if R.ndim == 1:
+                R = np.diag(R)
+            if R.shape != (4, 4):
+                raise ValueError(f"R must be 4x4 (or 4 diagonal values), got {R.shape}")
+            if not np.allclose(R, R.T) or np.linalg.eigvalsh(R).min() <= 0:
+                raise ValueError("R must be symmetric positive definite")
+            self.R = R
 
     def SDRE_controller(self, q_c, w_c, q_d, w_d, h_c):
         """Wheel torque command from the SDRE law u = -K(x, h) x.
@@ -110,6 +141,16 @@ class NonLinearReactionWheelControl:
         u = -K @ x_e
 
         return np.clip(u, -self.tau_max, self.tau_max)
+
+
+    def NMPC_controller(self, q_c, w_c, q_d, w_d, h_c):
+
+
+
+
+
+
+
 
     @staticmethod
     def _zero_order_hold(A, B, Ts):
