@@ -11,7 +11,7 @@ let ws;
 try {
   const endpoint = await new Promise((resolve, reject) => {
     let stderr = "";
-    const timeout = setTimeout(() => reject(new Error("Chrome did not start")), 10000);
+    const timeout = setTimeout(() => reject(new Error("Chrome did not start")), 30000);
     chrome.stderr.on("data", (data) => {
       stderr += data;
       const url = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/)?.[1];
