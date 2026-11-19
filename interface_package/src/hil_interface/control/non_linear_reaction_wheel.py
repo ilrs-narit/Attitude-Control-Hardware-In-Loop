@@ -5,6 +5,8 @@ import quaternion
 
 
 class NonLinearReactionWheelControl:
+    _NMPC_LIMIT_OFF = 1e6           # finite stand-in for an np.inf (switched off) NMPC limit
+
     def __init__(self, Q=None, R=None, tau_max=0.5, Ts=0.01,
                  omega_max=6000 * 2 * np.pi / 60, nmpc_N=20, nmpc_dt=0.1):
         # ================= SHARED: physical properties and limits =================
@@ -32,6 +34,10 @@ class NonLinearReactionWheelControl:
         self.nmpc_Q_w = np.array([50.0, 50.0, 50.0])        # body rate error (diagonal)
         self.nmpc_R = np.array([1.0, 1.0, 1.0, 1.0])        # wheel torque (diagonal)
         self.nmpc_w_h = 1e-3                                # wheel momentum
+        # NMPC-only constraints (np.inf = off); set with NMPC_Constraint_setter.
+        # tau_max and omega_max above are the shared limits.
+        self.nmpc_w_max = np.full(3, np.inf)    # [rad/s] body rate limit per axis
+        self.nmpc_du_max = np.full(4, np.inf)   # [N*m] max torque change per step, per wheel
         self.nmpc_ok = True             # False when the last NMPC solve did not converge
         self.nmpc_X = None              # predicted state trajectory from the last solve
         self._nmpc = None
@@ -223,12 +229,52 @@ class NonLinearReactionWheelControl:
     # NMPC only
     # ======================================================================
 
+    def NMPC_Constraint_setter(self, tau_max=None, omega_max=None, w_max=None, du_max=None):
+        """Set the NMPC constraints. None keeps the current value.
+
+        Takes effect on the next NMPC_controller call, with no rebuild.
+
+        Args:
+            tau_max: wheel torque limit [N*m], > 0. Shared: SDRE clips to it too.
+            omega_max: wheel speed limit [rad/s], > 0. Shared. Gives h_max = J_w * omega_max.
+            w_max: body rate limit [rad/s], one value or 3 (per axis); np.inf turns it off.
+            du_max: max change of each wheel torque per nmpc_dt step [N*m], one value
+                or 4 (per wheel); np.inf turns it off. The first step is measured
+                from the torque applied on the previous call.
+
+        Raises:
+            ValueError: a value is not positive, is NaN, is the wrong size, or
+                tau_max / omega_max is infinite.
+        """
+        def check(name, value, size, allow_inf):
+            arr = np.array(value, dtype=float)
+            try:
+                arr = np.broadcast_to(arr, (size,)).copy()
+            except ValueError:
+                raise ValueError(f"{name} must be one value or {size} values, got shape {arr.shape}")
+            if np.any(np.isnan(arr)) or np.any(arr <= 0):
+                raise ValueError(f"{name} must be > 0, got {value}")
+            if not allow_inf and np.any(np.isinf(arr)):
+                raise ValueError(f"{name} must be finite, got {value}")
+            return arr
+
+        if tau_max is not None:
+            self.tau_max = float(check('tau_max', tau_max, 1, False)[0])
+        if omega_max is not None:
+            self.omega_max = float(check('omega_max', omega_max, 1, False)[0])
+        if w_max is not None:
+            self.nmpc_w_max = check('w_max', w_max, 3, True)
+        if du_max is not None:
+            self.nmpc_du_max = check('du_max', du_max, 4, True)
+
     def NMPC_controller(self, q_c, w_c, q_d, w_d, h_c):
         """Wheel torque command from nonlinear MPC (CasADi Opti + IPOPT).
 
         Predicts nmpc_N steps of nmpc_dt with the full nonlinear model (attitude,
-        body rate and wheel momentum), keeps |tau_i| <= tau_max and
-        |h_i| <= J_w * omega_max, and returns the first torque of the plan.
+        body rate and wheel momentum) and returns the first torque of the plan.
+        Hard constraints (set with NMPC_Constraint_setter):
+            |tau_i| <= tau_max, |h_i| <= J_w * omega_max,
+            |w| <= w_max (per axis), |tau_i[k+1] - tau_i[k]| <= du_max.
         The optimisation problem is built on the first call.
 
         Args:
@@ -262,6 +308,12 @@ class NonLinearReactionWheelControl:
         opti.set_value(nm['Q_w'], self.nmpc_Q_w)
         opti.set_value(nm['R'], self.nmpc_R)
         opti.set_value(nm['w_h'], self.nmpc_w_h)
+        opti.set_value(nm['tau_max'], self.tau_max)
+        opti.set_value(nm['h_max'], self._Jw * self.omega_max)
+        # CasADi parameters must be finite: an "off" limit (np.inf) becomes a bound never reached
+        opti.set_value(nm['w_max'], np.minimum(self.nmpc_w_max, self._NMPC_LIMIT_OFF))
+        opti.set_value(nm['du_max'], np.minimum(self.nmpc_du_max, self._NMPC_LIMIT_OFF))
+        opti.set_value(nm['u_prev'], nm['u_prev_value'])
 
         if nm['X_guess'] is None:
             nm['X_guess'] = np.tile(x0, (self.nmpc_N + 1, 1)).T
@@ -288,7 +340,9 @@ class NonLinearReactionWheelControl:
         nm['U_guess'] = np.hstack([U[:, s:], np.repeat(U[:, -1:], s, axis=1)])
         self.nmpc_X = X
 
-        return np.clip(U[:, 0], -self.tau_max, self.tau_max)
+        u = np.clip(U[:, 0], -self.tau_max, self.tau_max)
+        nm['u_prev_value'] = u          # reference for the torque rate limit on the next call
+        return u
 
     def _build_nmpc(self):
         """Build the NMPC optimisation problem once (called on the first NMPC_controller call)."""
@@ -325,6 +379,12 @@ class NonLinearReactionWheelControl:
         Q_w = opti.parameter(3)     # diagonal
         R = opti.parameter(4)       # diagonal
         w_h = opti.parameter()
+        # Constraint limits as parameters, so NMPC_Constraint_setter needs no rebuild
+        tau_max = opti.parameter()
+        h_max = opti.parameter()
+        w_max = opti.parameter(3)
+        du_max = opti.parameter(4)
+        u_prev = opti.parameter(4)  # torque applied on the previous call
 
         def stage(k):
             att = 1 - ca.dot(X[0:4, k], q_ref)**2           # same for q and -q: no unwinding
@@ -340,9 +400,13 @@ class NonLinearReactionWheelControl:
         opti.subject_to(X[:, 0] == X0)
         for k in range(N):
             opti.subject_to(X[:, k + 1] == F(X[:, k], U[:, k]))
-        opti.subject_to(opti.bounded(-self.tau_max, U, self.tau_max))
-        h_max = self._Jw * self.omega_max
-        opti.subject_to(opti.bounded(-h_max, X[7:11, 1:], h_max))
+        # Constraints. State limits start at k = 1: X[:, 0] is the measurement.
+        for k in range(N):
+            opti.subject_to(opti.bounded(-tau_max, U[:, k], tau_max))               # wheel torque
+            opti.subject_to(opti.bounded(-h_max, X[7:11, k + 1], h_max))            # wheel speed
+            opti.subject_to(opti.bounded(-w_max, X[4:7, k + 1], w_max))             # body rate
+            du = U[:, k] - (u_prev if k == 0 else U[:, k - 1])
+            opti.subject_to(opti.bounded(-du_max, du, du_max))                      # torque rate
 
         opti.solver('ipopt',
                     {'print_time': False, 'ipopt.print_level': 0, 'ipopt.sb': 'yes'},
@@ -350,6 +414,8 @@ class NonLinearReactionWheelControl:
 
         self._nmpc = dict(opti=opti, X=X, U=U, X0=X0, q_ref=q_ref, w_ref=w_ref,
                           w_q=w_q, Q_w=Q_w, R=R, w_h=w_h,
+                          tau_max=tau_max, h_max=h_max, w_max=w_max, du_max=du_max,
+                          u_prev=u_prev, u_prev_value=np.zeros(4),
                           X_guess=None, U_guess=np.zeros((4, N)))
 
 # EOF
