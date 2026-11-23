@@ -80,19 +80,19 @@ class NonLinearReactionWheelControl:
         h_sum = h_one + h_two + h_three + h_four
 
         w_x_dot = (1/Jxx) * (tau_x
-                             - (cosb * (tau_one - tau_three))
+                             + (cosb * (tau_one - tau_three))
                              - (w_y * w_z * (Jzz - Jyy))
-                             - ((w_y * sinb * h_sum) - (w_z * cosb * (h_two - h_four))))
+                             - ((w_y * sinb * h_sum) + (w_z * cosb * (h_two - h_four))))
 
         w_y_dot = (1/Jyy) * (tau_y
-                             - (cosb * (tau_two - tau_four))
+                             + (cosb * (tau_two - tau_four))
                              - (w_z * w_x * (Jxx - Jzz))
-                             - ((w_z * cosb * (h_one - h_three)) - (w_x * sinb * h_sum)))
+                             - (-(w_z * cosb * (h_one - h_three)) - (w_x * sinb * h_sum)))
 
         w_z_dot = (1/Jzz) * (tau_z
                              - (sinb * (tau_one + tau_two + tau_three + tau_four))
                              - (w_x * w_y * (Jyy - Jxx))
-                             - ((w_x * cosb * (h_two - h_four)) - (w_y * cosb * (h_one - h_three))))
+                             - (-(w_x * cosb * (h_two - h_four)) + (w_y * cosb * (h_one - h_three))))
 
         return ca.vertcat(w_x_dot, w_y_dot, w_z_dot)
 
