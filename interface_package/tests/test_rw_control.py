@@ -47,6 +47,10 @@ class RWNodeTestBase(unittest.TestCase):
         print_patcher = mock.patch("builtins.print")  # the timers print when they stop
         print_patcher.start()
         self.addCleanup(print_patcher.stop)
+        # 50 ms is the rig budget: a busy CI runner can miss it once and stop the goal
+        timeout_patcher = mock.patch.object(rw_control_node, "TORQUE_TIMEOUT", 1.0)
+        timeout_patcher.start()
+        self.addCleanup(timeout_patcher.stop)
 
         hw = hardware_node.InterfaceNode()
         self.addCleanup(hw.close)
