@@ -20,7 +20,7 @@ MAX_WHEEL_RPM, a tilt past MAX_TILT, a torque command the hardware node refused.
 Threads:
     control timer (control_callback)   one controller step (or the Manual torques) and one SetRWTorque, 50 Hz
     2 listener threads                 the newest Attitude and RWTele from the hardware node
-    1 solver thread per SDRE / NMPC    drives its solver process, the timer uses the newest result
+    1 solver thread per SDRE / NMPC    drives its solver process at 10 Hz, the timer holds the newest result
     gRPC workers                       one per open Execute stream or unary call
 """
 
@@ -41,8 +41,9 @@ from ..control.reaction_wheel import ReactionWheelControl
 GRPC_PORT = 50052
 HARDWARE_HOST = "localhost:50051"
 CONTROL_PERIOD = 0.02  # s, 50 Hz, the hardware node still publishes at 200 Hz
-SOLVER_TIMEOUT = 0.2  # s, an SDRE or NMPC torque older than this is a fault
-FIRST_SOLVE_TIMEOUT = 0.5  # s for the first SDRE or NMPC torque of a goal, 0 Nm until then
+SOLVER_PERIOD = 0.1  # s, SDRE and NMPC solve at 10 Hz, the 50 Hz loop holds the newest torque between
+SOLVER_TIMEOUT = 0.35  # s, an SDRE or NMPC torque older than this is a fault (3 missed solves)
+FIRST_SOLVE_TIMEOUT = 1.0  # s for the first SDRE or NMPC torque of a goal, 0 Nm until then
 SOLVER_SETUP_TIMEOUT = 25.0  # s for a solver process to start and do its first solve
 MAX_TORQUE_NM = 0.05  # per wheel, the hardware node refuses more (its MAX_TORQUE_NM)
 MAX_WHEEL_RPM = 7000  # motor rpm, a wheel this fast is a fault
@@ -168,7 +169,7 @@ class NonlinearSolver:
         self.conn, child = context.Pipe()
         name = nonlinear_worker.SDRE if kind == SDRE else nonlinear_worker.NMPC
         self.process = context.Process(target=nonlinear_worker.run, daemon=True, args=(
-            child, name, plain_settings(kind, settings), CONTROL_PERIOD, MAX_TORQUE_NM))
+            child, name, plain_settings(kind, settings), SOLVER_PERIOD, MAX_TORQUE_NM))
         self.process.start()
         child.close()
         try:
@@ -260,9 +261,12 @@ class NonlinearSolver:
 
     def _run(self):
         seen = None
+        next_at = 0.0
         try:
             while True:
                 self.wake.wait()
+                # at most one solve per SOLVER_PERIOD, then on the newest measurement
+                time.sleep(max(0.0, next_at - time.monotonic()))
                 with self.lock:
                     self.wake.clear()
                     job, self.job = self.job, None
@@ -272,6 +276,7 @@ class NonlinearSolver:
                 if job is None:
                     continue
                 generation, measured, q_c, w_c, q_d, h = job
+                next_at = time.monotonic() + SOLVER_PERIOD
                 reply = self._exchange(("solve", pending, generation != seen, q_c, w_c, q_d, h))
                 seen = generation
                 if reply is None:
