@@ -2,4 +2,5 @@
 
 pub mod amb;
 pub mod hardware;
+pub mod record;
 pub mod rw;

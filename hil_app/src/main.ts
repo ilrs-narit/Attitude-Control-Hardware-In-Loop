@@ -12,6 +12,8 @@ import { rwGoal, rwStop, setupRw, showRw } from "./nodes/rw";
 import { dropManual, manualHeld, setupTune, readSettings } from "./tabs/tune";
 import { forgetMasses, massesMoving, setupMasses, showMasses } from "./nodes/masses";
 import { takeCounts, watch } from "./core/watch";
+import { setupRecord } from "./core/record";
+import { setupPlot, showPlot } from "./tabs/plot";
 
 const REFRESH_MS = 100;
 const RATES_S = 2;
@@ -22,6 +24,7 @@ function showTab(tab: string) {
   document.querySelectorAll<HTMLElement>("[role=tab]").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
   document.querySelectorAll<HTMLElement>(".panel").forEach((p) => (p.hidden = p.id !== `tab-${tab}`));
   showGraphs(tab === "graphs");
+  showPlot(tab === "plot");
   remember("tab", tab);
 }
 document.querySelectorAll<HTMLElement>("[role=tab]").forEach((b) => (b.onclick = () => showTab(b.dataset.tab!)));
@@ -109,4 +112,6 @@ setupAmb();
 setupTune();
 setupMasses();
 setupGraphs();
+setupRecord();
+setupPlot();
 showTab(remember("tab") ?? "settings");

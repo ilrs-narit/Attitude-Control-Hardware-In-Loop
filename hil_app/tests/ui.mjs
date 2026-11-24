@@ -77,6 +77,10 @@ try {
         if (command.startsWith('watch_')) { t.channels[command] = args.onData; return new Promise(() => {}); }
         if (command === 'rw_settings') return {gains:{wn:[.5,.5,.5],zeta:[1,1,1]},weights:t.weights,failed:t.failed};
         if (command === 'set_controller_weights') { t.weights = t.weights.map(w => w.controller === args.weights.controller ? args.weights : w); return; }
+        if (command === 'set_sdre_settings' || command === 'set_nmpc_settings' || command === 'set_mpc_limits') return;
+        if (command === 'record_start') return {recording:true,path:'/tmp/hil_test.csv',rows:0,error:''};
+        if (command === 'record_status') return {recording:true,path:'/tmp/hil_test.csv',rows:12,error:''};
+        if (command === 'record_stop') return {recording:false,path:'/tmp/hil_test.csv',rows:12,error:''};
         if (command === 'set_pd_gains') return args.gains;
         if (command === 'rw_execute') { t.rwGoal=args.onEvent; t.rw.state = args.goal.mode.toUpperCase(); t.rw.controller = args.goal.controller.toUpperCase(); t.emit(); return; }
         if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
@@ -103,7 +107,7 @@ try {
   await click("connect"); await pause();
   await click("nav-fly");
   assert.equal(await evaluate("document.querySelectorAll('#pd-sliders input[type=range]').length"), 6);
-  assert.equal(await evaluate("document.querySelectorAll('#rw-weight-cards input[type=number]').length"), 30);
+  assert.equal(await evaluate("document.querySelectorAll('#rw-weight-cards input[type=number]').length"), 38);
   assert.equal(await evaluate("document.querySelectorAll('#manual-masses input[type=number]').length"), 24);
   assert.equal(await evaluate("document.getElementById('battery-voltage').textContent"), "14.70 V");
   assert.equal(await evaluate("document.getElementById('total-power').textContent"), "10.00 W");
@@ -125,7 +129,37 @@ try {
     await click(`set-${kind}`); await pause();
     assert.deepEqual((await calls("set_controller_weights")).at(-1).args.weights.r, [11,12,13,14]);
   }
+  assert.equal(await evaluate("document.getElementById('mpc-umin-0').closest('.card') === document.getElementById('set-mpc').closest('.card') && document.getElementById('mpc-q-0').closest('.card') === document.getElementById('set-mpc').closest('.card')"), true);
+  assert.equal(await evaluate("!!document.getElementById('set-mpc-limits')"), false);
+  const limitCalls = (await calls("set_mpc_limits")).length, weightCalls = (await calls("set_controller_weights")).length;
+  await fill("mpc-umax-1", 0.06); await click("set-mpc"); await pause();
+  assert.equal((await calls("set_mpc_limits")).length, limitCalls);
+  assert.equal((await calls("set_controller_weights")).length, weightCalls);
+  await fill("mpc-umax-1", 0.02); await fill("mpc-umin-3", -0.01); await click("set-mpc"); await pause();
+  assert.equal((await calls("set_mpc_limits")).length, limitCalls + 1);
+  assert.equal((await calls("set_controller_weights")).length, weightCalls + 1);
+  const mpcLimits = (await calls("set_mpc_limits")).at(-1).args.limits;
+  assert.deepEqual(mpcLimits.u_max, [0.05,0.02,0.05,0.05]); assert.deepEqual(mpcLimits.u_min, [-0.05,-0.05,-0.05,-0.01]);
+  await fill("sdre-tau", 0.06); await click("set-sdre"); await pause();
+  assert.equal((await calls("set_sdre_settings")).length, 0);
+  await fill("sdre-tau", 0.04); await click("set-sdre"); await pause();
+  assert.equal((await calls("set_sdre_settings")).at(-1).args.settings.tau_max, 0.04);
+  await fill("nmpc-rpm", 7000); await click("set-nmpc"); await pause();
+  assert.equal((await calls("set_nmpc_settings")).length, 0);
+  await fill("nmpc-rpm", 5000); await fill("nmpc-du-2", 0.01); await click("set-nmpc"); await pause();
+  const nmpc = (await calls("set_nmpc_settings")).at(-1).args.settings;
+  assert.equal(nmpc.rpm_max, 5000); assert.deepEqual(nmpc.du_max, [0,0,0.01,0]);
+  await click("record"); await pause();
+  assert.match((await calls("record_start")).at(-1).args.stamp, /^\d{4}-\d\d-\d\d_\d{6}$/);
+  assert.equal(await evaluate("document.getElementById('record').getAttribute('aria-pressed')"), "true");
+  await click("record"); await pause();
+  assert.equal((await calls("record_stop")).length, 1);
+  assert.equal(await evaluate("document.getElementById('record').getAttribute('aria-pressed')"), "false");
   await click("nav-fly");
+  await radio("rw-ctrl", "nmpc"); await radio("rw-state", "HOVER"); await pause();
+  assert.equal((await calls("rw_execute")).at(-1).args.goal.controller, "nmpc");
+  await radio("rw-state", "STOP"); await pause();
+  await radio("rw-ctrl", "pd");
   assert.equal(await evaluate("document.getElementById('amb-z-settings').disabled"), true);
   await radio("amb-mode", "z");
   assert.equal(await evaluate("document.getElementById('amb-weights').disabled"), true);
@@ -181,8 +215,38 @@ try {
   await click("nav-graphs"); await pause();
   assert.ok(await evaluate("document.querySelector('#chart-power canvas') !== null"));
   for (const id of ["chart-com", "chart-z-batch", "chart-z-tilt"]) assert.ok(await evaluate(`document.querySelector('#${id} canvas') !== null`), id);
+  await click("nav-plot"); await pause();
+  const panes = () => evaluate("document.querySelectorAll('#plot-panes .plot-pane').length");
+  const signal = id => evaluate(`document.querySelector('[data-signal="${id}"]').click()`);
+  assert.equal(await panes(), 1, "roll, pitch, yaw share one pane");
+  assert.equal(await evaluate("document.querySelectorAll('#plot-signals input').length"), 49);
+  await signal("power-1"); await pause();
+  assert.equal(await panes(), 2, "a second unit gets its own pane, never a second y axis");
+  assert.equal(await evaluate("document.getElementById('plot-count').textContent"), "4 of 8");
+  const rollColour = "document.querySelector('[data-signal=\"roll\"]').parentElement.querySelector('i').style.background";
+  const colourBefore = await evaluate(rollColour);
+  await signal("pitch"); await pause();
+  assert.equal(await evaluate(rollColour), colourBefore, "removing a signal must not repaint the others");
+  for (const id of ["rpm-1", "vin-1", "mass-1"]) await signal(id);
+  await pause();
+  assert.equal(await panes(), 4);
+  assert.equal(await evaluate("document.querySelector('[data-signal=\"x_rate\"]').click(), document.querySelector('[data-signal=\"x_rate\"]').checked"), false, "a fifth unit is refused");
+  await signal("rpm-1"); await signal("vin-1"); await signal("mass-1"); await signal("power-1"); await signal("pitch"); await pause();
+  await evaluate("(()=>{const s=document.getElementById('plot-search');s.value='power';s.dispatchEvent(new Event('input'))})()");
+  assert.equal(await evaluate("[...document.querySelectorAll('#plot-signals label')].filter(l=>!l.hidden).length"), 4);
+  await evaluate("(()=>{const s=document.getElementById('plot-search');s.value='';s.dispatchEvent(new Event('input'))})()");
+  await click("plot-in"); await pause();
+  assert.match(await evaluate("document.getElementById('plot-view').textContent"), /^Frozen · 15 s/);
+  await click("plot-pause"); await pause();
+  assert.match(await evaluate("document.getElementById('plot-view').textContent"), /^Live · 30 s/);
+  for (const width of [1440,1100,480]) {
+    await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    await pause();
+    assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), `Plot overflow at ${width}`);
+  }
+  await call("Emulation.setDeviceMetricsOverride", { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
   await click("nav-fly");
-  for (const width of [1100,480]) {
+  for (const width of [1440,1100,480]) {
     await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
     await pause();
     assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), `overflow at ${width}`);

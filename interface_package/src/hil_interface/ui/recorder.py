@@ -30,6 +30,7 @@ COLUMNS = (
     "u1_Nm", "u2_Nm", "u3_Nm", "u4_Nm",  # commanded per wheel
     "rw1_rpm", "rw2_rpm", "rw3_rpm", "rw4_rpm",
     "rw1_torque_Nm", "rw2_torque_Nm", "rw3_torque_Nm", "rw4_torque_Nm",  # measured, Km * current
+    "rw1_power_W", "rw2_power_W", "rw3_power_W", "rw4_power_W",  # v_in * input current
     "mass1_m", "mass2_m", "mass3_m", "mass4_m",
     "amb_state", "amb_setpoint_roll_deg", "amb_setpoint_pitch_deg",
     "amb_target1_m", "amb_target2_m", "amb_target3_m", "amb_target4_m",
@@ -67,6 +68,7 @@ def make_row(t_ui, att, tele, masses, rw, rw_goal_deg, amb, amb_setpoint_deg):
     motors = tele.motors if tele is not None and len(tele.motors) == 4 else None
     row += [m.rpm for m in motors] if motors else list(NAN4)
     row += [m.torque for m in motors] if motors else list(NAN4)
+    row += [m.power for m in motors] if motors else list(NAN4)
     row += [masses.dist_one, masses.dist_two, masses.dist_three, masses.dist_four] if masses else list(NAN4)
     if amb is None:
         row += ["STOP", math.nan, math.nan] + list(NAN4)

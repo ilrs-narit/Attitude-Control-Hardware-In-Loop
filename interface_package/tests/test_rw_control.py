@@ -82,7 +82,13 @@ class RWNodeTestBase(unittest.TestCase):
             tuple: (the stream, the statuses)
         """
         stream = self.stub.Execute(goal, timeout=5.0)
-        statuses = [next(stream) for _ in range(count)]
+        statuses = []
+        for _ in range(count):
+            try:
+                statuses.append(next(stream))
+            except StopIteration:  # the goal stopped early: say why, not a bare StopIteration
+                reason = statuses[-1].reason if statuses else "no status at all"
+                self.fail(f"goal ended after {len(statuses)} of {count} statuses: {reason}")
         return stream, statuses
 
     def torques_after(self, seconds):

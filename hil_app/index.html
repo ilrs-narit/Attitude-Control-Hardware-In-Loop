@@ -19,12 +19,14 @@
         <span class="chip" id="node-rw"><i class="dot"></i>RW</span>
         <span class="chip" id="node-amb"><i class="dot"></i>AMB</span>
         <span id="engaged" class="muted grow right"></span>
+        <button id="record" class="record" aria-pressed="false">● Record</button>
       </div>
     </header>
 
     <main>
       <!-- Fly: the attitude and the two goals -->
-      <section class="panel" id="tab-fly" role="tabpanel" aria-labelledby="nav-fly">
+      <section class="panel fly" id="tab-fly" role="tabpanel" aria-labelledby="nav-fly">
+        <div class="stack">
         <div class="card">
           <canvas id="horizon" width="320" height="200" aria-label="attitude indicator"></canvas>
           <div class="grid3 readout">
@@ -34,21 +36,35 @@
           </div>
           <div class="muted small">deg, rates deg/s, the goal in magenta</div>
         </div>
+        <div class="card">
+          <h2>Power supply</h2>
+          <div class="readout">Mean motor voltage <b id="battery-voltage">—</b></div>
+          <meter id="battery-level" min="12" max="16.8" low="13" high="15.5" optimum="16.8" value="12" aria-label="Battery level, 12 to 16.8 volts"></meter>
+          <div id="battery-label" class="muted small">12.0 V empty · 16.8 V full · waiting for all four motors</div>
+          <div>Total motor power <b id="total-power">—</b></div>
+        </div>
+        </div>
 
+        <div class="stack">
         <div class="card">
           <h2>Reaction wheels</h2>
-          <div class="row seg wrap" role="radiogroup" aria-label="RW controller">
+          <h3 class="label">Controller</h3>
+          <div class="row seg wrap checks" role="radiogroup" aria-label="RW controller">
             <label><input type="radio" name="rw-ctrl" value="pd" checked /> PD</label>
             <label><input type="radio" name="rw-ctrl" value="lqr" /> LQR</label>
             <label><input type="radio" name="rw-ctrl" value="mpc" /> MPC</label>
             <label><input type="radio" name="rw-ctrl" value="exmpc" /> exMPC</label>
+            <label><input type="radio" name="rw-ctrl" value="sdre" /> SDRE</label>
+            <label><input type="radio" name="rw-ctrl" value="nmpc" /> NMPC</label>
           </div>
+          <h3 class="label">Mode</h3>
           <div class="row seg wrap" role="radiogroup" aria-label="RW requested state">
             <label><input type="radio" name="rw-state" value="STOP" checked /> Stop</label>
             <label><input type="radio" name="rw-state" value="HOVER" /> Hover</label>
             <label><input type="radio" name="rw-state" value="MOVETO" /> Move</label>
           </div>
           <div id="rw-confirmation" class="muted small">Confirmed state: waiting for feedback</div>
+          <h3 class="label">Setpoint</h3>
           <div class="grid3">
             <label>Roll ° <input id="sp-roll" type="number" value="0" min="-180" max="180" step="0.5" /></label>
             <label>Pitch ° <input id="sp-pitch" type="number" value="0" min="-180" max="180" step="0.5" /></label>
@@ -85,7 +101,9 @@
             <dt>Stream</dt><dd id="rw-stream">—</dd>
           </dl>
         </div>
+        </div>
 
+        <div class="stack">
         <div class="card">
           <h2>Mass balancing</h2>
           <div class="row seg wrap" role="radiogroup" aria-label="Mass balancing mode">
@@ -109,6 +127,7 @@
           </div>
           <label>Motor Acc (1–255) <input id="amb-acc" type="number" value="64" min="1" max="255" step="1" required /></label>
           <div class="muted small">Applied on the next Apply &amp; Start, including centering.</div>
+          <details class="fold"><summary>MPC weights</summary>
           <fieldset id="amb-weights">
             <legend>MPC weights · Q10 / R_MPC</legend>
             <div class="grid3">
@@ -137,6 +156,8 @@
             <button id="save-amb-mpc" class="wide">Save MPC weights</button>
             <div id="amb-mpc-saved" class="muted small" role="status">Not saved on this device</div>
           </fieldset>
+          </details>
+          <details class="fold"><summary>LQI weights</summary>
           <fieldset id="amb-lqi-weights">
             <legend>LQI weights · Q10 / R_LQI</legend>
             <div class="grid3">
@@ -165,6 +186,8 @@
             <button id="save-amb-lqi" class="wide">Save LQI weights</button>
             <div id="amb-lqi-saved" class="muted small" role="status">Not saved on this device</div>
           </fieldset>
+          </details>
+          <details class="fold"><summary>Z least squares settings</summary>
           <fieldset id="amb-z-settings">
             <legend>Z least squares · Kr / batch / sample</legend>
             <div class="grid3">
@@ -182,6 +205,7 @@
             <button id="save-amb-z" class="wide">Save Z settings</button>
             <div id="amb-z-saved" class="muted small" role="status">Not saved on this device</div>
           </fieldset>
+          </details>
           <div class="muted small">Save keeps each controller's weights on this device and restores them when the app opens. Save does not start balancing.</div>
           <div class="row">
             <button id="balance" class="primary grow">Apply & Start</button>
@@ -203,32 +227,32 @@
             <dt>Confirmed Acc</dt><dd id="amb-acc-confirmed">—</dd>
             <dt>Estimated COM m</dt><dd id="amb-com">—</dd>
             <dt>COM source</dt><dd id="amb-com-source">—</dd>
+          </dl>
+          <details class="fold"><summary>Z least squares status</summary>
+          <dl class="status">
             <dt>Z batch</dt><dd id="amb-z-batch">—</dd>
             <dt>Z settings</dt><dd id="amb-z-confirmed">—</dd>
             <dt>Z observability</dt><dd id="amb-z-observability">—</dd>
             <dt>Z now</dt><dd id="amb-z-note">—</dd>
             <dt>Z last batch</dt><dd id="amb-z-result">—</dd>
           </dl>
+          </details>
         </div>
-        <div class="card">
+        </div>
+        <div class="card span-all">
           <h2>Manual mass position</h2>
           <div class="muted small">Positions in mm. Calibrated travel: 0–495 mm. Manual moves stop automatic balancing.</div>
           <div class="muted small">Speed 0 uses the default 3000; acceleration 0 uses the default 255.</div>
-          <button id="mass-home" class="wide">Home all masses</button>
-          <button id="mass-stop-all" class="danger wide">Stop all masses</button>
+          <div class="row">
+            <button id="mass-home" class="grow">Home all masses</button>
+            <button id="mass-stop-all" class="danger grow">Stop all masses</button>
+          </div>
           <div id="manual-masses"></div>
-        </div>
-        <div class="card">
-          <h2>Power supply</h2>
-          <div class="readout">Mean motor voltage <b id="battery-voltage">—</b></div>
-          <meter id="battery-level" min="12" max="16.8" low="13" high="15.5" optimum="16.8" value="12" aria-label="Battery level, 12 to 16.8 volts"></meter>
-          <div id="battery-label" class="muted small">12.0 V empty · 16.8 V full · waiting for all four motors</div>
-          <div>Total motor power <b id="total-power">—</b></div>
         </div>
       </section>
 
       <!-- Graphs: the last 10 s, and the numbers -->
-      <section class="panel" id="tab-graphs" role="tabpanel" aria-labelledby="nav-graphs" hidden>
+      <section class="panel graphs" id="tab-graphs" role="tabpanel" aria-labelledby="nav-graphs" hidden>
         <div class="card"><h2>Attitude, deg <span class="muted">dashed: the goal</span></h2><div class="chart" id="chart-attitude"></div></div>
         <div class="card"><h2>Wheel speed, rpm</h2><div class="chart" id="chart-rpm"></div></div>
         <div class="card"><h2>Wheel torque, mNm <span class="muted">dashed: commanded u</span></h2><div class="chart" id="chart-wheel-torque"></div></div>
@@ -253,8 +277,41 @@
         </div>
       </section>
 
+      <!-- Plot: one big plot of the signals picked, like PlotJuggler -->
+      <section class="panel plot" id="tab-plot" role="tabpanel" aria-labelledby="nav-plot" hidden>
+        <aside class="card plot-side">
+          <div class="row center">
+            <h2 class="grow">Signals <span class="muted" id="plot-count"></span></h2>
+            <button id="plot-clear" class="compact">Clear</button>
+          </div>
+          <input id="plot-search" type="search" placeholder="Search signals" aria-label="Search signals" autocomplete="off" />
+          <div id="plot-signals"></div>
+        </aside>
+        <div class="card plot-main">
+          <div class="row center wrap plot-tools">
+            <button id="plot-pause" class="compact">❚❚ Pause</button>
+            <label class="inline">Window
+              <select id="plot-window" aria-label="Time window">
+                <option value="10">10 s</option>
+                <option value="30">30 s</option>
+                <option value="60">1 min</option>
+                <option value="120">2 min</option>
+                <option value="300">5 min</option>
+              </select>
+            </label>
+            <button id="plot-in" class="compact" aria-label="Zoom in">＋</button>
+            <button id="plot-out" class="compact" aria-label="Zoom out">－</button>
+            <button id="plot-fit" class="compact">Fit</button>
+            <span id="plot-view" class="muted small grow right"></span>
+          </div>
+          <div id="plot-empty" class="muted plot-empty" hidden>Pick signals on the left to plot them</div>
+          <div id="plot-panes"></div>
+          <div class="muted small">Drag or scroll to zoom. Double-click returns to Live. Each unit has its own pane. Display data, about 30 Hz.</div>
+        </div>
+      </section>
+
       <!-- Tune: gains, weights, manual torque -->
-      <section class="panel" id="tab-tune" role="tabpanel" aria-labelledby="nav-tune" hidden>
+      <section class="panel tune" id="tab-tune" role="tabpanel" aria-labelledby="nav-tune" hidden>
         <div class="card">
           <h2>PD gains</h2>
           <div id="pd-sliders" class="grid3"></div>
@@ -264,6 +321,7 @@
         </div>
 
         <div id="rw-weight-cards" class="weight-cards"></div>
+        <div id="nonlinear-cards" class="weight-cards"></div>
 
         <div class="card">
           <h2>Manual torque <span class="muted">Nm, ±0.05</span></h2>
@@ -279,7 +337,7 @@
       </section>
 
       <!-- Settings: the TLS link to the rig -->
-      <section class="panel" id="tab-settings" role="tabpanel" aria-labelledby="nav-settings" hidden>
+      <section class="panel settings" id="tab-settings" role="tabpanel" aria-labelledby="nav-settings" hidden>
         <div class="card">
           <h2>Rig link</h2>
           <label>Rig address <input id="host" value="192.168.68.56" autocomplete="off" /></label>
@@ -309,6 +367,7 @@
       <nav role="tablist" aria-label="pages">
         <button role="tab" id="nav-fly" data-tab="fly" aria-selected="true">Fly</button>
         <button role="tab" id="nav-graphs" data-tab="graphs">Graphs</button>
+        <button role="tab" id="nav-plot" data-tab="plot">Plot</button>
         <button role="tab" id="nav-tune" data-tab="tune">Tune</button>
         <button role="tab" id="nav-settings" data-tab="settings">Settings</button>
       </nav>
