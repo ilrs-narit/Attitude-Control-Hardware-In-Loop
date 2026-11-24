@@ -13,12 +13,16 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 
 use crate::link::{GoalEvent, Rig, Slot, COMMAND_TIMEOUT};
-use crate::pb::rw::{ControllerWeights, RwStatusRequest, WheelFailures};
+use crate::pb::rw::{
+    ControllerWeights, MpcLimits, NmpcSettings, RwStatusRequest, SdreSettings, WheelFailures,
+};
 use crate::pb::rw::{LqrWeights, PdGains, RwController, RwGoal, RwState, RwStatus, RwStopRequest};
 use crate::status_text;
 
 const MAX_TORQUE_NM: f64 = 0.05; // per wheel, nodes.rw_control.MAX_TORQUE_NM
 const MANUAL_DEADMAN: Duration = Duration::from_millis(300);
+/// the first SDRE / NMPC settings build the solver on the rig
+const SOLVER_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +39,8 @@ pub enum Controller {
     Lqr,
     Mpc,
     Exmpc,
+    Sdre,
+    Nmpc,
 }
 
 impl From<Controller> for RwController {
@@ -44,6 +50,8 @@ impl From<Controller> for RwController {
             Controller::Lqr => Self::RwLqr,
             Controller::Mpc => Self::RwMpc,
             Controller::Exmpc => Self::RwExmpc,
+            Controller::Sdre => Self::RwSdre,
+            Controller::Nmpc => Self::RwNmpc,
         }
     }
 }
@@ -121,6 +129,8 @@ impl From<RwStatus> for RwStatusOut {
                 Ok(RwController::RwLqr) => "LQR",
                 Ok(RwController::RwMpc) => "MPC",
                 Ok(RwController::RwExmpc) => "exMPC",
+                Ok(RwController::RwSdre) => "SDRE",
+                Ok(RwController::RwNmpc) => "NMPC",
                 _ => "PD",
             },
             reason: s.reason,
@@ -310,12 +320,14 @@ pub struct ControlWeights {
 impl TryFrom<ControlWeights> for ControllerWeights {
     type Error = String;
     fn try_from(w: ControlWeights) -> Result<Self, String> {
-        if matches!(w.controller, Controller::Pd)
-            || !w
-                .q
-                .iter()
-                .chain(w.r.iter())
-                .all(|v| v.is_finite() && *v > 0.0)
+        if matches!(
+            w.controller,
+            Controller::Pd | Controller::Sdre | Controller::Nmpc
+        ) || !w
+            .q
+            .iter()
+            .chain(w.r.iter())
+            .all(|v| v.is_finite() && *v > 0.0)
         {
             return Err("LQR/MPC/exMPC weights must be finite and above zero".into());
         }
@@ -337,6 +349,154 @@ pub async fn set_controller_weights(
     tokio::time::timeout(Duration::from_secs(15), rw.set_controller_weights(request))
         .await
         .map_err(|_| "weights timed out; read settings to confirm")?
+        .map_err(status_text)?;
+    Ok(())
+}
+
+/// SDRE weights and torque limit, the node checks them
+#[derive(Deserialize, Serialize)]
+pub struct Sdre {
+    q: [f64; 6],
+    r: [f64; 4],
+    tau_max: f64,
+}
+
+/// NMPC weights and constraints, the node checks them. 0 turns a rate or
+/// torque-step limit off
+#[derive(Deserialize, Serialize)]
+pub struct Nmpc {
+    w_q: f64,
+    q_w: [f64; 3],
+    r: [f64; 4],
+    w_h: f64,
+    tau_max: f64,
+    rpm_max: f64,
+    rate_max: [f64; 3],
+    du_max: [f64; 4],
+}
+
+impl From<Sdre> for SdreSettings {
+    fn from(s: Sdre) -> Self {
+        Self {
+            q: s.q.to_vec(),
+            r: s.r.to_vec(),
+            tau_max: s.tau_max,
+        }
+    }
+}
+
+impl From<Nmpc> for NmpcSettings {
+    fn from(s: Nmpc) -> Self {
+        Self {
+            w_q: s.w_q,
+            q_w: s.q_w.to_vec(),
+            r: s.r.to_vec(),
+            w_h: s.w_h,
+            tau_max: s.tau_max,
+            rpm_max: s.rpm_max,
+            rate_max: s.rate_max.to_vec(),
+            du_max: s.du_max.to_vec(),
+        }
+    }
+}
+
+impl TryFrom<SdreSettings> for Sdre {
+    type Error = &'static str;
+    fn try_from(s: SdreSettings) -> Result<Self, Self::Error> {
+        Ok(Self {
+            q: s.q.try_into().map_err(|_| "invalid SDRE Q length")?,
+            r: s.r.try_into().map_err(|_| "invalid SDRE R length")?,
+            tau_max: s.tau_max,
+        })
+    }
+}
+
+impl TryFrom<NmpcSettings> for Nmpc {
+    type Error = &'static str;
+    fn try_from(s: NmpcSettings) -> Result<Self, Self::Error> {
+        Ok(Self {
+            w_q: s.w_q,
+            q_w: s.q_w.try_into().map_err(|_| "invalid NMPC rate weights")?,
+            r: s.r.try_into().map_err(|_| "invalid NMPC R length")?,
+            w_h: s.w_h,
+            tau_max: s.tau_max,
+            rpm_max: s.rpm_max,
+            rate_max: s
+                .rate_max
+                .try_into()
+                .map_err(|_| "invalid NMPC rate limits")?,
+            du_max: s
+                .du_max
+                .try_into()
+                .map_err(|_| "invalid NMPC torque-step limits")?,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn set_sdre_settings(rig: State<'_, Rig>, settings: Sdre) -> Result<(), String> {
+    let mut rw = rig.rw().await?;
+    tokio::time::timeout(
+        SOLVER_SETUP_TIMEOUT,
+        rw.set_sdre_settings(SdreSettings::from(settings)),
+    )
+    .await
+    .map_err(|_| "SDRE settings timed out; read settings to confirm")?
+    .map_err(status_text)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_nmpc_settings(rig: State<'_, Rig>, settings: Nmpc) -> Result<(), String> {
+    let mut rw = rig.rw().await?;
+    tokio::time::timeout(
+        SOLVER_SETUP_TIMEOUT,
+        rw.set_nmpc_settings(NmpcSettings::from(settings)),
+    )
+    .await
+    .map_err(|_| "NMPC settings timed out; read settings to confirm")?
+    .map_err(status_text)?;
+    Ok(())
+}
+
+/// Online MPC torque limits per wheel, Nm, the node checks them
+#[derive(Deserialize, Serialize)]
+pub struct Limits {
+    u_min: [f64; 4],
+    u_max: [f64; 4],
+}
+
+impl From<Limits> for MpcLimits {
+    fn from(l: Limits) -> Self {
+        Self {
+            u_min: l.u_min.to_vec(),
+            u_max: l.u_max.to_vec(),
+        }
+    }
+}
+
+impl TryFrom<MpcLimits> for Limits {
+    type Error = &'static str;
+    fn try_from(l: MpcLimits) -> Result<Self, Self::Error> {
+        Ok(Self {
+            u_min: l
+                .u_min
+                .try_into()
+                .map_err(|_| "invalid MPC minimum length")?,
+            u_max: l
+                .u_max
+                .try_into()
+                .map_err(|_| "invalid MPC maximum length")?,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn set_mpc_limits(rig: State<'_, Rig>, limits: Limits) -> Result<(), String> {
+    let mut rw = rig.rw().await?;
+    tokio::time::timeout(COMMAND_TIMEOUT, rw.set_mpc_limits(MpcLimits::from(limits)))
+        .await
+        .map_err(|_| "MPC constraints timed out; read settings to confirm")?
         .map_err(status_text)?;
     Ok(())
 }
@@ -365,6 +525,9 @@ pub struct Settings {
     gains: Gains,
     weights: Vec<ControlWeights>,
     failed: Vec<bool>,
+    sdre: Option<Sdre>,
+    nmpc: Option<Nmpc>,
+    mpc_limits: Option<Limits>,
 }
 
 #[tauri::command]
@@ -397,6 +560,9 @@ pub async fn rw_settings(rig: State<'_, Rig>) -> Result<Settings, String> {
         },
         weights,
         failed: settings.failed,
+        sdre: settings.sdre.map(Sdre::try_from).transpose()?,
+        nmpc: settings.nmpc.map(Nmpc::try_from).transpose()?,
+        mpc_limits: settings.mpc_limits.map(Limits::try_from).transpose()?,
     })
 }
 

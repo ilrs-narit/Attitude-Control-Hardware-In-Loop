@@ -9,12 +9,12 @@
 //! - `nodes::amb`: the Balance goal and its Stop
 //!
 //! The Rust side owns the gRPC streams; the page gets them through Tauri
-//! channels at `link::gate::SHOW_PERIOD`, not at the node's 200 Hz.
+//! channels at `link::gate::SHOW_PERIOD`, not at the nodes' full rate.
 
 mod link;
 mod nodes;
 
-use nodes::{amb, hardware, rw};
+use nodes::{amb, hardware, record, rw};
 
 use serde::Serialize;
 use tauri::State;
@@ -74,7 +74,14 @@ async fn stop_all(rig: State<'_, link::Rig>) -> Result<StopAll, String> {
 pub fn run() {
     tauri::Builder::default()
         .manage(link::Rig::default())
+        .manage(record::Recorder::default())
         .invoke_handler(tauri::generate_handler![
+            record::record_start,
+            record::record_stop,
+            record::record_status,
+            rw::set_sdre_settings,
+            rw::set_nmpc_settings,
+            rw::set_mpc_limits,
             link::has_token,
             link::forget_rig,
             link::connect,

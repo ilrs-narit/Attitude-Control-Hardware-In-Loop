@@ -54,6 +54,21 @@ class RWControlServiceStub:
                 request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.SerializeToString,
                 response_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.FromString,
                 _registered_method=True)
+        self.SetSDRESettings = channel.unary_unary(
+                '/hil.rw_control.v1.RWControlService/SetSDRESettings',
+                request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.SDRESettings.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.SDRESettings.FromString,
+                _registered_method=True)
+        self.SetNMPCSettings = channel.unary_unary(
+                '/hil.rw_control.v1.RWControlService/SetNMPCSettings',
+                request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.NMPCSettings.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.NMPCSettings.FromString,
+                _registered_method=True)
+        self.SetMPCLimits = channel.unary_unary(
+                '/hil.rw_control.v1.RWControlService/SetMPCLimits',
+                request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.MPCLimits.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.MPCLimits.FromString,
+                _registered_method=True)
         self.Execute = channel.unary_stream(
                 '/hil.rw_control.v1.RWControlService/Execute',
                 request_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.RWGoal.SerializeToString,
@@ -103,8 +118,29 @@ class RWControlServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SetSDRESettings(self, request, context):
+        """SDRE and NMPC settings, also while a goal runs. The first call prepares
+        the solver; a goal with that controller is refused until then
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetNMPCSettings(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetMPCLimits(self, request, context):
+        """online MPC torque limits, also while a goal runs, used from the next step
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def Execute(self, request, context):
-        """runs one goal and streams its status at 200 Hz. The stream ends after the
+        """runs one goal and streams its status at 50 Hz. The stream ends after the
         status that went to RW_STOP (Stop, a fault), or when a new Execute replaces
         it. Cancelling the stream stops the wheels. Refused with FAILED_PRECONDITION
         when a fault is already there, nothing is sent to the wheels then
@@ -157,6 +193,21 @@ def add_RWControlServiceServicer_to_server(servicer, server):
                     servicer.SetWheelFailures,
                     request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.FromString,
                     response_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.SerializeToString,
+            ),
+            'SetSDRESettings': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetSDRESettings,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.SDRESettings.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.SDRESettings.SerializeToString,
+            ),
+            'SetNMPCSettings': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetNMPCSettings,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.NMPCSettings.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.NMPCSettings.SerializeToString,
+            ),
+            'SetMPCLimits': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetMPCLimits,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.MPCLimits.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_rw__control__pb2.MPCLimits.SerializeToString,
             ),
             'Execute': grpc.unary_stream_rpc_method_handler(
                     servicer.Execute,
@@ -287,6 +338,87 @@ class RWControlService:
             '/hil.rw_control.v1.RWControlService/SetWheelFailures',
             hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.SerializeToString,
             hil__interface_dot_grpc__gen_dot_rw__control__pb2.WheelFailures.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetSDRESettings(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.rw_control.v1.RWControlService/SetSDRESettings',
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.SDRESettings.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.SDRESettings.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetNMPCSettings(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.rw_control.v1.RWControlService/SetNMPCSettings',
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.NMPCSettings.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.NMPCSettings.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetMPCLimits(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.rw_control.v1.RWControlService/SetMPCLimits',
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.MPCLimits.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_rw__control__pb2.MPCLimits.FromString,
             options,
             channel_credentials,
             insecure,

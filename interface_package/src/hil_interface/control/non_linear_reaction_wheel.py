@@ -341,8 +341,14 @@ class NonLinearReactionWheelControl:
         self.nmpc_X = X
 
         u = np.clip(U[:, 0], -self.tau_max, self.tau_max)
-        nm['u_prev_value'] = u          # reference for the torque rate limit on the next call
+        if self.nmpc_ok:                # an unconverged plan was never applied by the node
+            nm['u_prev_value'] = u      # reference for the torque rate limit on the next call
         return u
+
+    def NMPC_reset(self):
+        """Forget the warm start and the previous torque, for a new goal."""
+        if self._nmpc is not None:
+            self._nmpc.update(X_guess=None, U_guess=np.zeros((4, self.nmpc_N)), u_prev_value=np.zeros(4))
 
     def _build_nmpc(self):
         """Build the NMPC optimisation problem once (called on the first NMPC_controller call)."""

@@ -11,6 +11,7 @@ from tests.test_rw_control import RWNodeTestBase, HOVER
 from tests.test_amb_control import AMBNodeTestBase
 from hil_interface.control.reaction_wheel import ReactionWheelControl
 from hil_interface.control import mass_balance as mb
+from hil_interface.nodes import rw_control as rw_control_node
 from hil_interface.grpc_gen import rw_control_pb2 as rw, amb_control_pb2 as amb
 
 
@@ -137,6 +138,98 @@ class TestRWOperatorRPC(RWNodeTestBase):
                 self.assertEqual({s.controller for s in statuses}, {kind})
                 self.assertLess(statuses[-1].torque_z, 0)
                 self.assertLessEqual(max(abs(v) for s in statuses for v in s.wheel_torques), 0.05)
+
+    def test_mpc_limits_survive_apply_and_change_a_running_goal(self):
+        limits = rw.MPCLimits(u_min=[-0.01, -0.02, -0.01, -0.02], u_max=[0.02, 0.01, 0.02, 0.01])
+        self.assertEqual(self.stub.SetMPCLimits(limits, timeout=3), limits)
+        self.stub.SetControllerWeights(rw.ControllerWeights(controller=rw.RW_MPC, q=[100] * 3 + [10] * 3,
+                                                            r=[100] * 4), timeout=3)
+        self.assertEqual(self.stub.GetSettings(rw.RWStatusRequest(), timeout=2).mpc_limits, limits)
+        stream, statuses = self.execute(rw.RWGoal(state=rw.RW_HOVER, controller=rw.RW_MPC), 5)
+        self.addCleanup(stream.cancel)
+        for status in statuses:
+            for u, low, high in zip(status.wheel_torques, limits.u_min, limits.u_max):
+                self.assertTrue(low - 1e-9 <= u <= high + 1e-9, (u, low, high))
+        tight = rw.MPCLimits(u_min=[-0.004] * 4, u_max=[0.004] * 4)
+        self.stub.SetMPCLimits(tight, timeout=3)
+        later = [next(stream) for _ in range(5)][-1]
+        self.assertEqual(later.state, rw.RW_HOVER)
+        self.assertLessEqual(max(abs(u) for u in later.wheel_torques), 0.004 + 1e-9)
+
+    def test_bad_mpc_limits_are_refused_and_old_ones_stay(self):
+        before = self.stub.GetSettings(rw.RWStatusRequest(), timeout=2).mpc_limits
+        nan = float("nan")
+        for low, high in (([-0.06] * 4, [0.05] * 4), ([-0.05] * 4, [0.06] * 4), ([0.01] * 4, [0.05] * 4),
+                          ([-0.05] * 4, [-0.01] * 4), ([0.0] * 4, [0.0] * 4), ([nan] * 4, [0.05] * 4),
+                          ([-0.05] * 3, [0.05] * 4)):
+            with self.subTest(low=low, high=high), self.assertRaises(grpc.RpcError) as caught:
+                self.stub.SetMPCLimits(rw.MPCLimits(u_min=low, u_max=high), timeout=3)
+            self.assertEqual(caught.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(self.stub.GetSettings(rw.RWStatusRequest(), timeout=2).mpc_limits, before)
+
+    def test_control_loop_runs_at_50_hz(self):
+        self.assertEqual(rw_control_node.CONTROL_PERIOD, 0.02)
+        self.assertEqual(self.node.control.sampling_frequency, 50)
+
+    def test_sdre_and_nmpc_need_settings_then_run_within_limits(self):
+        setters = {rw.RW_SDRE: (self.stub.SetSDRESettings, rw_control_node.default_sdre()),
+                   rw.RW_NMPC: (self.stub.SetNMPCSettings, rw_control_node.default_nmpc())}
+        for kind, (setter, settings) in setters.items():
+            with self.subTest(kind=kind):
+                goal = rw.RWGoal(state=rw.RW_HOVER, controller=kind)
+                with self.assertRaises(grpc.RpcError) as caught:
+                    next(self.stub.Execute(goal, timeout=2))
+                self.assertEqual(caught.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                settings.tau_max = 0.03
+                self.assertEqual(setter(settings, timeout=30), settings)
+                stream, statuses = self.execute(goal, 25)
+                stream.cancel()
+                self.assertEqual({s.controller for s in statuses}, {kind})
+                self.assertEqual({s.state for s in statuses}, {rw.RW_HOVER})
+                torques = [abs(v) for s in statuses for v in s.wheel_torques]
+                self.assertGreater(max(torques), 0)
+                self.assertLessEqual(max(torques), 0.03 + 1e-9)
+        stored = self.stub.GetSettings(rw.RWStatusRequest(), timeout=2)
+        self.assertEqual((stored.sdre.tau_max, stored.nmpc.tau_max), (0.03, 0.03))
+
+    def test_preparing_a_solver_does_not_disturb_the_running_one(self):
+        self.stub.SetSDRESettings(rw_control_node.default_sdre(), timeout=30)
+        stream, _ = self.execute(rw.RWGoal(state=rw.RW_HOVER, controller=rw.RW_SDRE), 5)
+        self.addCleanup(stream.cancel)
+        self.stub.SetNMPCSettings(rw_control_node.default_nmpc(), timeout=30)
+        self.assertEqual(next(stream).state, rw.RW_HOVER)
+        self.assertEqual(self.node.state, rw.RW_HOVER)
+
+    def test_a_crashed_solver_stops_the_wheels_and_the_node_survives(self):
+        self.stub.SetSDRESettings(rw_control_node.default_sdre(), timeout=30)
+        goal = rw.RWGoal(state=rw.RW_HOVER, controller=rw.RW_SDRE)
+        stream, _ = self.execute(goal, 5)
+        self.addCleanup(stream.cancel)
+        self.node.prepared[rw.RW_SDRE].process.kill()
+        final = list(stream)[-1]
+        self.assertEqual(final.state, rw.RW_STOP)
+        self.assertIn("solver", final.reason)
+        self.assertEqual(list(final.wheel_torques), [0] * 4)
+        self.assertTrue(self.node.is_alive())
+        # Apply starts a new solver process, the same controller runs again
+        self.stub.SetSDRESettings(rw_control_node.default_sdre(), timeout=30)
+        again, statuses = self.execute(goal, 5)
+        again.cancel()
+        self.assertEqual({s.state for s in statuses}, {rw.RW_HOVER})
+
+    def test_bad_nonlinear_settings_and_failed_wheels_are_refused(self):
+        bad_sdre = rw_control_node.default_sdre()
+        bad_sdre.tau_max = 0.06
+        bad_nmpc = rw_control_node.default_nmpc()
+        bad_nmpc.rpm_max = 7000
+        for setter, settings in ((self.stub.SetSDRESettings, bad_sdre), (self.stub.SetNMPCSettings, bad_nmpc)):
+            with self.assertRaises(grpc.RpcError) as caught:
+                setter(settings, timeout=3)
+            self.assertEqual(caught.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.stub.SetWheelFailures(rw.WheelFailures(failed=[False, True, False, False]), timeout=3)
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.SetSDRESettings(rw_control_node.default_sdre(), timeout=3)
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
 
     def test_failure_is_confirmed_and_zeroes_that_wheel_in_manual_and_pd(self):
         requested = rw.WheelFailures(failed=[False, True, False, False])

@@ -90,7 +90,9 @@ export function setupRw() {
       await invoke<boolean[]>("set_wheel_failures", { failed });
       live.rwRequested = "STOP";
       document.querySelectorAll<HTMLInputElement>('input[name="rw-state"]').forEach((r) => (r.checked = r.value === "STOP"));
-      say("Wheel Fail confirmed. Reapply MPC/exMPC weights before restarting.");
+      say(failed.some(Boolean)
+        ? "Wheel Fail confirmed. Reapply MPC/exMPC weights before restarting. SDRE and NMPC need all four wheels."
+        : "Wheel Fail confirmed. Reapply MPC/exMPC/SDRE/NMPC settings before restarting.");
     } catch (e) { say(`Wheel Fail refused: ${e}`); }
     finally { button.disabled = false; }
   };
