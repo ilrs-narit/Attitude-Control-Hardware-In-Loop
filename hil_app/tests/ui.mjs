@@ -121,6 +121,14 @@ try {
   await fill("wn-x", -1); await click("set-gains");
   assert.equal((await calls("set_pd_gains")).length, 0);
   await fill("wn-x", 0.5);
+  await evaluate("(()=>{const b=document.getElementById('wn-y');b.value='7';b.dispatchEvent(new Event('input'))})()");
+  assert.equal(await evaluate("document.getElementById('wn-y-slider').value"), "3");
+  assert.ok(await evaluate("document.getElementById('wn-y').classList.contains('override')"));
+  await click("set-gains"); await pause();
+  assert.equal((await calls("set_pd_gains")).at(-1).args.gains.wn[1], 7);
+  await evaluate("(()=>{const s=document.getElementById('wn-y-slider');s.value='0.5';s.dispatchEvent(new Event('input'))})()");
+  assert.equal(await evaluate("document.getElementById('wn-y').value"), "0.5");
+  assert.ok(!(await evaluate("document.getElementById('wn-y').classList.contains('override')")));
   for (const kind of ["lqr", "mpc", "exmpc"]) {
     await fill(`${kind}-q-0`, -1); await click(`set-${kind}`);
     assert.equal((await calls("set_controller_weights")).filter(c=>c.args.weights.controller===kind).length, 0);
@@ -219,6 +227,13 @@ try {
   const panes = () => evaluate("document.querySelectorAll('#plot-panes .plot-pane').length");
   const signal = id => evaluate(`document.querySelector('[data-signal="${id}"]').click()`);
   assert.equal(await panes(), 1, "roll, pitch, yaw share one pane");
+  const legend = "[...document.querySelectorAll('#plot-panes .plot-pane')[0].querySelectorAll('.u-label')].map(l=>l.textContent).slice(1)";
+  assert.deepEqual(await evaluate(legend), ["roll", "roll setpoint", "pitch", "pitch setpoint", "yaw", "yaw setpoint"], "each angle brings its setpoint");
+  const stroke = (k) => `document.querySelectorAll('#plot-panes .plot-pane')[0].querySelectorAll('.u-series')[${k}].querySelector('.u-marker').style.borderColor`;
+  assert.equal(await evaluate(stroke(2)), await evaluate(stroke(1)), "the setpoint wears its angle's colour");
+  await signal("goal-roll"); await pause();
+  assert.ok(!(await evaluate(legend)).includes("roll setpoint"), "a picked goal replaces the automatic setpoint");
+  await signal("goal-roll"); await pause();
   assert.equal(await evaluate("document.querySelectorAll('#plot-signals input').length"), 49);
   await signal("power-1"); await pause();
   assert.equal(await panes(), 2, "a second unit gets its own pane, never a second y axis");

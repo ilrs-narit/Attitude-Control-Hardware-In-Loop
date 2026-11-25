@@ -306,7 +306,7 @@
           </div>
           <div id="plot-empty" class="muted plot-empty" hidden>Pick signals on the left to plot them</div>
           <div id="plot-panes"></div>
-          <div class="muted small">Drag or scroll to zoom. Double-click returns to Live. Each unit has its own pane. Display data, about 30 Hz.</div>
+          <div class="muted small">Drag or scroll to zoom. Double-click returns to Live. Each unit has its own pane. Roll, pitch and yaw show their setpoint dashed in the same colour while Hover or Move runs. Display data, about 30 Hz.</div>
         </div>
       </section>
 
@@ -315,7 +315,7 @@
         <div class="card">
           <h2>PD gains</h2>
           <div id="pd-sliders" class="grid3"></div>
-          <div class="muted small">Slider range −15 to 15. The controller accepts positive wn and zeta only; Apply validates the selection.</div>
+          <div id="pd-range-note" class="muted small">Sliders cover 0.05 to 3. Type in the box to go beyond; any value above 0 is accepted, and an override is outlined.</div>
           <button id="set-gains" class="primary wide">Set gains</button>
           <div class="muted small" id="gains-in-use">Confirmed: waiting for settings</div>
         </div>
