@@ -636,6 +636,35 @@ button.record {
   font-variant-numeric: tabular-nums;
 }
 
+header > .chips {
+  flex-wrap: wrap;
+}
+
+.record-group {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+input.record-name {
+  width: 170px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 4px 8px;
+}
+
+/* phone: the name and the button take their own full-width line */
+@media (max-width: 599px) {
+  .record-group {
+    flex: 1 0 100%;
+  }
+
+  input.record-name {
+    flex: 1;
+    width: auto;
+  }
+}
+
 button.record.on {
   color: #fff;
   background: #dc2626;
