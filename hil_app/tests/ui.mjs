@@ -254,6 +254,22 @@ try {
   assert.match(await evaluate("document.getElementById('plot-view').textContent"), /^Frozen · 15 s/);
   await click("plot-pause"); await pause();
   assert.match(await evaluate("document.getElementById('plot-view').textContent"), /^Live · 30 s/);
+  // RW control folded into the Plot tab: shares controller and setpoint with the Fly card
+  await evaluate("document.querySelector('#plot-rw > summary').click()"); await pause();
+  assert.ok(await evaluate("document.getElementById('plot-rw').open"));
+  await evaluate("(()=>{const s=document.getElementById('plot-rw-ctrl');s.value='lqr';s.dispatchEvent(new Event('change'))})()");
+  assert.ok(await evaluate("document.querySelector('input[name=rw-ctrl][value=lqr]').checked"), "mini controller drives the Fly radio");
+  await evaluate("(()=>{const i=document.getElementById('plot-sp-pitch');i.value='4.5';i.dispatchEvent(new Event('input'))})()");
+  assert.equal(await evaluate("document.getElementById('sp-pitch').value"), "4.5");
+  await click("plot-rw-move"); await pause();
+  const moveGoal = (await calls("rw_execute")).at(-1).args.goal;
+  assert.equal(moveGoal.mode, "moveto"); assert.equal(moveGoal.controller, "lqr");
+  assert.ok(Math.abs(moveGoal.pitch - 4.5 * Math.PI / 180) < 1e-9);
+  assert.match(await evaluate("document.getElementById('plot-rw-summary').textContent"), /^MOVETO LQR → \+?0\.0 \/ \+4\.5 \/ \+?0\.0°/);
+  await click("plot-rw-stop"); await pause();
+  assert.match(await evaluate("document.getElementById('plot-rw-summary').textContent"), /^STOP/);
+  await evaluate("document.querySelector('input[name=rw-ctrl][value=pd]').click()");
+  assert.equal(await evaluate("document.getElementById('plot-rw-ctrl').value"), "pd", "Fly radio updates the mini controller");
   for (const width of [1440,1100,480]) {
     await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
     await pause();
