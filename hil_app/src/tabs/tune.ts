@@ -50,9 +50,12 @@ export async function releaseManual() {
   await rwStop();
 }
 
+/** PD slider ends: the normal tuning range. Typing in the box overrides it (any value above 0). */
+const PD_SLIDER = { wn: [0.05, 3], zeta: [0.05, 3] } as const;
+
 async function setGains() {
   const gains = { wn: ["x", "y", "z"].map((a) => num(`wn-${a}`)), zeta: ["x", "y", "z"].map((a) => num(`zeta-${a}`)) };
-  if (![...gains.wn, ...gains.zeta].every((v) => Number.isFinite(v) && v > 0 && v <= 15)) return say("PD: wn and zeta must be above 0 and at most 15");
+  if (![...gains.wn, ...gains.zeta].every((v) => Number.isFinite(v) && v > 0)) return say("PD: wn and zeta must be above 0");
   try {
     const g = await invoke<{ wn: number[]; zeta: number[] }>("set_pd_gains", { gains });
     $("gains-in-use").textContent = `in use: wn ${g.wn.map((v) => fmt(v, 2)).join(" ")}, zeta ${g.zeta.map((v) => fmt(v, 2)).join(" ")}`;
@@ -217,11 +220,20 @@ export async function readSettings(fill = true) {
 export function setupTune() {
   $("pd-sliders").innerHTML = ["wn", "zeta"].flatMap((group) => ["x", "y", "z"].map((axis) => {
     const id = `${group}-${axis}`, value = group === "wn" ? 0.5 : 1;
-    return `<label>${group} ${axis} <output id="${id}-value">${value}</output><input id="${id}" type="range" min="-15" max="15" step="0.05" value="${value}" /></label>`;
+    const [min, max] = PD_SLIDER[group as keyof typeof PD_SLIDER];
+    return `<label class="pd-gain">${group} ${axis}<input id="${id}" type="number" min="0" step="any" value="${value}" aria-describedby="pd-range-note" />` +
+      `<input id="${id}-slider" type="range" min="${min}" max="${max}" step="0.05" value="${value}" aria-label="${group} ${axis} slider" /></label>`;
   })).join("");
-  document.querySelectorAll<HTMLInputElement>('#pd-sliders input').forEach((input) => {
-    input.oninput = () => { $(input.id + "-value").textContent = input.value; };
-  });
+  for (const group of ["wn", "zeta"]) for (const axis of ["x", "y", "z"]) {
+    const box = $<HTMLInputElement>(`${group}-${axis}`), slider = $<HTMLInputElement>(`${group}-${axis}-slider`);
+    const [min, max] = PD_SLIDER[group as keyof typeof PD_SLIDER];
+    slider.oninput = () => { box.value = slider.value; box.classList.remove("override"); };
+    box.oninput = () => {
+      const v = Number(box.value);
+      if (Number.isFinite(v)) slider.value = String(v);  // the browser clamps it to the slider ends
+      box.classList.toggle("override", Number.isFinite(v) && (v < min || v > max));
+    };
+  }
   const names = ["q_x", "q_y", "q_z", "w_x", "w_y", "w_z"];
   $("rw-weight-cards").innerHTML = ["lqr", "mpc", "exmpc"].map((kind) =>
     `<div class="card"><h2>${kind === "exmpc" ? "exMPC" : kind.toUpperCase()} weights</h2><div class="grid3">` +

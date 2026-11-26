@@ -27,8 +27,11 @@ type Snapshot = {
   rw: RwStatus | null;
   amb: AmbStatus | null;
 };
-type Signal = { id: string; group: string; name: string; unit: string; dashed?: boolean; read: (s: Snapshot) => Num };
-type Pane = { unit: string; signals: number[]; plot: uPlot; el: HTMLElement };
+/** `setpoint`: the id of the signal drawn with it, dashed in its colour, without being picked */
+type Signal = { id: string; group: string; name: string; unit: string; dashed?: boolean; setpoint?: string; read: (s: Snapshot) => Num };
+/** One drawn line: a picked signal, or the setpoint of one in the same colour */
+type Line = { signal: number; slot: number; dashed: boolean; label: string };
+type Pane = { unit: string; lines: Line[]; plot: uPlot; el: HTMLElement };
 
 const mm = (v: Num | undefined) => (v === null || v === undefined ? null : v * 1000);
 const mNm = mm;
@@ -49,7 +52,7 @@ function buildSignals(): Signal[] {
   const four = (id: string, group: string, name: string, unit: string, read: (s: Snapshot, k: number) => Num, dashed = false): Signal[] =>
     wheels.map((k) => ({ id: `${id}-${k + 1}`, group, name: `${name} ${k + 1}`, unit, dashed, read: (s) => read(s, k) }));
   return [
-    ...angles.map((name) => ({ id: name, group: "Attitude", name, unit: "deg", read: (s: Snapshot) => degrees(s.attitude?.[name]) })),
+    ...angles.map((name) => ({ id: name, group: "Attitude", name, unit: "deg", setpoint: `goal-${name}`, read: (s: Snapshot) => degrees(s.attitude?.[name]) })),
     ...angles.map((name, k) => ({ id: `goal-${name}`, group: "Attitude", name: `${name} goal`, unit: "deg", dashed: true, read: () => goal(k) })),
     ...rates.map((rate, k) => ({ id: rate, group: "Body rate", name: `rate ${axes[k]}`, unit: "deg/s", read: (s: Snapshot) => degrees(s.attitude?.[rate]) })),
     ...three("torque-meas", "Body torque", "measured", "mNm", (s, k) => mNm(item(s.rw?.measured_torque, k, 3))),
@@ -168,7 +171,7 @@ function refresh() {
     view = [-windowS, 0];
   }
   for (const pane of panes) {
-    const data = slice(pane.signals, Math.max(pane.plot.bbox.width / devicePixelRatio, 100));
+    const data = slice(pane.lines.map((line) => line.signal), Math.max(pane.plot.bbox.width / devicePixelRatio, 100));
     pane.plot.batch(() => {
       pane.plot.setData(data, false);
       pane.plot.setScale("x", { min: view[0], max: view[1] });
@@ -193,7 +196,21 @@ function zoomBy(factor: number, center = (view[0] + view[1]) / 2) {
   zoomTo(center - (center - view[0]) * factor, center + (view[1] - center) * factor);
 }
 
-function makePane(host: HTMLElement, unit: string, picked: number[], last: boolean): Pane {
+/** The picked signals of a unit, each followed by its setpoint while that is not picked itself */
+function linesOf(unit: string): Line[] {
+  const lines: Line[] = [];
+  for (const s of selected) {
+    if (signals[s].unit !== unit) continue;
+    lines.push({ signal: s, slot: slots.get(s)!, dashed: !!signals[s].dashed, label: signals[s].name });
+    const companion = signals.findIndex((c) => c.id === signals[s].setpoint);
+    if (companion >= 0 && !selected.includes(companion)) {
+      lines.push({ signal: companion, slot: slots.get(s)!, dashed: true, label: `${signals[s].name} setpoint` });
+    }
+  }
+  return lines;
+}
+
+function makePane(host: HTMLElement, unit: string, lines: Line[], last: boolean): Pane {
   const el = document.createElement("div");
   el.className = "plot-pane";
   host.append(el);
@@ -206,11 +223,11 @@ function makePane(host: HTMLElement, unit: string, picked: number[], last: boole
     padding: [8, 20, 0, 0],
     series: [
       { label: "t, s", value: (_: uPlot, v: number | null) => fmt(v !== null && Math.abs(v) < 0.005 ? 0 : v, 2) },
-      ...picked.map((s) => ({
-        label: signals[s].name,
-        stroke: token(`--series-${slots.get(s)! + 1}`),
+      ...lines.map((line) => ({
+        label: line.label,
+        stroke: token(`--series-${line.slot + 1}`),
         width: 2,
-        dash: signals[s].dashed ? [6, 4] : undefined,
+        dash: line.dashed ? [6, 4] : undefined,
         value: (_: uPlot, v: number | null) => fmt(v, digits),
       })),
     ],
@@ -241,14 +258,14 @@ function makePane(host: HTMLElement, unit: string, picked: number[], last: boole
         zoomTo(from, to);
       }],
     },
-  }, [[], ...picked.map(() => [])] as uPlot.AlignedData, el);
+  }, [[], ...lines.map(() => [])] as uPlot.AlignedData, el);
   plot.over.addEventListener("wheel", (e) => {
     e.preventDefault();
     const bounds = plot.over.getBoundingClientRect();
     zoomBy(e.deltaY > 0 ? 1.25 : 0.8, plot.posToVal(e.clientX - bounds.left, "x"));
   }, { passive: false });
   plot.over.addEventListener("dblclick", () => { paused = false; refresh(); });
-  return { unit, signals: picked, plot, el };
+  return { unit, lines, plot, el };
 }
 
 function rebuild() {
@@ -258,8 +275,8 @@ function rebuild() {
   const units = [...new Set(selected.map((s) => signals[s].unit))];
   $("plot-empty").hidden = selected.length > 0;
   // panes exists first so each one sizes for the final count
-  panes = units.map((unit) => ({ unit, signals: [], plot: null as unknown as uPlot, el: host }));
-  panes = units.map((unit, k) => makePane(host, unit, selected.filter((s) => signals[s].unit === unit), k === units.length - 1));
+  panes = units.map((unit) => ({ unit, lines: [], plot: null as unknown as uPlot, el: host }));
+  panes = units.map((unit, k) => makePane(host, unit, linesOf(unit), k === units.length - 1));
   $("plot-count").textContent = `${selected.length} of ${MAX_SIGNALS}`;
   document.querySelectorAll<HTMLInputElement>("#plot-signals input").forEach((box) => {
     const k = Number(box.dataset.index);
