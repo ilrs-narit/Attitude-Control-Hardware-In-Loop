@@ -159,10 +159,18 @@ try {
   assert.equal(nmpc.rpm_max, 5000); assert.deepEqual(nmpc.du_max, [0,0,0.01,0]);
   await click("record"); await pause();
   assert.match((await calls("record_start")).at(-1).args.stamp, /^\d{4}-\d\d-\d\d_\d{6}$/);
+  assert.equal((await calls("record_start")).at(-1).args.name, null, "empty name box uses the date and time");
   assert.equal(await evaluate("document.getElementById('record').getAttribute('aria-pressed')"), "true");
+  assert.ok(await evaluate("document.getElementById('record-name').disabled"), "name is fixed while recording");
   await click("record"); await pause();
   assert.equal((await calls("record_stop")).length, 1);
   assert.equal(await evaluate("document.getElementById('record').getAttribute('aria-pressed')"), "false");
+  await evaluate("(()=>{const i=document.getElementById('record-name');i.value=' step 10deg ';i.dispatchEvent(new Event('input'))})()");
+  await click("record"); await pause();
+  assert.equal((await calls("record_start")).at(-1).args.name, "step 10deg");
+  await click("record"); await pause();
+  assert.equal(await evaluate("localStorage.getItem('record-name')"), " step 10deg ", "the name is kept for the next run");
+  await evaluate("(()=>{const i=document.getElementById('record-name');i.value='';i.dispatchEvent(new Event('input'))})()");
   await click("nav-fly");
   await radio("rw-ctrl", "nmpc"); await radio("rw-state", "HOVER"); await pause();
   assert.equal((await calls("rw_execute")).at(-1).args.goal.controller, "nmpc");

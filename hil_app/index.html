@@ -19,7 +19,10 @@
         <span class="chip" id="node-rw"><i class="dot"></i>RW</span>
         <span class="chip" id="node-amb"><i class="dot"></i>AMB</span>
         <span id="engaged" class="muted grow right"></span>
-        <button id="record" class="record" aria-pressed="false">● Record</button>
+        <div class="record-group">
+          <input id="record-name" class="record-name" type="text" placeholder="hil_date_time" aria-label="Recording file name" maxlength="80" autocomplete="off" spellcheck="false" title="File name for the next recording; empty uses the date and time. A name that exists gets _1, _2, ..." />
+          <button id="record" class="record" aria-pressed="false">● Record</button>
+        </div>
       </div>
     </header>
 

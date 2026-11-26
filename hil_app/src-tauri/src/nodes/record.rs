@@ -24,6 +24,9 @@ use crate::status_text;
 const MAX_AGE: Duration = Duration::from_millis(500);
 const STOP_POLL: Duration = Duration::from_millis(200);
 const FLUSH_ROWS: u64 = 200;
+const MAX_NAME: usize = 80;
+/// `name_1` .. `name_999` are tried when `name.csv` exists
+const MAX_SUFFIX: u32 = 999;
 const HEADER: &str = "t_rig_s,seq,roll_deg,pitch_deg,yaw_deg,x_rate_dps,y_rate_dps,z_rate_dps,\
 q_w,q_x,q_y,q_z,rw_state,rw_controller,\
 motor1_power_W,motor2_power_W,motor3_power_W,motor4_power_W,\
@@ -197,17 +200,63 @@ fn valid_stamp(stamp: &str) -> bool {
             .all(|c| c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-/// Starts a recording; `stamp` is the page's local time, for the file name
+/// The operator's file name without `.csv`: letters, digits, space, `-`, `_`
+/// and `.`, not starting with `.` so it stays a plain file in the folder
+fn clean_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    let name = name
+        .strip_suffix(".csv")
+        .or_else(|| name.strip_suffix(".CSV"))
+        .unwrap_or(name)
+        .trim();
+    let allowed = |c: char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.');
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.chars().count() > MAX_NAME
+        || !name.chars().all(allowed)
+    {
+        return Err(format!(
+            "Record: file name \"{name}\" not allowed. Use up to {MAX_NAME} letters, digits, spaces, - _ ."
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// Creates `base.csv`, or `base_1.csv`, `base_2.csv`, .. when it exists; never overwrites
+fn create_unique(dir: &std::path::Path, base: &str) -> Result<(PathBuf, File), String> {
+    for k in 0..=MAX_SUFFIX {
+        let path = match k {
+            0 => dir.join(format!("{base}.csv")),
+            _ => dir.join(format!("{base}_{k}.csv")),
+        };
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Err(format!(
+        "Record: {base}.csv to {base}_{MAX_SUFFIX}.csv all exist, pick another name"
+    ))
+}
+
+/// Starts a recording; `stamp` is the page's local time, for the default file
+/// name, and `name` the operator's file name when one was typed
 #[tauri::command]
 pub async fn record_start(
     app: AppHandle,
     rig: State<'_, Rig>,
     recorder: State<'_, Recorder>,
     stamp: String,
+    name: Option<String>,
 ) -> Result<RecordInfo, String> {
     if !valid_stamp(&stamp) {
         return Err("Record: invalid file time".into());
     }
+    let base = match name.as_deref().map(str::trim) {
+        Some(typed) if !typed.is_empty() => clean_name(typed)?,
+        _ => format!("hil_{stamp}"),
+    };
     if let Some(active) = recorder.0.lock().unwrap().as_ref() {
         if !active.shared.done.load(Ordering::Acquire) {
             return Err("Already recording".into());
@@ -232,12 +281,7 @@ pub async fn record_start(
         .map_err(status_text)?
         .into_inner();
 
-    let path = directory(&app)?.join(format!("hil_{stamp}.csv"));
-    let created = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let (path, created) = create_unique(&directory(&app)?, &base)?;
     let mut file = BufWriter::new(created);
     writeln!(file, "{HEADER}").map_err(|e| e.to_string())?;
 
@@ -343,5 +387,43 @@ mod tests {
         for bad in ["", "../x", "a/b", "x.csv"] {
             assert!(!valid_stamp(bad));
         }
+    }
+
+    #[test]
+    fn typed_names_stay_in_the_folder() {
+        assert_eq!(clean_name(" step 10deg.csv ").unwrap(), "step 10deg");
+        assert_eq!(clean_name("NMPC_run-2.v1").unwrap(), "NMPC_run-2.v1");
+        assert_eq!(clean_name("ทดสอบ").unwrap(), "ทดสอบ");
+        for bad in [
+            "",
+            ".csv",
+            "../x",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "x:y",
+            &"a".repeat(MAX_NAME + 1),
+        ] {
+            assert!(clean_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_taken_name_gets_the_next_number() {
+        let dir = std::env::temp_dir().join(format!("hil-record-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let names: Vec<_> = (0..3)
+            .map(|_| create_unique(&dir, "run").unwrap().0)
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["run.csv", "run_1.csv", "run_2.csv"]);
+        fs::remove_file(dir.join("run_1.csv")).unwrap();
+        let again = create_unique(&dir, "run").unwrap().0;
+        assert_eq!(
+            again.file_name().unwrap(),
+            "run_1.csv",
+            "a freed number is reused"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
