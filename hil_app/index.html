@@ -288,6 +288,27 @@
           <div id="plot-signals"></div>
         </aside>
         <div class="card plot-main">
+          <!-- the same goal as the Fly tab's Reaction wheels card: controller and setpoint are shared -->
+          <details class="fold plot-rw" id="plot-rw">
+            <summary><span class="grow">RW control</span><span class="muted small" id="plot-rw-summary">—</span></summary>
+            <div class="plot-rw-body">
+              <label>Controller
+                <select id="plot-rw-ctrl" aria-label="RW controller">
+                  <option value="pd">PD</option><option value="lqr">LQR</option><option value="mpc">MPC</option>
+                  <option value="exmpc">exMPC</option><option value="sdre">SDRE</option><option value="nmpc">NMPC</option>
+                </select>
+              </label>
+              <label>Roll ° <input id="plot-sp-roll" type="number" value="0" min="-180" max="180" step="0.5" /></label>
+              <label>Pitch ° <input id="plot-sp-pitch" type="number" value="0" min="-180" max="180" step="0.5" /></label>
+              <label>Yaw ° <input id="plot-sp-yaw" type="number" value="0" min="-180" max="180" step="1" /></label>
+              <div class="row plot-rw-buttons">
+                <button id="plot-rw-hover">Hover</button>
+                <button id="plot-rw-move" class="primary">Apply Move</button>
+                <button id="plot-rw-stop" class="danger">RW Stop</button>
+              </div>
+            </div>
+            <div class="muted small plot-rw-reason" id="plot-rw-reason"></div>
+          </details>
           <div class="row center wrap plot-tools">
             <button id="plot-pause" class="compact">❚❚ Pause</button>
             <label class="inline">Window
