@@ -1,0 +1,23 @@
+{
+  "name": "hil_app",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "test:ui": "node tests/ui.mjs",
+    "build": "tsc && vite build",
+    "check": "tsc && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path src-tauri/Cargo.toml",
+    "apk": "tauri android build --apk --target aarch64 --target armv7",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "uplot": "^1.6.32"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "typescript": "~6.0.3",
+    "vite": "^8.3.7"
+  }
+}

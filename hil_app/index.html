@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <title>HIL rig</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="row center">
+        <span id="link-dot" class="dot"></span>
+        <span id="link-text" class="grow">not connected</span>
+        <span id="stale" class="stale-flag" hidden>status stale</span>
+      </div>
+      <div class="row chips" aria-label="nodes">
+        <span class="chip" id="node-hardware"><i class="dot"></i>HW</span>
+        <span class="chip" id="node-rw"><i class="dot"></i>RW</span>
+        <span class="chip" id="node-amb"><i class="dot"></i>AMB</span>
+        <span id="engaged" class="muted grow right"></span>
+        <button id="record" class="record" aria-pressed="false">● Record</button>
+      </div>
+    </header>
+
+    <main>
+      <!-- Fly: the attitude and the two goals -->
+      <section class="panel fly" id="tab-fly" role="tabpanel" aria-labelledby="nav-fly">
+        <div class="stack">
+        <div class="card">
+          <canvas id="horizon" width="320" height="200" aria-label="attitude indicator"></canvas>
+          <div class="grid3 readout">
+            <div>Roll <b id="roll">—</b><small id="x_rate"></small><small class="goal" id="goal-roll"></small></div>
+            <div>Pitch <b id="pitch">—</b><small id="y_rate"></small><small class="goal" id="goal-pitch"></small></div>
+            <div>Yaw <b id="yaw">—</b><small id="z_rate"></small><small class="goal" id="goal-yaw"></small></div>
+          </div>
+          <div class="muted small">deg, rates deg/s, the goal in magenta</div>
+        </div>
+        <div class="card">
+          <h2>Power supply</h2>
+          <div class="readout">Mean motor voltage <b id="battery-voltage">—</b></div>
+          <meter id="battery-level" min="12" max="16.8" low="13" high="15.5" optimum="16.8" value="12" aria-label="Battery level, 12 to 16.8 volts"></meter>
+          <div id="battery-label" class="muted small">12.0 V empty · 16.8 V full · waiting for all four motors</div>
+          <div>Total motor power <b id="total-power">—</b></div>
+        </div>
+        </div>
+
+        <div class="stack">
+        <div class="card">
+          <h2>Reaction wheels</h2>
+          <h3 class="label">Controller</h3>
+          <div class="row seg wrap checks" role="radiogroup" aria-label="RW controller">
+            <label><input type="radio" name="rw-ctrl" value="pd" checked /> PD</label>
+            <label><input type="radio" name="rw-ctrl" value="lqr" /> LQR</label>
+            <label><input type="radio" name="rw-ctrl" value="mpc" /> MPC</label>
+            <label><input type="radio" name="rw-ctrl" value="exmpc" /> exMPC</label>
+            <label><input type="radio" name="rw-ctrl" value="sdre" /> SDRE</label>
+            <label><input type="radio" name="rw-ctrl" value="nmpc" /> NMPC</label>
+          </div>
+          <h3 class="label">Mode</h3>
+          <div class="row seg wrap" role="radiogroup" aria-label="RW requested state">
+            <label><input type="radio" name="rw-state" value="STOP" checked /> Stop</label>
+            <label><input type="radio" name="rw-state" value="HOVER" /> Hover</label>
+            <label><input type="radio" name="rw-state" value="MOVETO" /> Move</label>
+          </div>
+          <div id="rw-confirmation" class="muted small">Confirmed state: waiting for feedback</div>
+          <h3 class="label">Setpoint</h3>
+          <div class="grid3">
+            <label>Roll ° <input id="sp-roll" type="number" value="0" min="-180" max="180" step="0.5" /></label>
+            <label>Pitch ° <input id="sp-pitch" type="number" value="0" min="-180" max="180" step="0.5" /></label>
+            <label>Yaw ° <input id="sp-yaw" type="number" value="0" min="-180" max="180" step="1" /></label>
+          </div>
+          <div class="row">
+            <button id="moveto" class="primary grow">Apply Move</button>
+            <button id="rw-stop" class="danger">RW Stop</button>
+          </div>
+          <fieldset>
+            <legend>Wheel Fail · commanded zero torque</legend>
+            <div class="row seg wrap">
+              <label><input id="fail-1" type="checkbox" /> Motor 1</label>
+              <label><input id="fail-2" type="checkbox" /> Motor 2</label>
+              <label><input id="fail-3" type="checkbox" /> Motor 3</label>
+              <label><input id="fail-4" type="checkbox" /> Motor 4</label>
+            </div>
+            <button id="set-failures">Apply Wheel Fail</button>
+            <div id="failure-confirmation" class="muted small">Confirmed: waiting for feedback</div>
+          </fieldset>
+          <div class="grid3 readout" aria-label="Confirmed body torque, millinewton metres">
+            <div>Torque x <b id="rw-torque-x">—</b></div>
+            <div>Torque y <b id="rw-torque-y">—</b></div>
+            <div>Torque z <b id="rw-torque-z">—</b></div>
+          </div>
+          <div class="muted small">Body torque in mNm, from control feedback</div>
+          <dl class="status">
+            <dt>State</dt><dd><span class="state" id="rw-state">—</span></dd>
+            <dt>Holding</dt><dd id="rw-holding">—</dd>
+            <dt>Controller</dt><dd id="rw-ctrl">—</dd>
+            <dt>Goal</dt><dd id="rw-goal">—</dd>
+            <dt>Torque mNm</dt><dd id="rw-torque">—</dd>
+            <dt>Reason</dt><dd id="rw-reason">—</dd>
+            <dt>Stream</dt><dd id="rw-stream">—</dd>
+          </dl>
+        </div>
+        </div>
+
+        <div class="stack">
+        <div class="card">
+          <h2>Mass balancing</h2>
+          <div class="row seg wrap" role="radiogroup" aria-label="Mass balancing mode">
+            <label><input type="radio" name="amb-mode" value="xy" checked /> xy</label>
+            <label><input type="radio" name="amb-mode" value="z" /> z · Least Square</label>
+          </div>
+          <div class="row seg" role="radiogroup" aria-label="Mass balancing requested state">
+            <label><input type="radio" name="amb-run" value="STOP" checked /> Stop</label>
+            <label><input type="radio" name="amb-run" value="BALANCE" /> Start</label>
+          </div>
+          <div id="amb-confirmation" class="muted small">Confirmed state: waiting for feedback</div>
+          <div class="grid3">
+            <label>Roll ° <input id="amb-roll" type="number" value="0.41" min="-5" max="5" step="0.05" /></label>
+            <label>Pitch ° <input id="amb-pitch" type="number" value="0.30" min="-5" max="5" step="0.05" /></label>
+            <button id="amb-use" class="self-end">Use current</button>
+          </div>
+          <div class="row seg wrap" role="radiogroup" aria-label="AMB controller">
+            <label><input type="radio" name="amb-ctrl" value="mpc" checked /> MPC</label>
+            <label><input type="radio" name="amb-ctrl" value="lqi" /> LQI</label>
+            <label><input type="checkbox" id="amb-post" /> XY pre-balanced</label>
+          </div>
+          <label>Motor Acc (1–255) <input id="amb-acc" type="number" value="64" min="1" max="255" step="1" required /></label>
+          <div class="muted small">Applied on the next Apply &amp; Start, including centering.</div>
+          <details class="fold"><summary>MPC weights</summary>
+          <fieldset id="amb-weights">
+            <legend>MPC weights · Q10 / R_MPC</legend>
+            <div class="grid3">
+              <label>Q roll <input id="amb-q-1" type="number" value="100" min="0" step="any" required /></label>
+              <label>Q pitch <input id="amb-q-2" type="number" value="100" min="0" step="any" required /></label>
+              <label>Q x rate <input id="amb-q-3" type="number" value="50" min="0" step="any" required /></label>
+              <label>Q y rate <input id="amb-q-4" type="number" value="50" min="0" step="any" required /></label>
+              <label>Q ∫roll <input id="amb-q-5" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q ∫pitch <input id="amb-q-6" type="number" value="5" min="0" step="any" required /></label>
+            </div>
+            <div class="grid4">
+              <label>Q d1 <input id="amb-q-7" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q d2 <input id="amb-q-8" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q d3 <input id="amb-q-9" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q d4 <input id="amb-q-10" type="number" value="5" min="0" step="any" required /></label>
+              <label>R Δd1 <input id="amb-r-1" type="number" value="50" min="0" step="any" required /></label>
+              <label>R Δd2 <input id="amb-r-2" type="number" value="50" min="0" step="any" required /></label>
+              <label>R Δd3 <input id="amb-r-3" type="number" value="50" min="0" step="any" required /></label>
+              <label>R Δd4 <input id="amb-r-4" type="number" value="50" min="0" step="any" required /></label>
+            </div>
+            <div class="grid3">
+              <label>du_max (mm / 2 s) <input id="amb-du-max" type="number" value="2" min="0" step="any" required /></label>
+              <label>du_to / track tol (mm) <input id="amb-track-tol" type="number" value="1" min="0" step="any" required /></label>
+            </div>
+            <div class="muted small">Normal MPC replans every 0.5 s. Travel is specified per 2 s; saved values retain the same speed limit. Q ≥ 0, R and limits &gt; 0.</div>
+            <button id="save-amb-mpc" class="wide">Save MPC weights</button>
+            <div id="amb-mpc-saved" class="muted small" role="status">Not saved on this device</div>
+          </fieldset>
+          </details>
+          <details class="fold"><summary>LQI weights</summary>
+          <fieldset id="amb-lqi-weights">
+            <legend>LQI weights · Q10 / R_LQI</legend>
+            <div class="grid3">
+              <label>Q roll <input id="amb-lqi-q-1" type="number" value="100" min="0" step="any" required /></label>
+              <label>Q pitch <input id="amb-lqi-q-2" type="number" value="100" min="0" step="any" required /></label>
+              <label>Q x rate <input id="amb-lqi-q-3" type="number" value="50" min="0" step="any" required /></label>
+              <label>Q y rate <input id="amb-lqi-q-4" type="number" value="50" min="0" step="any" required /></label>
+              <label>Q ∫roll <input id="amb-lqi-q-5" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q ∫pitch <input id="amb-lqi-q-6" type="number" value="5" min="0" step="any" required /></label>
+            </div>
+            <div class="grid4">
+              <label>Q d1 <input id="amb-lqi-q-7" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q d2 <input id="amb-lqi-q-8" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q d3 <input id="amb-lqi-q-9" type="number" value="5" min="0" step="any" required /></label>
+              <label>Q d4 <input id="amb-lqi-q-10" type="number" value="5" min="0" step="any" required /></label>
+              <label>R d1 <input id="amb-lqi-r-1" type="number" value="5000" min="0" step="any" required /></label>
+              <label>R d2 <input id="amb-lqi-r-2" type="number" value="5000" min="0" step="any" required /></label>
+              <label>R d3 <input id="amb-lqi-r-3" type="number" value="5000" min="0" step="any" required /></label>
+              <label>R d4 <input id="amb-lqi-r-4" type="number" value="5000" min="0" step="any" required /></label>
+            </div>
+            <div class="grid3">
+              <label>du_max (mm / 2 s) <input id="amb-lqi-du-max" type="number" value="2" min="0" step="any" required /></label>
+              <label>track tol (mm) <input id="amb-lqi-track-tol" type="number" value="1" min="0" step="any" required /></label>
+            </div>
+            <div class="muted small">LQI of MainLQI4: the same 10-state model as the MPC, one step per 2 s. R is on the target offsets from the start positions; MainLQI4's R 50 oscillated at these travel limits in simulation, 5000 settled. Q ≥ 0, R and limits &gt; 0.</div>
+            <button id="save-amb-lqi" class="wide">Save LQI weights</button>
+            <div id="amb-lqi-saved" class="muted small" role="status">Not saved on this device</div>
+          </fieldset>
+          </details>
+          <details class="fold"><summary>Z least squares settings</summary>
+          <fieldset id="amb-z-settings">
+            <legend>Z least squares · Kr / batch / sample</legend>
+            <div class="grid3">
+              <label>Kr x <input id="amb-z-kr-1" type="number" value="0.04" min="0" max="1" step="any" required /></label>
+              <label>Kr y <input id="amb-z-kr-2" type="number" value="0.04" min="0" max="1" step="any" required /></label>
+              <label>Kr z <input id="amb-z-kr-3" type="number" value="0.04" min="0" max="1" step="any" required /></label>
+              <label>Batch (s) <input id="amb-z-batch-s" type="number" value="60" min="5" max="600" step="any" required /></label>
+              <label>Sample period (s) <input id="amb-z-period-s" type="number" value="0.25" min="0.1" max="1" step="any" required /></label>
+            </div>
+            <div class="grid3">
+              <label>Max move / batch (mm) <input id="amb-z-du-max" type="number" value="2" min="0" step="any" required /></label>
+              <label>Track tol (mm) <input id="amb-z-track-tol" type="number" value="1" min="0" step="any" required /></label>
+            </div>
+            <div class="muted small">Z only; applied on the next Apply &amp; Start. Kr: the share of the estimated CoM offset moved back each batch, 0–1. LeastSquare.m: Kr 0.04, batch 60 s, sample 0.25 s. The node steps every 0.1 s, so the sample period is 0.1–1 s and lands on a multiple of 0.1 s.</div>
+            <button id="save-amb-z" class="wide">Save Z settings</button>
+            <div id="amb-z-saved" class="muted small" role="status">Not saved on this device</div>
+          </fieldset>
+          </details>
+          <div class="muted small">Save keeps each controller's weights on this device and restores them when the app opens. Save does not start balancing.</div>
+          <div class="row">
+            <button id="balance" class="primary grow">Apply & Start</button>
+            <button id="amb-stop" class="danger">AMB Stop</button>
+          </div>
+          <button id="amb-home" class="wide">Home all</button>
+          <div class="muted small">Stops balancing and sends all four motors to their stored home point.</div>
+          <div class="muted small">A mass near 0: all 4 go to 0.20 m first. MPC: 0.5 s; XY pre-balanced: 2 s; LQI: 2 s per step.</div>
+          <dl class="status">
+            <dt>State</dt><dd><span class="state" id="amb-state">—</span></dd>
+            <dt>Step</dt><dd id="amb-step">—</dd>
+            <dt>Tracking</dt><dd id="amb-tracking">—</dd>
+            <dt>Estimate °</dt><dd id="amb-estimate">—</dd>
+            <dt>Targets m</dt><dd id="amb-targets">—</dd>
+            <dt>Still moving</dt><dd id="amb-busy">—</dd>
+            <dt>Reason</dt><dd id="amb-reason">—</dd>
+            <dt>Stream</dt><dd id="amb-stream">—</dd>
+            <dt>Mode</dt><dd id="amb-mode-confirmed">—</dd>
+            <dt>Confirmed Acc</dt><dd id="amb-acc-confirmed">—</dd>
+            <dt>Estimated COM m</dt><dd id="amb-com">—</dd>
+            <dt>COM source</dt><dd id="amb-com-source">—</dd>
+          </dl>
+          <details class="fold"><summary>Z least squares status</summary>
+          <dl class="status">
+            <dt>Z batch</dt><dd id="amb-z-batch">—</dd>
+            <dt>Z settings</dt><dd id="amb-z-confirmed">—</dd>
+            <dt>Z observability</dt><dd id="amb-z-observability">—</dd>
+            <dt>Z now</dt><dd id="amb-z-note">—</dd>
+            <dt>Z last batch</dt><dd id="amb-z-result">—</dd>
+          </dl>
+          </details>
+        </div>
+        </div>
+        <div class="card span-all">
+          <h2>Manual mass position</h2>
+          <div class="muted small">Positions in mm. Calibrated travel: 0–495 mm. Manual moves stop automatic balancing.</div>
+          <div class="muted small">Speed 0 uses the default 3000; acceleration 0 uses the default 255.</div>
+          <div class="row">
+            <button id="mass-home" class="grow">Home all masses</button>
+            <button id="mass-stop-all" class="danger grow">Stop all masses</button>
+          </div>
+          <div id="manual-masses"></div>
+        </div>
+      </section>
+
+      <!-- Graphs: the last 10 s, and the numbers -->
+      <section class="panel graphs" id="tab-graphs" role="tabpanel" aria-labelledby="nav-graphs" hidden>
+        <div class="card"><h2>Attitude, deg <span class="muted">dashed: the goal</span></h2><div class="chart" id="chart-attitude"></div></div>
+        <div class="card"><h2>Wheel speed, rpm</h2><div class="chart" id="chart-rpm"></div></div>
+        <div class="card"><h2>Wheel torque, mNm <span class="muted">dashed: commanded u</span></h2><div class="chart" id="chart-wheel-torque"></div></div>
+        <div class="card"><h2>Body torque, mNm <span class="muted">solid: measured Km·I · dashed: commanded</span></h2><div class="chart" id="chart-torque"></div></div>
+        <div class="card"><h2>Mass position, mm <span class="muted">dashed: AMB target</span></h2><div class="chart" id="chart-masses"></div></div>
+        <div class="card"><h2>Motor power, W</h2><div class="chart" id="chart-power"></div></div>
+        <div class="card"><h2>Centre of mass, mm <span class="muted">solid: from the mass positions and the geometry · dashed: Z least-squares estimate · last 5 min</span></h2><div class="chart" id="chart-com"></div></div>
+        <div class="card"><h2>Z least squares: batch collected, s <span class="muted">one sample per sample period; at the batch length (60 s default) it estimates the CoM and may move the masses; back to 0 while a mass moves or samples stop · Z mode only</span></h2><div class="chart" id="chart-z-batch"></div></div>
+        <div class="card"><h2>Z least squares: tilt span over the batch, deg <span class="muted">roll and pitch max − min; the swing must make the batch rank 3 with condition under 1e6</span></h2><div class="chart" id="chart-z-tilt"></div></div>
+        <div class="card">
+          <h2>Reaction wheels</h2>
+          <table class="numbers">
+            <thead><tr><th></th><th>rpm</th><th>mNm</th><th>W</th><th>V</th></tr></thead>
+            <tbody id="wheel-rows"></tbody>
+          </table>
+          <h2>Masses</h2>
+          <table class="numbers">
+            <thead><tr><th></th><th>mm</th><th>AMB target mm</th></tr></thead>
+            <tbody id="mass-rows"></tbody>
+          </table>
+          <div class="muted small" id="stream-rates"></div>
+        </div>
+      </section>
+
+      <!-- Plot: one big plot of the signals picked, like PlotJuggler -->
+      <section class="panel plot" id="tab-plot" role="tabpanel" aria-labelledby="nav-plot" hidden>
+        <aside class="card plot-side">
+          <div class="row center">
+            <h2 class="grow">Signals <span class="muted" id="plot-count"></span></h2>
+            <button id="plot-clear" class="compact">Clear</button>
+          </div>
+          <input id="plot-search" type="search" placeholder="Search signals" aria-label="Search signals" autocomplete="off" />
+          <div id="plot-signals"></div>
+        </aside>
+        <div class="card plot-main">
+          <div class="row center wrap plot-tools">
+            <button id="plot-pause" class="compact">❚❚ Pause</button>
+            <label class="inline">Window
+              <select id="plot-window" aria-label="Time window">
+                <option value="10">10 s</option>
+                <option value="30">30 s</option>
+                <option value="60">1 min</option>
+                <option value="120">2 min</option>
+                <option value="300">5 min</option>
+              </select>
+            </label>
+            <button id="plot-in" class="compact" aria-label="Zoom in">＋</button>
+            <button id="plot-out" class="compact" aria-label="Zoom out">－</button>
+            <button id="plot-fit" class="compact">Fit</button>
+            <span id="plot-view" class="muted small grow right"></span>
+          </div>
+          <div id="plot-empty" class="muted plot-empty" hidden>Pick signals on the left to plot them</div>
+          <div id="plot-panes"></div>
+          <div class="muted small">Drag or scroll to zoom. Double-click returns to Live. Each unit has its own pane. Display data, about 30 Hz.</div>
+        </div>
+      </section>
+
+      <!-- Tune: gains, weights, manual torque -->
+      <section class="panel tune" id="tab-tune" role="tabpanel" aria-labelledby="nav-tune" hidden>
+        <div class="card">
+          <h2>PD gains</h2>
+          <div id="pd-sliders" class="grid3"></div>
+          <div class="muted small">Slider range −15 to 15. The controller accepts positive wn and zeta only; Apply validates the selection.</div>
+          <button id="set-gains" class="primary wide">Set gains</button>
+          <div class="muted small" id="gains-in-use">Confirmed: waiting for settings</div>
+        </div>
+
+        <div id="rw-weight-cards" class="weight-cards"></div>
+        <div id="nonlinear-cards" class="weight-cards"></div>
+
+        <div class="card">
+          <h2>Manual torque <span class="muted">Nm, ±0.05</span></h2>
+          <div class="grid4">
+            <label>RW1 <input id="man-1" type="number" value="0.01" min="-0.05" max="0.05" step="0.005" /></label>
+            <label>RW2 <input id="man-2" type="number" value="0.01" min="-0.05" max="0.05" step="0.005" /></label>
+            <label>RW3 <input id="man-3" type="number" value="0.01" min="-0.05" max="0.05" step="0.005" /></label>
+            <label>RW4 <input id="man-4" type="number" value="0.01" min="-0.05" max="0.05" step="0.005" /></label>
+          </div>
+          <button id="manual" class="hold wide">Hold to run Manual</button>
+          <div class="muted small">the torques run only while you hold the button; letting go, leaving the app or the screen going off sends RW Stop</div>
+        </div>
+      </section>
+
+      <!-- Settings: the TLS link to the rig -->
+      <section class="panel settings" id="tab-settings" role="tabpanel" aria-labelledby="nav-settings" hidden>
+        <div class="card">
+          <h2>Rig link</h2>
+          <label>Rig address <input id="host" value="192.168.68.56" autocomplete="off" /></label>
+          <label>Token <input id="token" type="password" autocomplete="off" spellcheck="false" /></label>
+          <p class="muted small" id="token-hint">printed by <code>tools/tls_setup.sh</code> on the rig</p>
+          <div class="row">
+            <button id="connect" class="primary grow">Connect</button>
+            <button id="disconnect">Disconnect</button>
+          </div>
+          <div id="trust" hidden>
+            <p>First connect to this rig. Compare its certificate with the
+              fingerprint <code>tools/tls_setup.sh</code> printed on the rig:</p>
+            <code id="fingerprint"></code>
+            <div class="row"><button id="trust-connect" class="primary grow">Trust and connect</button></div>
+          </div>
+          <button id="forget">Forget rig</button>
+          <p class="muted small">Forget rig drops the pinned certificate of this address,
+            after <code>tools/tls_setup.sh</code> made new files.</p>
+        </div>
+      </section>
+
+      <p id="message" class="muted" role="status"></p>
+    </main>
+
+    <footer>
+      <button id="stop" class="stop">STOP ALL</button>
+      <nav role="tablist" aria-label="pages">
+        <button role="tab" id="nav-fly" data-tab="fly" aria-selected="true">Fly</button>
+        <button role="tab" id="nav-graphs" data-tab="graphs">Graphs</button>
+        <button role="tab" id="nav-plot" data-tab="plot">Plot</button>
+        <button role="tab" id="nav-tune" data-tab="tune">Tune</button>
+        <button role="tab" id="nav-settings" data-tab="settings">Settings</button>
+      </nav>
+    </footer>
+  </body>
+</html>

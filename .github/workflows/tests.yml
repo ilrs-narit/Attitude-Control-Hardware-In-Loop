@@ -1,0 +1,103 @@
+name: Simulated rig tests
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # A new push must not interrupt an in-progress deployment.
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Python server (simulated hardware)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: interface_package/requirements.txt
+      - run: python -m pip install -r interface_package/requirements.txt
+      - run: python -m pip install -e interface_package
+      - name: Drivers, controllers, RPCs and recording (no hardware)
+        working-directory: interface_package
+        run: python -m unittest tests/test_vesc.py tests/test_vn100.py tests/test_rs485.py tests/test_common.py tests/test_hardware.py tests/test_rw_control.py tests/test_amb_control.py tests/test_mass_balance.py tests/test_zoh_model.py tests/test_operator_requirements.py tests/test_recorder.py tests/test_ui.py tests/test_deploy.py
+
+  desktop:
+    name: Desktop Rust, TypeScript and UI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: hil_app
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: always
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: hil_app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # https://v2.tauri.app/start/prerequisites/#linux
+      - name: Install Tauri and protobuf build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev protobuf-compiler libprotobuf-dev
+      - run: npm ci
+      - name: Build the frontend
+        run: npm run build
+      - name: Lint Rust
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Test Rust and gRPC clients
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Test UI with simulated Tauri IPC (no hardware)
+        env:
+          CHROME_BIN: google-chrome
+          HIL_UI_URL: http://127.0.0.1:1420
+        run: |
+          npm run dev -- --host 127.0.0.1 > /tmp/hil-vite.log 2>&1 &
+          vite_pid=$!
+          trap 'kill "$vite_pid" 2>/dev/null || true; cat /tmp/hil-vite.log' EXIT
+          curl --fail --silent --show-error --retry 20 --retry-delay 1 \
+            --retry-connrefused --max-time 5 "$HIL_UI_URL" > /dev/null
+          npm run test:ui
+
+  deploy:
+    name: Deploy tested server to Latte
+    needs: [test, desktop]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, Linux, X64, hil-latte]
+    timeout-minutes: 10
+    concurrency:
+      group: latte-server
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: tested-source
+      - name: Deploy exact tested commit, check health, roll back on failure
+        env:
+          TESTED_COMMIT: ${{ github.sha }}
+        run: |
+          /home/lunarteam/HardwareInLoop/HIL_venv/bin/python \
+            "$GITHUB_WORKSPACE/tested-source/interface_package/tools/deploy.py" \
+            --source "$GITHUB_WORKSPACE/tested-source" \
+            --repo /home/lunarteam/HIL_Interface --commit "$TESTED_COMMIT"

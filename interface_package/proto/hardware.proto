@@ -1,0 +1,122 @@
+syntax = "proto3";
+package hil.hardware.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message Header {
+    google.protobuf.Timestamp stamp = 1;   // when the hardware was read
+    uint64 seq = 2;                        // +1 per sample, shows dropped samples
+}
+
+message Attitude {
+    Header header = 1;
+    double roll = 2;      // rad, VN-100
+    double pitch = 3;     // rad, VN-100
+    double yaw = 4;       // rad, HWT101
+    double x_rate = 5;    // rad/s about body x, VN-100
+    double y_rate = 6;    // rad/s about body y, VN-100
+    double z_rate = 7;    // rad/s about body z, HWT101
+    // the same attitude as roll, pitch, yaw (ZYX), unit quaternion with q_w >= 0
+    double q_w = 8;
+    double q_x = 9;
+    double q_y = 10;
+    double q_z = 11;
+}
+
+message MassDistance{
+    Header header = 1;
+    double dist_one = 2;        // m, stepper motor 1
+    double dist_two = 3;        // m, stepper motor 2
+    double dist_three = 4;      // m, stepper motor 3
+    double dist_four = 5;       // m, stepper motor 4
+}
+
+message RWMotor {
+    uint32 motor_id = 1;    // 1-4, proto has no uint8
+    double rpm = 2;         // motor rpm (VESC electrical rpm / 7 pole pairs), NaN: this VESC did not answer
+    double power = 3;       // W, v_in * input current
+    double vin = 4;         // V, input voltage
+    double torque = 5;      // Nm the motor makes, Km x the measured motor current
+}
+
+message RWTele{
+    Header header = 1;              // stamp: when the 4 VESCs were read
+    repeated RWMotor motors = 2;    // the 4 reaction wheels, motors[0] is motor 1
+}
+
+message AttitudeSubscribeRequest {}
+
+message MassDistSubscribeRequest {}
+
+message RWTeleSubscribeRequest {}
+
+message MassPositionCommand {
+    uint32 motor_id = 1;    // 1-4, the stepper motor to move
+    double position = 2;    // m, absolute from the zero point, within +-0.5
+    uint32 speed = 3;       // motor rpm, 0-3000, 0: default 3000
+    uint32 acc = 4;         // acceleration, 0-255, 0: default 255
+}
+
+message MassRelativeCommand {
+    uint32 motor_id = 1;    // 1-4, the stepper motor to move
+    double distance = 2;    // m, from where the axis is now, negative moves backward, within +-0.5
+    uint32 speed = 3;       // motor rpm, 0-3000, 0: default 3000
+    uint32 acc = 4;         // acceleration, 0-255, 0: default 255
+}
+
+message MassGoHomeCommand {}   // homes all 4 masses
+
+// Refresh the automatic mass-control lease; expires after 0.5 s without a refresh.
+message MassKeepaliveCommand {}
+
+message MassStopCommand {
+    uint32 motor_id = 1;    // 1-4, 0 (unset): all 4
+    uint32 acc = 2;         // deceleration, 0-255, 0 (unset): stops at once
+}
+
+message RWTorqueCommand {
+    double torque_motor1 = 1;   // Nm, reaction wheel 1, within +-0.05
+    double torque_motor2 = 2;   // Nm, reaction wheel 2, within +-0.05
+    double torque_motor3 = 3;   // Nm, reaction wheel 3, within +-0.05
+    double torque_motor4 = 4;   // Nm, reaction wheel 4, within +-0.05
+}
+
+message RWTorqueReply {
+    google.protobuf.Timestamp stamp = 1;   // when the VESC thread sent the torques
+}
+
+message MassCommandReply {
+    google.protobuf.Timestamp stamp = 1;   // when the command went on the bus
+}
+
+service HardwareService {
+    rpc MassKeepalive(MassKeepaliveCommand) returns (MassCommandReply);
+    rpc SubscribeAttitude(AttitudeSubscribeRequest) returns (stream Attitude);
+
+    rpc SubscribeMassDist(MassDistSubscribeRequest) returns (stream MassDistance);
+
+    rpc SubscribeRWTele(RWTeleSubscribeRequest) returns (stream RWTele);
+
+    // the mass commands return once the servo took the command, not when the
+    // mass got there: watch SubscribeMassDist for that. A servo still moving
+    // refuses a move or home: FAILED_PRECONDITION, send it again once it stopped
+
+    // moves one mass to a position from the zero point
+    rpc SetMassPosition(MassPositionCommand) returns (MassCommandReply);
+
+    // moves one mass by a distance from where it is now
+    rpc SetMassRelative(MassRelativeCommand) returns (MassCommandReply);
+
+    // sends all 4 masses to their home position
+    rpc MassGoHome(MassGoHomeCommand) returns (MassCommandReply);
+
+    // stops one mass or all 4, sends both the relative and the absolute stop,
+    // so it stops whichever move the servo is doing
+    rpc MassStop(MassStopCommand) returns (MassCommandReply);
+
+    // torque of the 4 reaction wheels at once, held until the next command, at
+    // most 0.2 s (TORQUE_WATCHDOG): then 0 Nm, send again faster than that to keep
+    // it. 0 A when the node stops. Any torque over 0.05 Nm refuses the whole command
+    rpc SetRWTorque(RWTorqueCommand) returns (RWTorqueReply);
+}
+        

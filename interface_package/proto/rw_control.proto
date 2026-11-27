@@ -1,0 +1,141 @@
+syntax = "proto3";
+package hil.rw_control.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message Header {
+    google.protobuf.Timestamp stamp = 1;   // when the control step ran
+    uint64 seq = 2;                        // +1 per control step
+}
+
+enum RWState {
+    RW_STOP = 0;     // wheel torques 0, the wheels coast
+    RW_HOVER = 1;    // drives to roll, pitch, yaw 0
+    RW_MOVETO = 2;   // drives to the goal setpoint and keeps it
+    RW_MANUAL = 3;   // the 4 goal wheel torques, sent as they are, no controller
+}
+
+// the attitude controller of RW_HOVER and RW_MOVETO
+enum RWController {
+    RW_PD = 0;    // quaternion PD, gains from SetPDGains
+    RW_LQR = 1;   // LQR on the linearized model, weights from SetLQRWeights
+    RW_MPC = 2;
+    RW_EXMPC = 3;
+    RW_SDRE = 4;  // state-dependent Riccati, settings from SetSDRESettings
+    RW_NMPC = 5;  // nonlinear MPC, settings from SetNMPCSettings
+}
+
+message RWGoal {
+    RWState state = 1;   // RW_HOVER, RW_MOVETO or RW_MANUAL, RW_STOP is refused: use Stop
+    double roll = 2;     // rad, RW_MOVETO only
+    double pitch = 3;    // rad, RW_MOVETO only
+    double yaw = 4;      // rad, RW_MOVETO only
+    double torque_motor1 = 5;   // Nm, RW_MANUAL only, reaction wheel 1, within +-0.05
+    double torque_motor2 = 6;   // Nm, RW_MANUAL only, reaction wheel 2, within +-0.05
+    double torque_motor3 = 7;   // Nm, RW_MANUAL only, reaction wheel 3, within +-0.05
+    double torque_motor4 = 8;   // Nm, RW_MANUAL only, reaction wheel 4, within +-0.05
+    RWController controller = 9;   // RW_HOVER and RW_MOVETO, unset: RW_PD
+}
+
+message RWStatus {
+    Header header = 1;
+    RWState state = 2;
+    bool holding = 3;       // settled at the goal, stays true until the next goal
+    double torque_x = 4;    // Nm on the body about x, after the wheel torque limit
+    double torque_y = 5;    // Nm on the body about y
+    double torque_z = 6;    // Nm on the body about z
+    string reason = 7;      // why the state is RW_STOP: "Stop command", "goal stream closed" or the fault
+    uint64 goal = 8;        // +1 per Execute, the goal this status belongs to
+    RWController controller = 9;   // of the running goal, RW_PD for RW_MANUAL and RW_STOP
+    repeated double wheel_torques = 10;   // Nm, the 4 torques sent to wheels 1-4 in this step (u), 0 in RW_STOP
+    repeated bool failed = 11; // confirmed commanded failures, wheel 1-4
+    repeated double measured_torque = 12; // Nm on the body x y z from the measured wheel torques (Km x motor current): -map_matrix @ measured; empty without fresh telemetry of all 4
+}
+
+message RWStopRequest {}
+message RWStatusRequest {}
+
+message ControllerWeights {
+    RWController controller = 1;
+    repeated double q = 2; // 6, quaternion error xyz then rate error xyz, above 0
+    repeated double r = 3; // 4, wheel torque penalties, above 0
+}
+message WheelFailures { repeated bool failed = 1; } // exactly 4, true commands zero torque
+message SDRESettings {
+    repeated double q = 1;  // 6, quaternion error xyz then rate error xyz, above 0
+    repeated double r = 2;  // 4, wheel torque penalties, above 0
+    double tau_max = 3;     // Nm per wheel, above 0, at most 0.05
+}
+message NMPCSettings {
+    double w_q = 1;             // attitude error weight, above 0
+    repeated double q_w = 2;    // 3, body rate error weights, above 0
+    repeated double r = 3;      // 4, wheel torque weights, above 0
+    double w_h = 4;             // wheel momentum weight, 0 or above
+    double tau_max = 5;         // Nm per wheel, above 0, at most 0.05
+    double rpm_max = 6;         // wheel speed limit, above 0, below the 7000 rpm fault
+    repeated double rate_max = 7; // 3, rad/s body rate limit per axis, 0: off
+    repeated double du_max = 8;   // 4, Nm change per 0.1 s prediction step per wheel, 0: off
+}
+// online MPC wheel torque limits, Nm, wheels 1-4. Within +-0.05, u_min <= 0 <= u_max, u_min < u_max
+message MPCLimits {
+    repeated double u_min = 1;  // 4
+    repeated double u_max = 2;  // 4
+}
+message RWSettings {
+    PDGains gains = 1;
+    repeated ControllerWeights weights = 2;
+    repeated bool failed = 3;
+    SDRESettings sdre = 4;
+    NMPCSettings nmpc = 5;
+    MPCLimits mpc_limits = 6;
+}
+
+// LQR weights: Q = diag(q_att_x, q_att_y, q_att_z, q_rate_x, q_rate_y, q_rate_z)
+// on the state [q_e.x, q_e.y, q_e.z, w_e.x, w_e.y, w_e.z], R = r * I on the 4
+// wheel torques. All above 0. Larger q corrects faster, larger r uses less torque
+message LQRWeights {
+    double q_att_x = 1;
+    double q_att_y = 2;
+    double q_att_z = 3;
+    double q_rate_x = 4;
+    double q_rate_y = 5;
+    double q_rate_z = 6;
+    double r = 7;
+    repeated double r_wheels = 8; // when present, 4 independent R values instead of scalar r
+}
+
+message PDGains {
+    double wn_x = 1;     // rad/s, natural frequency about x, above 0
+    double wn_y = 2;
+    double wn_z = 3;
+    double zeta_x = 4;   // damping ratio about x, above 0, 1: critically damped
+    double zeta_y = 5;
+    double zeta_z = 6;
+}
+
+service RWControlService {
+    rpc SubscribeStatus(RWStatusRequest) returns (stream RWStatus);
+    rpc GetSettings(RWStatusRequest) returns (RWSettings);
+    rpc SetControllerWeights(ControllerWeights) returns (ControllerWeights);
+    rpc SetWheelFailures(WheelFailures) returns (WheelFailures);
+    // SDRE and NMPC settings, also while a goal runs. The first call prepares
+    // the solver; a goal with that controller is refused until then
+    rpc SetSDRESettings(SDRESettings) returns (SDRESettings);
+    rpc SetNMPCSettings(NMPCSettings) returns (NMPCSettings);
+    // online MPC torque limits, also while a goal runs, used from the next step
+    rpc SetMPCLimits(MPCLimits) returns (MPCLimits);
+    // runs one goal and streams its status at 50 Hz. The stream ends after the
+    // status that went to RW_STOP (Stop, a fault), or when a new Execute replaces
+    // it. Cancelling the stream stops the wheels. Refused with FAILED_PRECONDITION
+    // when a fault is already there, nothing is sent to the wheels then
+    rpc Execute(RWGoal) returns (stream RWStatus);
+
+    // wheel torques to 0 once, then nothing more is sent until the next goal
+    rpc Stop(RWStopRequest) returns (RWStatus);
+
+    // PD gains, also while a goal runs, they take effect on the next step
+    rpc SetPDGains(PDGains) returns (PDGains);
+    // LQR weights, also while a goal runs: the gain K is solved again and
+    // used from the next step. Returns the weights in use
+    rpc SetLQRWeights(LQRWeights) returns (LQRWeights);
+}

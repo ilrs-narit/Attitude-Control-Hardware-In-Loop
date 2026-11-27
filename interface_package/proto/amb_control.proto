@@ -1,0 +1,118 @@
+syntax = "proto3";
+package hil.amb_control.v1;
+
+import "google/protobuf/timestamp.proto";
+
+message Header {
+    google.protobuf.Timestamp stamp = 1;   // when the status was made
+    uint64 seq = 2;                        // +1 per status, 10 per s
+}
+
+enum AMBState {
+    AMB_STOP = 0;      // masses stopped, nothing is sent to them
+    AMB_BALANCE = 1;   // the controller moves the masses to hold the roll, pitch setpoint
+}
+
+// the run modes of the mass-balance app, MPC is its default
+enum AMBController {
+    AMB_MPC = 0;   // normal MPC: 0.5 s per step; XY pre-balanced: 2 s
+    AMB_LQI = 1;   // LQI of hil_app/MainLQI4.m, one step per 2 s
+}
+enum AMBMode {
+    AMB_XY = 0;
+    AMB_Z = 1; // batch least squares of the supplied LeastSquare.m reference
+}
+
+// weights and limits of the normal MPC and the LQI (Q10, R_MPC or R_LQI,
+// du_max, d_track_tol of AutoMassBalancing/ModelInit_ZOH_10_MATLAB_numeric).
+// Every field is needed: a field left at 0 or empty is refused, there is no
+// default per field
+message AMBWeights {
+    repeated double q = 1;       // 10, Q diagonal: roll, pitch, x rate, y rate, roll integral, pitch integral, mass 1-4 offsets
+    repeated double r = 2;       // 4, above 0. MPC: R on the target change of mass 1-4 per step. LQI: R_LQI on the target offset from the startup positions
+    double du_max = 3;           // m per original 2 s interval; resampled MPC scales its per-step bound
+    double d_track_tol = 4;      // m, a mass farther than this from its last target holds the targets
+}
+
+// Z least squares settings (AMB_Z, MassBalanceZ). Every field is needed when it
+// is sent: a field left at 0 or empty is refused
+message AMBZSettings {
+    repeated double kr = 1;     // 3, x y z: share of the estimated CoM offset moved back per batch, above 0 and at most 1 (LeastSquare.m 0.04)
+    double batch_s = 2;         // s of samples per estimate, 5-600 (LeastSquare.m 60)
+    double period_s = 3;        // s between samples, 0.1 (the node's tick) to 1 (LeastSquare.m 0.25)
+    double du_max = 4;          // m, the most a mass moves per batch, above 0 (0.002)
+    double d_track_tol = 5;     // m, a mass farther than this from its target restarts the batch, above 0 (0.001)
+}
+
+message AMBGoal {
+    double roll = 1;                // rad, the roll to hold, 0 for level
+    double pitch = 2;               // rad, the pitch to hold
+    AMBController controller = 3;   // AMB_MPC when not set
+    bool post_balance = 4;          // MPC only: the "XY pre-balanced" model preset of the app
+    AMBWeights weights = 5;         // normal MPC and LQI, each with its own defaults when omitted; XY pre-balanced keeps its own
+    AMBMode mode = 6;
+    uint32 acc = 7;                 // 1-255, 0 (omitted): legacy acceleration 64
+    reserved 8;                     // lqi_weights of the old 5-state LQI, use weights
+    reserved "lqi_weights";
+    AMBZSettings z = 9;             // Z mode only; omitted keeps the defaults
+}
+
+message AMBStatus {
+    Header header = 1;
+    AMBState state = 2;
+    string reason = 3;           // why the state is AMB_STOP: "Stop command", "goal stream closed" or the fault
+    uint64 goal = 4;             // +1 per Execute, the goal this status belongs to
+    uint64 cycle = 5;            // controller steps of this goal
+    bool tracking = 6;           // false: the last step held the targets (a mass too far from its target, or no MPC solution)
+    double roll_est = 7;         // rad, Kalman estimate of the last step
+    double pitch_est = 8;        // rad
+    repeated double targets = 9; // m, the 4 mass targets of the last step, empty before the first
+    bool centering = 10;         // true: the masses go to 0.20 m first, the controller starts when they are there
+    repeated uint32 busy = 11;   // masses that did not take the last targets (still moving, or a broken reply), they go on to their old one
+    AMBController controller = 12;
+    bool zeroing = 13;           // moving all 4 to encoder position 0, no balance controller running
+    bool homing = 14;            // Home all: MKS go-home command 0x91
+    AMBMode mode = 15;
+    repeated double com_est = 16; // xyz in metres; empty until available
+    bool com_identified = 17; // true for an observable LS estimate; otherwise nominal geometry
+    uint32 acc = 18; // acceleration accepted for this goal
+    repeated double com_nominal = 19; // xyz in metres from the mass positions and the nominal geometry; empty until positions
+    // Z least squares (AMB_Z, MassBalanceZ): the 60 s batch being collected and the last result
+    double z_batch_s = 20;            // s of samples in the batch, an estimate at z_batch_target_s
+    uint32 z_samples = 21;            // samples in the batch, one per z_period_s
+    uint32 z_rank = 22;               // rank of the batch so far, 3: all 3 CoM axes observable
+    double z_condition = 23;          // condition number of the batch so far, 0 below rank 3; an estimate needs under 1e6
+    repeated double z_tilt_span = 24; // deg, roll and pitch max - min over the batch; empty before 2 samples
+    string z_note = 25;               // why the batch is not growing now (masses moving, a sample gap); empty while collecting
+    string z_result = 26;             // what the last batch gave: the CoM and the move, or why there was none
+    double z_batch_target_s = 27;     // s per batch of this goal
+    double z_period_s = 28;           // s between samples of this goal
+    repeated double z_kr = 29;        // x y z Kr of this goal
+}
+
+message AMBStopRequest {}
+message AMBZeroRequest {}  // move to encoder position 0, without re-zeroing the encoders
+message AMBHomeRequest {}
+message AMBStatusRequest {}
+
+service AMBControlService {
+    rpc SubscribeStatus(AMBStatusRequest) returns (stream AMBStatus);
+    // Stops balancing, sends the driver's go-home command to all 4 motors.
+    rpc HomeAll(AMBHomeRequest) returns (stream AMBStatus);
+
+    // Stops balancing, moves all 4 masses to absolute position 0 and streams
+    // status until there. Stop, faults or stream cancellation stop the move.
+    rpc ZeroMasses(AMBZeroRequest) returns (stream AMBStatus);
+
+    // runs one goal and streams its status at 10 Hz. With a mass under the
+    // start minimum (0.01 m, MPC and LQI), all 4 go to 0.20 m
+    // first (centering). The stream ends after
+    // the status that went to AMB_STOP (Stop, a fault), or when a new Execute
+    // replaces it. Cancelling the stream stops the masses. Refused with
+    // FAILED_PRECONDITION when a fault is already there, INVALID_ARGUMENT for
+    // a bad setpoint or weights (the running goal then keeps running)
+    rpc Execute(AMBGoal) returns (stream AMBStatus);
+
+    // stops the masses once, then nothing more is sent until the next goal
+    rpc Stop(AMBStopRequest) returns (AMBStatus);
+}

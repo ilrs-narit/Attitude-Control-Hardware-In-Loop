@@ -1,0 +1,321 @@
+// Run with the dev server up. Only the Tauri IPC boundary is simulated; no rig access.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const profile = await mkdtemp(join(tmpdir(), "hil-ui-test-"));
+const chrome = spawn(process.env.CHROME_BIN || "/opt/google/chrome/chrome", ["--headless", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"]);
+let ws;
+try {
+  const endpoint = await new Promise((resolve, reject) => {
+    let stderr = "";
+    const timeout = setTimeout(() => reject(new Error("Chrome did not start")), 30000);
+    chrome.stderr.on("data", (data) => {
+      stderr += data;
+      const url = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/)?.[1];
+      if (url) { clearTimeout(timeout); resolve(url); }
+    });
+    chrome.on("error", reject);
+  });
+  ws = new WebSocket(endpoint);
+  await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+  let next = 0;
+  const pending = new Map(), errors = [];
+  ws.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.method === "Runtime.exceptionThrown") errors.push(message.params.exceptionDetails.text);
+    if (message.id) {
+      const entry = pending.get(message.id);
+      pending.delete(message.id);
+      if (message.error) entry.reject(new Error(message.error.message)); else entry.resolve(message.result);
+    }
+  });
+  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    const id = ++next;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+  });
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  const call = (method, params) => send(method, params, sessionId);
+  const evaluate = async (expression) => {
+    const result = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+    if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
+    return result.result.value;
+  };
+  await call("Page.enable");
+  await call("Runtime.enable");
+  await call("Emulation.setDeviceMetricsOverride", { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
+  await call("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.__test = { calls: [], channels: {}, seq: 1, failed: [false,false,false,false], holdMass: false };
+    const t = window.__test;
+    t.weights = ['lqr','mpc','exmpc'].map(controller => ({controller, q:[100,100,100,10,10,10],r:[100,100,100,100]}));
+    t.rw = {seq:1,state:'STOP',holding:false,reason:'',goal:0,controller:'PD',torque:[0,0,0],wheel_torques:[0,0,0,0],failed:t.failed,measured_torque:[0,0,0]};
+    t.amb = {seq:1,state:'STOP',reason:'',goal:0,cycle:0,tracking:true,roll_est:0,pitch_est:0,targets:[],centering:false,zeroing:false,homing:false,busy:[],controller:'MPC',mode:'xy',com_est:[0,0,-.005],com_identified:false,com_nominal:[0,0,-.005],z_batch_s:0,z_samples:0,z_rank:0,z_condition:0,z_tilt_span:[],z_note:'',z_result:'',z_batch_target_s:0,z_period_s:0,z_kr:[]};
+    t.emit = () => {
+      const seq = ++t.seq;
+      const messages = {
+        watch_attitude: {seq,roll:0,pitch:0,yaw:0,x_rate:0,y_rate:0,z_rate:0},
+        watch_masses: {seq,position:[.2,.2,.2,.2]},
+        watch_wheels: {seq,rpm:[0,0,0,0],power:[1,2,3,4],vin:[12,14,16,16.8],torque:[0,0,0,0]},
+        watch_rw: {...t.rw,seq,failed:t.failed}, watch_amb: {...t.amb,seq}
+      };
+      for (const [name, channel] of Object.entries(t.channels)) channel.onmessage(messages[name]);
+      t.rwGoal?.onmessage({kind:'status', ...messages.watch_rw});
+      t.ambGoal?.onmessage({kind:'status', ...messages.watch_amb});
+    };
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => ++t.seq,
+      unregisterCallback: () => {},
+      invoke: async (command, args = {}) => {
+        t.calls.push({command, args: JSON.parse(JSON.stringify(args))});
+        if (command === 'has_token') return false;
+        if (command === 'connect') return {kind:'connected'};
+        if (command === 'link_state') return {hardware:true,rw:true,amb:true};
+        if (command.startsWith('watch_')) { t.channels[command] = args.onData; return new Promise(() => {}); }
+        if (command === 'rw_settings') return {gains:{wn:[.5,.5,.5],zeta:[1,1,1]},weights:t.weights,failed:t.failed};
+        if (command === 'set_controller_weights') { t.weights = t.weights.map(w => w.controller === args.weights.controller ? args.weights : w); return; }
+        if (command === 'set_sdre_settings' || command === 'set_nmpc_settings' || command === 'set_mpc_limits') return;
+        if (command === 'record_start') return {recording:true,path:'/tmp/hil_test.csv',rows:0,error:''};
+        if (command === 'record_status') return {recording:true,path:'/tmp/hil_test.csv',rows:12,error:''};
+        if (command === 'record_stop') return {recording:false,path:'/tmp/hil_test.csv',rows:12,error:''};
+        if (command === 'set_pd_gains') return args.gains;
+        if (command === 'rw_execute') { t.rwGoal=args.onEvent; t.rw.state = args.goal.mode.toUpperCase(); t.rw.controller = args.goal.controller.toUpperCase(); t.emit(); return; }
+        if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
+        if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; if (t.amb.mode === 'z') Object.assign(t.amb, {z_batch_target_s:args.goal.z?.batch_s ?? 60,z_period_s:args.goal.z?.period_s ?? .25,z_kr:args.goal.z?.kr ?? [.04,.04,.04],z_batch_s:37.5,z_samples:150,z_rank:3,z_condition:2e4,z_tilt_span:[3.2,1.8],z_result:'CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm'}); t.amb.homing=!!args.goal.home_all; t.emit(); return; }
+        if (command === 'amb_stop') { t.amb.state='STOP'; t.emit(); return 'AMB stopped'; }
+        if (command === 'set_wheel_failures') { t.failed=args.failed; t.rw.state='STOP'; t.emit(); return t.failed; }
+        if (command === 'mass_move' && t.holdMass) return new Promise(resolve => t.releaseMass=resolve);
+        if (command === 'stop_all') { t.rw.state=t.amb.state='STOP'; t.emit(); return {ok:true,lines:['stopped']}; }
+      }
+    };
+    setInterval(t.emit, 100);
+  ` });
+  await call("Page.navigate", { url: process.env.HIL_UI_URL || "http://localhost:1420" });
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (await evaluate("!!document.getElementById('exmpc-r-3')")) break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(await evaluate("!!document.getElementById('exmpc-r-3')"), "UI did not load; start npm run tauri dev first");
+  const click = id => evaluate(`document.getElementById(${JSON.stringify(id)}).click()`);
+  const fill = (id, value) => evaluate(`document.getElementById(${JSON.stringify(id)}).value=${JSON.stringify(String(value))}`);
+  const radio = (name, value) => evaluate(`document.querySelector('input[name="${name}"][value="${value}"]').click()`);
+  const pause = () => new Promise(resolve => setTimeout(resolve, 160));
+  const calls = command => evaluate(`__test.calls.filter(c=>c.command===${JSON.stringify(command)})`);
+  await click("connect"); await pause();
+  await click("nav-fly");
+  assert.equal(await evaluate("document.querySelectorAll('#pd-sliders input[type=range]').length"), 6);
+  assert.equal(await evaluate("document.querySelectorAll('#rw-weight-cards input[type=number]').length"), 38);
+  assert.equal(await evaluate("document.querySelectorAll('#manual-masses input[type=number]').length"), 24);
+  assert.equal(await evaluate("document.getElementById('battery-voltage').textContent"), "14.70 V");
+  assert.equal(await evaluate("document.getElementById('total-power').textContent"), "10.00 W");
+  await radio("rw-state", "HOVER"); await pause();
+  assert.match(await evaluate("document.getElementById('rw-confirmation').textContent"), /confirmed: HOVER/);
+  await evaluate("document.getElementById('fail-2').checked=true");
+  await click("set-failures"); await pause();
+  assert.deepEqual((await calls("set_wheel_failures")).at(-1).args.failed, [false,true,false,false]);
+  assert.match(await evaluate("document.getElementById('failure-confirmation').textContent"), /M2/);
+  await click("nav-tune");
+  await fill("wn-x", -1); await click("set-gains");
+  assert.equal((await calls("set_pd_gains")).length, 0);
+  await fill("wn-x", 0.5);
+  for (const kind of ["lqr", "mpc", "exmpc"]) {
+    await fill(`${kind}-q-0`, -1); await click(`set-${kind}`);
+    assert.equal((await calls("set_controller_weights")).filter(c=>c.args.weights.controller===kind).length, 0);
+    await fill(`${kind}-q-0`, 100);
+    for (let k=0;k<4;k++) await fill(`${kind}-r-${k}`, k+11);
+    await click(`set-${kind}`); await pause();
+    assert.deepEqual((await calls("set_controller_weights")).at(-1).args.weights.r, [11,12,13,14]);
+  }
+  assert.equal(await evaluate("document.getElementById('mpc-umin-0').closest('.card') === document.getElementById('set-mpc').closest('.card') && document.getElementById('mpc-q-0').closest('.card') === document.getElementById('set-mpc').closest('.card')"), true);
+  assert.equal(await evaluate("!!document.getElementById('set-mpc-limits')"), false);
+  const limitCalls = (await calls("set_mpc_limits")).length, weightCalls = (await calls("set_controller_weights")).length;
+  await fill("mpc-umax-1", 0.06); await click("set-mpc"); await pause();
+  assert.equal((await calls("set_mpc_limits")).length, limitCalls);
+  assert.equal((await calls("set_controller_weights")).length, weightCalls);
+  await fill("mpc-umax-1", 0.02); await fill("mpc-umin-3", -0.01); await click("set-mpc"); await pause();
+  assert.equal((await calls("set_mpc_limits")).length, limitCalls + 1);
+  assert.equal((await calls("set_controller_weights")).length, weightCalls + 1);
+  const mpcLimits = (await calls("set_mpc_limits")).at(-1).args.limits;
+  assert.deepEqual(mpcLimits.u_max, [0.05,0.02,0.05,0.05]); assert.deepEqual(mpcLimits.u_min, [-0.05,-0.05,-0.05,-0.01]);
+  await fill("sdre-tau", 0.06); await click("set-sdre"); await pause();
+  assert.equal((await calls("set_sdre_settings")).length, 0);
+  await fill("sdre-tau", 0.04); await click("set-sdre"); await pause();
+  assert.equal((await calls("set_sdre_settings")).at(-1).args.settings.tau_max, 0.04);
+  await fill("nmpc-rpm", 7000); await click("set-nmpc"); await pause();
+  assert.equal((await calls("set_nmpc_settings")).length, 0);
+  await fill("nmpc-rpm", 5000); await fill("nmpc-du-2", 0.01); await click("set-nmpc"); await pause();
+  const nmpc = (await calls("set_nmpc_settings")).at(-1).args.settings;
+  assert.equal(nmpc.rpm_max, 5000); assert.deepEqual(nmpc.du_max, [0,0,0.01,0]);
+  await click("record"); await pause();
+  assert.match((await calls("record_start")).at(-1).args.stamp, /^\d{4}-\d\d-\d\d_\d{6}$/);
+  assert.equal(await evaluate("document.getElementById('record').getAttribute('aria-pressed')"), "true");
+  await click("record"); await pause();
+  assert.equal((await calls("record_stop")).length, 1);
+  assert.equal(await evaluate("document.getElementById('record').getAttribute('aria-pressed')"), "false");
+  await click("nav-fly");
+  await radio("rw-ctrl", "nmpc"); await radio("rw-state", "HOVER"); await pause();
+  assert.equal((await calls("rw_execute")).at(-1).args.goal.controller, "nmpc");
+  await radio("rw-state", "STOP"); await pause();
+  await radio("rw-ctrl", "pd");
+  assert.equal(await evaluate("document.getElementById('amb-z-settings').disabled"), true);
+  await radio("amb-mode", "z");
+  assert.equal(await evaluate("document.getElementById('amb-weights').disabled"), true);
+  assert.equal(await evaluate("document.getElementById('amb-z-settings').disabled"), false);
+  await fill("amb-z-period-s", 0.05);
+  const zCalls = (await calls("amb_execute")).length;
+  await click("balance"); await pause();
+  assert.equal((await calls("amb_execute")).length, zCalls, "a sample period under 0.1 s must not start Z");
+  await fill("amb-z-period-s", 0.1); await fill("amb-z-kr-3", 0.08); await fill("amb-z-batch-s", 30);
+  await radio("amb-run", "BALANCE"); await pause();
+  assert.equal((await calls("amb_execute")).at(-1).args.goal.mode, "z");
+  assert.deepEqual((await calls("amb_execute")).at(-1).args.goal.z, {kr:[.04,.04,.08],batch_s:30,period_s:.1,du_max:.002,d_track_tol:.001});
+  assert.equal((await calls("amb_execute")).at(-1).args.goal.acc, 64);
+  assert.equal(await evaluate("document.getElementById('amb-z-batch').textContent"), "37.5 of 30 s · 150 samples, one per 0.10 s");
+  assert.equal(await evaluate("document.getElementById('amb-z-confirmed').textContent"), "Kr 0.040 / 0.040 / 0.080");
+  assert.match(await evaluate("document.getElementById('amb-z-observability').textContent"), /^rank 3 · condition 2\.0e\+4 \(needs < 1e6\) · tilt span 3\.20° \/ 1\.80°$/);
+  assert.equal(await evaluate("document.getElementById('amb-z-note').textContent"), "collecting");
+  assert.match(await evaluate("document.getElementById('amb-z-result').textContent"), /^CoM .* masses moved/);
+  await radio("amb-run", "STOP");
+  await radio("amb-mode", "xy");
+  await fill("amb-du-max", 3.5); await fill("amb-track-tol", 0.5);
+  const ambCount = (await calls("amb_execute")).length;
+  for (const invalid of [0, -1, 1.5, 256]) {
+    await fill("amb-acc", invalid); await click("balance"); await pause();
+    assert.equal((await calls("amb_execute")).length, ambCount);
+  }
+  await fill("amb-acc", 255);
+  await click("balance"); await pause();
+  const goal = (await calls("amb_execute")).at(-1).args.goal;
+  assert.equal(goal.weights.q.length, 10); assert.equal(goal.weights.r.length, 4);
+  assert.equal(goal.acc, 255);
+  assert.equal(await evaluate("document.getElementById('amb-acc-confirmed').textContent"), "255");
+  assert.equal(goal.weights.du_max, 0.0035); assert.equal(goal.weights.d_track_tol, 0.0005);
+  await fill("mass-1-rel-pos", 400); await click("mass-1-rel-move");
+  await fill("mass-1-abs-pos", 500); await click("mass-1-abs-move");
+  assert.equal((await calls("mass_move")).length, 0);
+  await fill("mass-1-abs-pos", 250); await click("mass-1-abs-move"); await pause();
+  assert.deepEqual((await calls("mass_move")).at(-1).args.goal, {motor:1,relative:false,position:0.25,speed:3000,acc:255});
+  assert.ok((await calls("mass_alive")).length > 0);
+  await click("mass-1-stop");
+  assert.equal((await calls("mass_stop")).at(-1).args.motor, 1);
+  await evaluate("__test.holdMass=true");
+  await click("mass-2-abs-move"); await click("stop");
+  const count = (await calls("mass_stop")).length;
+  await evaluate("__test.releaseMass()"); await pause();
+  assert.ok((await calls("mass_stop")).length > count, "a late accepted move must be stopped again");
+  await click("mass-home"); await pause();
+  assert.equal((await calls("amb_execute")).at(-1).args.goal.home_all, true);
+  await click("stop");
+  await pause();
+  assert.equal(await evaluate("document.getElementById('engaged').textContent"), "idle");
+  assert.equal(await evaluate("document.getElementById('stale').hidden"), true);
+  await click("nav-graphs"); await pause();
+  assert.ok(await evaluate("document.querySelector('#chart-power canvas') !== null"));
+  for (const id of ["chart-com", "chart-z-batch", "chart-z-tilt"]) assert.ok(await evaluate(`document.querySelector('#${id} canvas') !== null`), id);
+  await click("nav-plot"); await pause();
+  const panes = () => evaluate("document.querySelectorAll('#plot-panes .plot-pane').length");
+  const signal = id => evaluate(`document.querySelector('[data-signal="${id}"]').click()`);
+  assert.equal(await panes(), 1, "roll, pitch, yaw share one pane");
+  assert.equal(await evaluate("document.querySelectorAll('#plot-signals input').length"), 49);
+  await signal("power-1"); await pause();
+  assert.equal(await panes(), 2, "a second unit gets its own pane, never a second y axis");
+  assert.equal(await evaluate("document.getElementById('plot-count').textContent"), "4 of 8");
+  const rollColour = "document.querySelector('[data-signal=\"roll\"]').parentElement.querySelector('i').style.background";
+  const colourBefore = await evaluate(rollColour);
+  await signal("pitch"); await pause();
+  assert.equal(await evaluate(rollColour), colourBefore, "removing a signal must not repaint the others");
+  for (const id of ["rpm-1", "vin-1", "mass-1"]) await signal(id);
+  await pause();
+  assert.equal(await panes(), 4);
+  assert.equal(await evaluate("document.querySelector('[data-signal=\"x_rate\"]').click(), document.querySelector('[data-signal=\"x_rate\"]').checked"), false, "a fifth unit is refused");
+  await signal("rpm-1"); await signal("vin-1"); await signal("mass-1"); await signal("power-1"); await signal("pitch"); await pause();
+  await evaluate("(()=>{const s=document.getElementById('plot-search');s.value='power';s.dispatchEvent(new Event('input'))})()");
+  assert.equal(await evaluate("[...document.querySelectorAll('#plot-signals label')].filter(l=>!l.hidden).length"), 4);
+  await evaluate("(()=>{const s=document.getElementById('plot-search');s.value='';s.dispatchEvent(new Event('input'))})()");
+  await click("plot-in"); await pause();
+  assert.match(await evaluate("document.getElementById('plot-view').textContent"), /^Frozen · 15 s/);
+  await click("plot-pause"); await pause();
+  assert.match(await evaluate("document.getElementById('plot-view').textContent"), /^Live · 30 s/);
+  for (const width of [1440,1100,480]) {
+    await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    await pause();
+    assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), `Plot overflow at ${width}`);
+  }
+  await call("Emulation.setDeviceMetricsOverride", { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
+  await click("nav-fly");
+  for (const width of [1440,1100,480]) {
+    await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    await pause();
+    assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), `overflow at ${width}`);
+  }
+  // Saving either controller must persist independently and never start a goal.
+  await fill("amb-q-1", 123); await fill("amb-q-10", 321); await fill("amb-r-1", 17);
+  const beforeSave = (await calls("amb_execute")).length;
+  await click("save-amb-mpc");
+  const savedMpc = await evaluate("localStorage.getItem('amb-mpc-weights')");
+  assert.ok(savedMpc);
+  await fill("amb-r-1", 0); await click("save-amb-mpc");
+  assert.equal(await evaluate("localStorage.getItem('amb-mpc-weights')"), savedMpc);
+  await fill("amb-r-1", 17);
+  await radio("amb-ctrl", "lqi");
+  assert.equal(await evaluate("document.getElementById('amb-lqi-weights').disabled"), false);
+  assert.equal(await evaluate("document.getElementById('amb-weights').disabled"), true);
+  await fill("amb-lqi-q-1", 80); await fill("amb-lqi-q-10", 60);
+  await fill("amb-lqi-r-1", 0); await click("save-amb-lqi"); await click("balance");
+  assert.equal(await evaluate("localStorage.getItem('amb-lqi-weights')"), null);
+  assert.equal((await calls("amb_execute")).length, beforeSave);
+  await fill("amb-lqi-r-1", 250); await click("save-amb-lqi");
+  assert.equal((await calls("amb_execute")).length, beforeSave);
+  assert.equal(await evaluate("localStorage.getItem('amb-mpc-weights')"), savedMpc);
+  await click("balance"); await pause();
+  const lqiGoal = (await calls("amb_execute")).at(-1).args.goal;
+  assert.equal(lqiGoal.controller, "lqi");
+  assert.equal(lqiGoal.lqi_weights, undefined);
+  assert.deepEqual(lqiGoal.weights, {q:[80,100,50,50,5,5,5,5,5,60],r:[250,5000,5000,5000],du_max:.002,d_track_tol:.001});
+  await click("amb-stop");
+  await radio("amb-ctrl", "mpc");
+  await fill("amb-q-1", 124);
+  await evaluate("window.__originalSetItem=Storage.prototype.setItem; Storage.prototype.setItem=function(){throw new DOMException('quota', 'QuotaExceededError')}");
+  await click("save-amb-mpc");
+  assert.match(await evaluate("document.getElementById('message').textContent"), /not saved/);
+  assert.equal(await evaluate("localStorage.getItem('amb-mpc-weights')"), savedMpc);
+  await evaluate("Storage.prototype.setItem=window.__originalSetItem");
+  const reload = async () => {
+    const previousOrigin = await evaluate("performance.timeOrigin");
+    await call("Page.reload");
+    for (let i=0;i<50;i++) {
+      try { if (await evaluate(`performance.timeOrigin !== ${previousOrigin} && !!document.getElementById('exmpc-r-3')`)) return; } catch {}
+      await pause();
+    }
+    assert.fail("UI did not reload");
+  };
+  await reload();
+  assert.equal((await calls("amb_execute")).length, 0, "restoring saved weights must not start balancing");
+  assert.equal(await evaluate("document.getElementById('amb-q-1').value"), "123");
+  assert.equal(await evaluate("document.getElementById('amb-q-10').value"), "321");
+  assert.equal(await evaluate("document.getElementById('amb-du-max').value"), "3.5");
+  assert.equal(await evaluate("document.getElementById('amb-lqi-r-1').value"), "250");
+  assert.equal(await evaluate("document.getElementById('amb-lqi-q-10').value"), "60");
+  await click("connect"); await radio("amb-ctrl", "lqi"); await click("balance"); await pause();
+  assert.deepEqual((await calls("amb_execute")).at(-1).args.goal.weights, lqiGoal.weights);
+  await click("amb-stop");
+  await evaluate("localStorage.setItem('amb-lqi-weights', '{broken')");
+  await reload();
+  assert.equal((await calls("amb_execute")).length, 0);
+  assert.equal(await evaluate("document.getElementById('amb-lqi-r-1').value"), "5000");
+  assert.equal(await evaluate("document.getElementById('amb-q-1').value"), "123");
+  assert.match(await evaluate("document.getElementById('amb-lqi-saved').textContent"), /invalid/);
+  if (process.env.HIL_UI_SCREENSHOT) {
+    const {data} = await call("Page.captureScreenshot", {format:"png"});
+    await writeFile(process.env.HIL_UI_SCREENSHOT, Buffer.from(data,"base64"));
+  }
+  assert.deepEqual(errors, []);
+  console.log("PASS: selectors and feedback, Q/R and LQI validation, independent saved weights across reload, storage failure recovery, xy/z, manual bounds and late-stop, telemetry, layout");
+} finally {
+  ws?.close(); chrome.kill("SIGTERM");
+  await new Promise(resolve => chrome.once("exit", resolve));
+  await rm(profile, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+}

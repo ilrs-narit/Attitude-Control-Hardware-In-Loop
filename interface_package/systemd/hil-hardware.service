@@ -1,0 +1,29 @@
+# Hardware node on the rig computer (LattePanda), starts at boot.
+# Install: see docs/installation.md
+[Unit]
+Description=HIL rig hardware node (gRPC port 50051)
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+User=lunarteam
+WorkingDirectory=/home/lunarteam/HIL_Interface/interface_package
+Environment=PYTHONPATH=src
+# Remote access requires an explicit bind address and operator IP allowlist.
+Environment=HIL_BIND_ADDRESS=127.0.0.1
+IPAddressDeny=any
+# the phone app's TLS port (port + 10, token needed) from the rig's WiFi only
+Environment=HIL_TLS_DIR=/home/lunarteam/.config/hil-tls
+IPAddressAllow=localhost 192.168.68.0/22
+# --no-rs485 runs without the RS485 bus (no masses, yaw from the VN-100):
+# sudo systemctl edit hil-hardware, then Environment=HW_ARGS=--no-rs485
+Environment=HW_ARGS=
+ExecStart=/home/lunarteam/HardwareInLoop/HIL_venv/bin/python -u -m hil_interface.nodes.hardware $HW_ARGS
+# SIGINT runs the Ctrl+C path, which sets the wheels to 0 A. SIGTERM would not
+KillSignal=SIGINT
+TimeoutStopSec=5
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

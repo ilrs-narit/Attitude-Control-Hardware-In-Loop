@@ -2,6 +2,7 @@
 HIL_venv/
 venv/
 .venv/
+.dev/
 env/
 
 # Byte-compiled / cache
@@ -29,6 +30,7 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 .pyre/
+pyrightconfig.json
 
 # Jupyter
 .ipynb_checkpoints/
@@ -49,3 +51,5 @@ htmlcov/
 # OS files
 .DS_Store
 Thumbs.db
+
+AutoMassBalancing                                                                            
