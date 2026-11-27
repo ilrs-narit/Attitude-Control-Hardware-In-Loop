@@ -53,6 +53,7 @@ $("stop").onclick = stopAll;
 // the phone screen goes off or the app goes to the background: stop, the
 // operator cannot see the rig from the app any more
 document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopPass("THEOS-2 pass cancelled: the app went to the background");
   if (document.hidden && (rwGoal.running || ambGoal.running || manualHeld() || massesMoving() ||
       (live.rw && live.rw.state !== "STOP") || (live.amb && live.amb.state !== "STOP"))) stopAll();
 });

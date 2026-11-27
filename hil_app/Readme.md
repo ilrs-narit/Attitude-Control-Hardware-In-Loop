@@ -73,20 +73,23 @@ LQR, MPC and exMPC, Wheel Fail flags, AMB xy/z and COM, manual mass positions,
 voltage/battery and power telemetry. See [implementation decisions and checks](docs/ui-requirements.md).
 Recording and the PyQt Idle / RW / AMB mode switches remain outside this spec.
 
-**THEOS-2 pass** in Fly → Reaction wheels flies the pass of
-`AOCS_package/Thoes2.m`, ported to Rust (`src-tauri/src/aocs.rs`, SGP4 from the
-TLE in it): the first pass above 50° over the TT&C station after **Start UTC**
-(default the script's 2026-11-04 15:30), 60 s nadir, the 60 s Hermite slew,
-the track, the slew back and 60 s nadir, one MoveTo goal a second (roll,
-pitch from nadir, yaw 0) with the selected controller. **Scale** multiplies
-roll and pitch: the pass peaks at 28.6°, the node faults at 30°
-(`MAX_TILT`, not measured on the air bearing yet), so a scaled peak past 25°
-does not start. RW Stop, STOP ALL, any other RW goal, a fault or a lost goal
-stream ends the feed; **Stop pass feed** ends it and leaves the rig on the last
-angle. SDRE and NMPC reset with every goal, so once a second here. A pass in
-the present needs a fresh TLE (the one in `aocs.rs` is from 2026-11-03).
-`cargo test aocs` checks the port against the script's CSV in
-`AOCS_package/HIL_export` (worst 0.002°).
+**THEOS-2 pass** in Fly → Reaction wheels flies the next pass of
+`AOCS_package/Thoes2.m` in real time, ported to Rust (`src-tauri/src/aocs.rs`,
+SGP4): the first pass above 50° over the TT&C station after now (searched 7
+days ahead), 60 s nadir, the 60 s Hermite slew, the track, the slew back and
+60 s nadir. **Fly next pass** arms it: nothing moves until its first second on
+this device's UTC clock (keep it NTP-synced), the card counts down and shows
+where THEOS-2 is now; then each second's MoveTo (roll, pitch from nadir, yaw
+0, the selected controller) goes at that second. **TLE** takes lines 1 and 2
+from CelesTrak (NORAD 58016), empty uses the built-in one of 2026-11-03; the
+summary shows its age, and an old TLE puts the pass seconds off.
+**Scale** multiplies roll and pitch: the node faults at 30° (`MAX_TILT`, not
+measured on the air bearing yet), so a scaled peak past 25° does not start.
+RW Stop, STOP ALL, any other RW goal, Wheel Fail, a fault, a lost goal stream
+or the app going to the background cancels it, armed or running; **Cancel
+pass** leaves a running rig on its last angle. SDRE and NMPC reset with every
+goal, so once a second here. `cargo test aocs` checks the port against the
+script's CSV in `AOCS_package/HIL_export` (worst 0.002°).
 
 ## Layout
 
@@ -103,7 +106,7 @@ hil_app/
 │   │   └── goal.ts         one goal stream (RW or AMB)
 │   ├── nodes/              one file per control node: goal, Stop, its Fly card
 │   │   ├── rw.ts
-│   │   ├── pass.ts         THEOS-2 pass feed, MoveTo each second
+│   │   ├── pass.ts         THEOS-2 pass in real time, MoveTo each UTC second
 │   │   └── amb.ts
 │   ├── tabs/
 │   │   ├── fly.ts          horizon and readouts

@@ -6,7 +6,8 @@
 //! normal, x ~ along-track; pitch about y, then roll about x, yaw 0) that
 //! point body +z at the station, with cubic Hermite slews from nadir before
 //! AOS and back after LOS. The page feeds the angles to the rig as MoveTo
-//! goals, one a second (nodes/pass.ts).
+//! goals at their own UTC second (nodes/pass.ts), so the rig is where
+//! THEOS-2 is at that moment.
 //!
 //! Not ported: the ECI quaternion (MATLAB's is GCRF, the rig does not use
 //! it), the CSV / JSON export, the plots and the viewer.
@@ -14,6 +15,7 @@
 use serde::Serialize;
 use sgp4::chrono::DateTime;
 
+/// built in, epoch 2026-11-03; the page can send a fresher one
 const TLE: [&str; 2] = [
     "1 58016U 23155A   26307.97273824  .00000416  00000-0  59540-4 0  9994",
     "2 58016  97.9066  16.9530 0001280  99.7167 260.4190 14.81633102166120",
@@ -26,7 +28,7 @@ const SLEW_S: i64 = 60;
 /// nadir before the slew in and after the slew out, the rig settles there
 const MARGIN_S: i64 = 60;
 /// how far after the start a pass is looked for
-const SEARCH_S: i64 = 3 * 86_400;
+const SEARCH_S: i64 = 7 * 86_400;
 
 type V3 = [f64; 3];
 fn dot(a: V3, b: V3) -> f64 {
@@ -97,7 +99,23 @@ pub struct Pass {
     aos: i64,
     los: i64,
     samples: Vec<Sample>,
+    /// unix s, of the TLE used
+    tle_epoch: i64,
+    norad_id: u64,
 }
+
+/// Where THEOS-2 is at one second, angles in degrees
+#[derive(Serialize, Debug)]
+pub struct Where {
+    elevation: f64,
+    range_km: f64,
+    lat: f64,
+    lon: f64,
+    alt_km: f64,
+}
+
+/// Two TLE lines from the page, None: the built-in TLE
+pub type Tle = Option<[String; 2]>;
 
 struct Orbit {
     elements: sgp4::Elements,
@@ -116,8 +134,12 @@ struct Look {
 }
 
 impl Orbit {
-    fn new() -> Result<Self, String> {
-        let elements = sgp4::Elements::from_tle(None, TLE[0].as_bytes(), TLE[1].as_bytes())
+    fn new(tle: &Tle) -> Result<Self, String> {
+        let [line1, line2] = match tle {
+            Some([a, b]) => [a.trim(), b.trim()],
+            None => TLE,
+        };
+        let elements = sgp4::Elements::from_tle(None, line1.as_bytes(), line2.as_bytes())
             .map_err(|e| format!("THEOS-2 TLE: {e}"))?;
         let constants =
             sgp4::Constants::from_elements(&elements).map_err(|e| format!("THEOS-2 TLE: {e}"))?;
@@ -166,8 +188,8 @@ impl Orbit {
 /// The first pass above MIN_ELEVATION_DEG that starts after `start` (unix
 /// s), from MARGIN_S of nadir before the slew in to MARGIN_S after the slew
 /// out, one sample a second.
-pub fn pass_after(start: i64) -> Result<Pass, String> {
-    let orbit = Orbit::new()?;
+pub fn pass_after(start: i64, tle: &Tle) -> Result<Pass, String> {
+    let orbit = Orbit::new(tle)?;
     let above = |t: i64| Ok::<_, String>(orbit.look(t)?.elevation >= MIN_ELEVATION_DEG);
     // a pass already on at the start is skipped: it has no slew in
     let mut was = above(start)?;
@@ -248,15 +270,34 @@ pub fn pass_after(start: i64) -> Result<Pass, String> {
             .acos()
             .to_degrees();
     }
-    Ok(Pass { aos, los, samples })
+    Ok(Pass {
+        aos,
+        los,
+        samples,
+        tle_epoch: orbit.elements.datetime.and_utc().timestamp(),
+        norad_id: orbit.elements.norad_id,
+    })
 }
 
 /// The pass for the page; the search runs off the main thread
 #[tauri::command]
-pub async fn theos2_pass(start: i64) -> Result<Pass, String> {
-    tauri::async_runtime::spawn_blocking(move || pass_after(start))
+pub async fn theos2_pass(start: i64, tle: Tle) -> Result<Pass, String> {
+    tauri::async_runtime::spawn_blocking(move || pass_after(start, &tle))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Where THEOS-2 is at `t` (unix s), seen from the station
+#[tauri::command]
+pub fn theos2_where(t: i64, tle: Tle) -> Result<Where, String> {
+    let look = Orbit::new(&tle)?.look(t)?;
+    Ok(Where {
+        elevation: look.elevation,
+        range_km: look.range_km,
+        lat: look.lla[0].to_degrees(),
+        lon: look.lla[1].to_degrees(),
+        alt_km: look.lla[2],
+    })
 }
 
 #[cfg(test)]
@@ -269,7 +310,8 @@ mod tests {
     #[test]
     fn matches_thoes2_m() {
         let start = DateTime::parse_from_rfc3339("2026-11-04T15:30:00Z").unwrap().timestamp();
-        let pass = pass_after(start).unwrap();
+        let pass = pass_after(start, &None).unwrap();
+        assert_eq!(pass.norad_id, 58016);
         let rows: Vec<Vec<f64>> = MATLAB
             .lines()
             .skip(1)
@@ -295,5 +337,15 @@ mod tests {
         }
         assert!(worst < 0.01, "worst roll/pitch/off-nadir difference {worst}°");
         assert!(pass.samples.iter().all(|s| s.alt_km > 600.0 && s.alt_km < 660.0));
+    }
+
+    #[test]
+    fn pasted_tle_is_checked() {
+        let tle = Some(TLE.map(String::from));
+        let at = theos2_where(1_793_806_553, tle).unwrap(); // the MATLAB AOS, 15:35:53
+        assert!((at.elevation - 50.0).abs() < 0.5, "{at:?}");
+        let mut bad = TLE.map(String::from);
+        bad[0].replace_range(68..69, "0"); // checksum digit
+        assert!(theos2_where(0, Some(bad)).is_err());
     }
 }

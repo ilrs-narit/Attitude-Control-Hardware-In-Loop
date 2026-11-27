@@ -84,7 +84,8 @@ try {
         if (command === 'set_pd_gains') return args.gains;
         if (command === 'rw_execute') { t.rwGoal=args.onEvent; t.rw.state = args.goal.mode.toUpperCase(); t.rw.controller = args.goal.controller.toUpperCase(); t.emit(); return; }
         if (command === 'theos2_pass' && t.holdPass) return new Promise(resolve => t.releasePass=resolve);
-        if (command === 'theos2_pass') return {aos:1,los:2,samples:[0,28,20,10,0,0].map((roll,t)=>({t,mode:roll?'track':'nadir',roll,pitch:-roll/2,off_nadir:roll,elevation:50,range_km:800,lat:13,lon:101,alt_km:630}))};
+        if (command === 'theos2_pass') { const t0 = Math.floor(Date.now()/1000) + (t.passIn || 0); return {aos:t0+1,los:t0+2,tle_epoch:t0-86400,norad_id:58016,samples:[0,28,20,10,0,0].map((roll,i)=>({t:t0+i,mode:roll?'track':'nadir',roll,pitch:-roll/2,off_nadir:roll,elevation:50,range_km:800,lat:13,lon:101,alt_km:630}))}; }
+        if (command === 'theos2_where') return {elevation:-40,range_km:9000,lat:-50,lon:20,alt_km:630};
         if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
         if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; if (t.amb.mode === 'z') Object.assign(t.amb, {z_batch_target_s:args.goal.z?.batch_s ?? 60,z_period_s:args.goal.z?.period_s ?? .25,z_kr:args.goal.z?.kr ?? [.04,.04,.04],z_batch_s:37.5,z_samples:150,z_rank:3,z_condition:2e4,z_tilt_span:[3.2,1.8],z_result:'CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm'}); t.amb.homing=!!args.goal.home_all; t.emit(); return; }
         if (command === 'amb_stop') { t.amb.state='STOP'; t.emit(); return 'AMB stopped'; }
@@ -162,23 +163,30 @@ try {
   assert.equal((await calls("rw_execute")).at(-1).args.goal.controller, "nmpc");
   await radio("rw-state", "STOP"); await pause();
   await radio("rw-ctrl", "pd");
-  // THEOS-2 pass: a peak past 25° never starts; MoveTo each second, scaled; RW Stop ends the feed for good
+  // THEOS-2 pass: a peak past 25° never starts; nothing moves before its UTC second;
+  // then MoveTo each second, scaled; RW Stop ends the feed for good
   const moves = async () => (await calls("rw_execute")).length;
   let sent = await moves();
   await fill("pass-scale", 1); await click("pass-fly"); await pause();
   assert.equal(await moves(), sent, "a 28° peak must not start");
-  await fill("pass-scale", 0.5); await click("pass-fly"); await pause();
+  await fill("pass-scale", 0.5);
+  await evaluate("__test.passIn=30"); await click("pass-fly");
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.equal(await moves(), sent, "a pass 30 s away must not move the rig yet");
+  assert.match(await evaluate("document.getElementById('pass-now').textContent"), /slew starts in 0:00:[23]\d · THEOS-2 -50\.00°/);
+  await click("pass-fly"); await evaluate("__test.passIn=0");
+  await click("pass-fly"); await pause();
   assert.equal(await moves(), sent + 1);
   assert.deepEqual((await calls("rw_execute")).at(-1).args.goal, {mode:"moveto",controller:"pd",roll:0,pitch:0,yaw:0});
-  await new Promise(resolve => setTimeout(resolve, 1000));
-  const second = (await calls("rw_execute")).at(-1).args.goal;
-  assert.ok(Math.abs(second.roll - 14 * Math.PI / 180) < 1e-9 && Math.abs(second.pitch + 7 * Math.PI / 180) < 1e-9);
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.ok((await calls("rw_execute")).some(c => Math.abs(c.args.goal.roll - 14 * Math.PI / 180) < 1e-9 && Math.abs(c.args.goal.pitch + 7 * Math.PI / 180) < 1e-9),
+    "the second second's goal, scaled");
   await click("rw-stop"); sent = await moves();
   await new Promise(resolve => setTimeout(resolve, 1200));
   assert.equal(await moves(), sent, "RW Stop must end the pass feed");
   await evaluate("__test.holdPass=true"); await click("pass-fly"); await pause();
   await click("stop"); await pause();
-  await evaluate("__test.holdPass=false; __test.releasePass({aos:1,los:1,samples:[{t:0,mode:'track',roll:10,pitch:0}]})");
+  await evaluate("__test.holdPass=false; const t0=Math.floor(Date.now()/1000); __test.releasePass({aos:t0,los:t0,tle_epoch:t0,norad_id:58016,samples:[{t:t0,mode:'track',roll:10,pitch:0},{t:t0+1,mode:'track',roll:10,pitch:0}]})");
   await new Promise(resolve => setTimeout(resolve, 1200));
   assert.equal(await moves(), sent, "STOP ALL during the pass search must cancel it");
   assert.equal(await evaluate("document.getElementById('amb-z-settings').disabled"), true);

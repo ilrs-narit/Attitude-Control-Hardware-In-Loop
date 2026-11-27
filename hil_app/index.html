@@ -75,12 +75,13 @@
             <button id="rw-stop" class="danger">RW Stop</button>
           </div>
           <fieldset>
-            <legend>THEOS-2 pass · track TT&amp;C, MoveTo each second</legend>
+            <legend>THEOS-2 pass · the next one over TT&amp;C, in real time</legend>
+            <label>TLE, lines 1 and 2 (empty: built-in, 2026-11-03)
+              <textarea id="pass-tle" rows="2" spellcheck="false" placeholder="1 58016U …&#10;2 58016 …"></textarea></label>
             <div class="grid3">
-              <label>Start UTC <input id="pass-start" type="datetime-local" step="1" value="2026-11-04T15:30:00" /></label>
               <label>Scale <input id="pass-scale" type="number" value="0.8" min="0.05" max="1" step="0.05" /></label>
             </div>
-            <button id="pass-fly" class="primary">Fly pass</button>
+            <button id="pass-fly" class="primary">Fly next pass</button>
             <div id="pass-summary" class="muted small"></div>
             <div id="pass-now" class="small"></div>
           </fieldset>

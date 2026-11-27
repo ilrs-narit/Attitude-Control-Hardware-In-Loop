@@ -108,6 +108,7 @@ pub fn run() {
             amb::amb_execute,
             amb::amb_stop,
             aocs::theos2_pass,
+            aocs::theos2_where,
             stop_all
         ])
         .run(tauri::generate_context!())
