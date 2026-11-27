@@ -9,7 +9,7 @@ from scipy.integrate import solve_ivp
 
 from tests.test_rw_control import RWNodeTestBase, HOVER
 from tests.test_amb_control import AMBNodeTestBase
-from hil_interface.control.reaction_wheel import ReactionWheelControl
+from hil_interface.control.reaction_wheel import EXMPC_DIR, ReactionWheelControl, exmpc_matches
 from hil_interface.control import mass_balance as mb
 from hil_interface.nodes import rw_control as rw_control_node
 from hil_interface.grpc_gen import rw_control_pb2 as rw, amb_control_pb2 as amb
@@ -43,6 +43,21 @@ class TestPredictiveControl(unittest.TestCase):
             rates = random.uniform(-0.2, 0.2, 3) * random.choice([0.01, 1])
             args = (current, rates, quaternion.one, np.zeros(3))
             np.testing.assert_allclose(explicit.exMPC_controller(*args), online.MPC_controller(*args), atol=1e-7)
+
+    def test_saved_explicit_mpc_matches_across_machines_but_not_other_settings(self):
+        # the Riccati solution differs in about the 12th digit between a Mac and Linux
+        path = next(EXMPC_DIR.glob("exmpc_N3_*.npz"))
+        with np.load(path) as saved:
+            saved = {key: saved[key] for key in saved.files}
+        H, F, u_min, u_max, mask = saved["H"], saved["F"], saved["u_min"], saved["u_max"], saved["wheel_mask"]
+        noise = np.random.default_rng(3)
+        for scale in (1e-12, 1e-11):
+            nearby = [M * (1 + scale * noise.uniform(-1, 1, M.shape)) for M in (H, F)]
+            self.assertTrue(exmpc_matches(saved, *nearby, u_min, u_max, 3, mask), scale)
+        self.assertFalse(exmpc_matches(saved, H * 1.001, F, u_min, u_max, 3, mask), "other weights")
+        self.assertFalse(exmpc_matches(saved, H, F, u_min * 0.5, u_max, 3, mask), "other limits")
+        self.assertFalse(exmpc_matches(saved, H, F, u_min, u_max, 2, mask), "other horizon")
+        self.assertFalse(exmpc_matches(saved, H, F, u_min, u_max, 3, np.array([1, 1, 1, 0.0])), "a failed wheel")
 
     def test_explicit_mpc_without_a_saved_solution_is_refused_not_solved(self):
         control = ReactionWheelControl(sf=50)

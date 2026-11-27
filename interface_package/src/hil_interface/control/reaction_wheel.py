@@ -16,14 +16,24 @@ EXMPC_DIR = Path(__file__).with_name("exmpc_solutions")
 PWA_KEYS = ("region_A", "region_b", "region_rows", "region_law", "state_max")
 
 
-def exmpc_fingerprint(H, F, u_min, u_max, N):
-    """Identifies one explicit MPC problem: the condensed cost (so the model,
-    sampling rate, wheel mask and weights), the horizon and the limits.
-    Rounded so the same settings on another machine give the same text"""
-    digest = hashlib.sha256()
-    for array in (H, F, u_min, u_max, [N]):
-        digest.update(np.round(np.asarray(array, float), 9).tobytes())
-    return digest.hexdigest()
+# H and F come from the Riccati solver: the same settings give values that
+# differ in about the 12th digit between machines (Accelerate on a Mac,
+# OpenBLAS on Linux), so a saved problem is compared with this tolerance
+EXMPC_RTOL = 1e-9
+
+
+def exmpc_matches(saved, H, F, u_min, u_max, N, wheel_mask):
+    """True when a saved PWA solves this problem: the same horizon, limits and
+    wheels, and a condensed cost (so the model, sampling rate and weights)
+    equal to EXMPC_RTOL"""
+    if int(saved["N"]) != N or not np.array_equal(saved["wheel_mask"], wheel_mask):
+        return False
+    if not (np.array_equal(saved["u_min"], u_min) and np.array_equal(saved["u_max"], u_max)):
+        return False
+    if saved["H"].shape != np.shape(H) or saved["F"].shape != np.shape(F):
+        return False
+    return all(np.allclose(saved[key], value, rtol=EXMPC_RTOL, atol=EXMPC_RTOL * np.abs(value).max())
+               for key, value in (("H", H), ("F", F)))
 
 
 def solve_exmpc_pwa(H, F, u_min, u_max, state_max, nu):
@@ -55,17 +65,22 @@ def solve_exmpc_pwa(H, F, u_min, u_max, state_max, nu):
     }
 
 
-def save_exmpc(folder, pwa, fingerprint, Q_matrix, R_matrix, N, sf, wheel_mask):
-    """Writes a PWA from solve_exmpc_pwa to folder/exmpc_N<N>_<fingerprint>.npz
+def save_exmpc(folder, pwa, H, F, u_min, u_max, Q_matrix, R_matrix, N, sf, wheel_mask):
+    """Writes a PWA from solve_exmpc_pwa with the problem it solves (see
+    exmpc_matches) to folder/exmpc_N<N>_<settings hash>.npz
 
     Returns:
         Path: the file written
     """
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"exmpc_N{N}_{fingerprint[:12]}.npz"
+    settings = hashlib.sha256()
+    for array in (Q_matrix, R_matrix, u_min, u_max, wheel_mask, [N, sf]):
+        settings.update(np.asarray(array, float).tobytes())  # operator inputs, exact on every machine
+    path = folder / f"exmpc_N{N}_{settings.hexdigest()[:12]}.npz"
     np.savez_compressed(
-        path, fingerprint=np.array(fingerprint), Q=np.asarray(Q_matrix, float), R=np.asarray(R_matrix, float),
+        path, H=np.asarray(H, float), F=np.asarray(F, float), u_min=np.asarray(u_min, float),
+        u_max=np.asarray(u_max, float), Q=np.asarray(Q_matrix, float), R=np.asarray(R_matrix, float),
         N=N, sampling_frequency=sf, wheel_mask=np.asarray(wheel_mask, float),
         solved_at=np.array(datetime.now(timezone.utc).isoformat(timespec="seconds")), **pwa)
     return path
@@ -433,11 +448,10 @@ class ReactionWheelControl:
             return
 
         u_min, u_max = self._input_limits(u_max, u_min)
-        fingerprint = exmpc_fingerprint(H, F, u_min, u_max, N)
         folder = Path(solution_dir) if solution_dir is not None else EXMPC_DIR
         for path in sorted(folder.glob("*.npz")) if folder.is_dir() else []:
             with np.load(path) as saved:
-                if str(saved["fingerprint"]) == fingerprint:
+                if exmpc_matches(saved, H, F, u_min, u_max, N, self._wheel_mask):
                     self._pwa = {key: saved[key] for key in PWA_KEYS}
                     self.exmpc_file = path
                     return
@@ -446,7 +460,7 @@ class ReactionWheelControl:
         if state_max is None:
             raise ValueError("state_max is needed to solve a new explicit MPC")
         self._pwa = solve_exmpc_pwa(H, F, u_min, u_max, np.asarray(state_max, float), self._nu)
-        self.exmpc_file = save_exmpc(folder, self._pwa, fingerprint, Q_matrix, R_matrix, N,
+        self.exmpc_file = save_exmpc(folder, self._pwa, H, F, u_min, u_max, Q_matrix, R_matrix, N,
                                      self.sampling_frequency, self._wheel_mask)
 
     def MPC_controller(self, q_c, w_c, q_d, w_d):
