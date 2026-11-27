@@ -89,7 +89,23 @@ async function setWeights(controller: string) {
 type Sdre = { q: number[]; r: number[]; tau_max: number };
 type Nmpc = { w_q: number; q_w: number[]; r: number[]; w_h: number; tau_max: number; rpm_max: number; rate_max: number[]; du_max: number[] };
 type MpcLimits = { u_min: number[]; u_max: number[] };
-type Settings = { gains: { wn: number[]; zeta: number[] }; weights: { controller: string; q: number[]; r: number[] }[]; failed: boolean[]; sdre?: Sdre; nmpc?: Nmpc; mpc_limits?: MpcLimits };
+type ExmpcInUse = { horizon: number; solution: string };
+type Settings = { gains: { wn: number[]; zeta: number[] }; weights: { controller: string; q: number[]; r: number[] }[]; failed: boolean[]; sdre?: Sdre; nmpc?: Nmpc; mpc_limits?: MpcLimits; exmpc?: ExmpcInUse };
+
+/** Which exMPC the node set up at Apply: N=3 from the saved pdaqp solution, or the N=1 fallback */
+function showExmpc(exmpc: ExmpcInUse | undefined) {
+  const line = $("exmpc-horizon");
+  if (!exmpc || exmpc.horizon === 0) {
+    line.className = "muted small";
+    line.textContent = "Horizon: not set up yet, Apply exMPC weights";
+  } else if (exmpc.solution) {
+    line.className = "good small";
+    line.textContent = `Horizon: N=${exmpc.horizon}, saved pdaqp solution (${exmpc.solution})`;
+  } else {
+    line.className = "warn small";
+    line.textContent = `Horizon: N=${exmpc.horizon}, no saved pdaqp solution for these weights (solve one with tools/build_exmpc.py)`;
+  }
+}
 
 const MAX_WHEEL_RPM = 7000;
 const nums = (prefix: string, n: number) => Array.from({ length: n }, (_, k) => num(`${prefix}-${k}`));
@@ -213,6 +229,7 @@ export async function readSettings(fill = true) {
       }
       $(`${weights.controller}-in-use`).textContent = `Confirmed: Q ${weights.q.join(" ")} · R ${weights.r.join(" ")}`;
     }
+    showExmpc(settings.exmpc);
     showNonlinear(settings, fill);
   } catch (e) { say(`Read controller settings: ${e}`); throw e; }
 }
@@ -240,7 +257,8 @@ export function setupTune() {
     names.map((name, k) => `<label>Q ${name}<input id="${kind}-q-${k}" type="number" min="0" step="any" value="${k < 3 ? 100 : 10}" required /></label>`).join("") +
     `</div><div class="grid4">` + [0, 1, 2, 3].map((k) => `<label>R m${k + 1}<input id="${kind}-r-${k}" type="number" min="0" step="any" value="100" required /></label>`).join("") +
     `</div>${kind === "mpc" ? mpcConstraints() : ""}<button id="set-${kind}" class="primary wide">${kind === "mpc" ? "Apply MPC" : `Apply ${kind === "exmpc" ? "exMPC" : kind.toUpperCase()} weights`}</button><div id="${kind}-in-use" class="muted small">Confirmed: waiting for settings</div>` +
-    `${kind === "mpc" ? `<div id="mpc-limits-in-use" class="muted small">Confirmed: waiting for settings</div>` : ""}</div>`,
+    `${kind === "mpc" ? `<div id="mpc-limits-in-use" class="muted small">Confirmed: waiting for settings</div>` : ""}` +
+    `${kind === "exmpc" ? `<div id="exmpc-horizon" class="muted small">Horizon: waiting for settings</div>` : ""}</div>`,
   ).join("");
   $("set-gains").onclick = setGains;
   for (const kind of ["lqr", "mpc", "exmpc"]) $(`set-${kind}`).onclick = () => setWeights(kind);

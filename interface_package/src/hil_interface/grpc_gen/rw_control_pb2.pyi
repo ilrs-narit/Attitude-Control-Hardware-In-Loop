@@ -103,14 +103,18 @@ class RWStatusRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class ControllerWeights(_message.Message):
-    __slots__ = ("controller", "q", "r")
+    __slots__ = ("controller", "q", "r", "exmpc_horizon", "exmpc_solution")
     CONTROLLER_FIELD_NUMBER: _ClassVar[int]
     Q_FIELD_NUMBER: _ClassVar[int]
     R_FIELD_NUMBER: _ClassVar[int]
+    EXMPC_HORIZON_FIELD_NUMBER: _ClassVar[int]
+    EXMPC_SOLUTION_FIELD_NUMBER: _ClassVar[int]
     controller: RWController
     q: _containers.RepeatedScalarFieldContainer[float]
     r: _containers.RepeatedScalarFieldContainer[float]
-    def __init__(self, controller: _Optional[_Union[RWController, str]] = ..., q: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ...) -> None: ...
+    exmpc_horizon: int
+    exmpc_solution: str
+    def __init__(self, controller: _Optional[_Union[RWController, str]] = ..., q: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ..., exmpc_horizon: _Optional[int] = ..., exmpc_solution: _Optional[str] = ...) -> None: ...
 
 class WheelFailures(_message.Message):
     __slots__ = ("failed",)

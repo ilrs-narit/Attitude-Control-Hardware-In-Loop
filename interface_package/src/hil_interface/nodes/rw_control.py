@@ -582,12 +582,26 @@ class RWControlNode:
                 self.failed, self.control, self.lqr_gain = tuple(failed), candidate, gain
                 self._clear_prepared()
 
+    def _weights_message(self, kind):
+        """The weights in use; for exMPC also its horizon and saved solution. Caller holds self.lock"""
+        values = self.controller_weights[kind]
+        message = rw_control_pb2.ControllerWeights(controller=kind, q=values[:6], r=values[6:])
+        prepared = self.prepared.get(kind) if kind == EXMPC else None
+        if prepared is not None:
+            message.exmpc_horizon = prepared.exmpc_horizon
+            message.exmpc_solution = prepared.exmpc_file.name if prepared.exmpc_file else ""
+        return message
+
+    def controller_weights_message(self, kind):
+        with self.lock:
+            return self._weights_message(kind)
+
     def settings(self):
         with self.lock:
-            return rw_control_pb2.RWSettings(gains=self.pd_gains, failed=self.failed, weights=[
-                rw_control_pb2.ControllerWeights(controller=kind, q=values[:6], r=values[6:])
-                for kind, values in self.controller_weights.items()
-            ], sdre=self.nonlinear_settings[SDRE], nmpc=self.nonlinear_settings[NMPC], mpc_limits=self.mpc_limits)
+            return rw_control_pb2.RWSettings(
+                gains=self.pd_gains, failed=self.failed,
+                weights=[self._weights_message(kind) for kind in self.controller_weights],
+                sdre=self.nonlinear_settings[SDRE], nmpc=self.nonlinear_settings[NMPC], mpc_limits=self.mpc_limits)
 
     def _stop(self, reason):
         """Goes to Stop and sends 0 Nm to the 4 wheels once. Caller holds self.lock
@@ -859,7 +873,7 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
             self.node.set_controller_weights(request.controller, values)
         except ValueError as error:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
-        return request
+        return self.node.controller_weights_message(request.controller)
 
     def _set_nonlinear(self, kind, request, error, context):
         if error:

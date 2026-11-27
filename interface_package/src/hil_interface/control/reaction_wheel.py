@@ -428,6 +428,7 @@ class ReactionWheelControl:
         H, F = self._condensed_matrices(Ad, Bd, Q_matrix, R_matrix, P, N)
         for name in ('_explicit_regions', '_pwa'):
             self.__dict__.pop(name, None)
+        self.exmpc_horizon, self.exmpc_file = N, None  # the file of the PWA in use, None for N = 1
 
         if N == 1:
             # Four box-constrained inputs have only 3^4 active sets: exact affine laws, no Julia runtime.

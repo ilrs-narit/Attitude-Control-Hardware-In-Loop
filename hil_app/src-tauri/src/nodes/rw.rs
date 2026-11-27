@@ -335,6 +335,7 @@ impl TryFrom<ControlWeights> for ControllerWeights {
             controller: RwController::from(w.controller).into(),
             q: w.q.to_vec(),
             r: w.r.to_vec(),
+            ..Default::default() // the exMPC fields are the node's reply
         })
     }
 }
@@ -520,6 +521,14 @@ pub async fn set_wheel_failures(
     Ok(response.failed)
 }
 
+/// The exMPC the node set up at the last Apply: horizon 3 from a saved pdaqp
+/// solution (its file name) or 1 solved exactly; horizon 0 when not set up
+#[derive(Serialize, Debug, PartialEq)]
+pub struct ExmpcInUse {
+    horizon: u32,
+    solution: String,
+}
+
 #[derive(Serialize)]
 pub struct Settings {
     gains: Gains,
@@ -528,6 +537,18 @@ pub struct Settings {
     sdre: Option<Sdre>,
     nmpc: Option<Nmpc>,
     mpc_limits: Option<Limits>,
+    exmpc: Option<ExmpcInUse>,
+}
+
+/// None when the node sends no exMPC weights; an older node sends horizon 0
+fn exmpc_in_use(weights: &[ControllerWeights]) -> Option<ExmpcInUse> {
+    weights
+        .iter()
+        .find(|w| w.controller == RwController::RwExmpc as i32)
+        .map(|w| ExmpcInUse {
+            horizon: w.exmpc_horizon,
+            solution: w.exmpc_solution.clone(),
+        })
 }
 
 #[tauri::command]
@@ -539,6 +560,7 @@ pub async fn rw_settings(rig: State<'_, Rig>) -> Result<Settings, String> {
         .map_err(status_text)?
         .into_inner();
     let g = settings.gains.ok_or("node did not return PD gains")?;
+    let exmpc = exmpc_in_use(&settings.weights);
     let mut weights = Vec::new();
     for w in settings.weights {
         let controller = match RwController::try_from(w.controller) {
@@ -563,6 +585,7 @@ pub async fn rw_settings(rig: State<'_, Rig>) -> Result<Settings, String> {
         sdre: settings.sdre.map(Sdre::try_from).transpose()?,
         nmpc: settings.nmpc.map(Nmpc::try_from).transpose()?,
         mpc_limits: settings.mpc_limits.map(Limits::try_from).transpose()?,
+        exmpc,
     })
 }
 
@@ -593,6 +616,28 @@ mod tests {
             })
             .is_err());
         }
+    }
+
+    #[test]
+    fn exmpc_horizon_and_solution_reach_the_ui() {
+        let lqr = ControllerWeights {
+            controller: RwController::RwLqr as i32,
+            ..Default::default()
+        };
+        let exmpc = ControllerWeights {
+            controller: RwController::RwExmpc as i32,
+            exmpc_horizon: 3,
+            exmpc_solution: "exmpc_N3_6e9ebc2e456c.npz".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            exmpc_in_use(&[lqr.clone(), exmpc]),
+            Some(ExmpcInUse {
+                horizon: 3,
+                solution: "exmpc_N3_6e9ebc2e456c.npz".into()
+            })
+        );
+        assert_eq!(exmpc_in_use(&[lqr]), None);
     }
 
     fn goal(mode: Mode, torques: [f64; 4]) -> GoalIn {

@@ -75,8 +75,8 @@ try {
         if (command === 'connect') return {kind:'connected'};
         if (command === 'link_state') return {hardware:true,rw:true,amb:true};
         if (command.startsWith('watch_')) { t.channels[command] = args.onData; return new Promise(() => {}); }
-        if (command === 'rw_settings') return {gains:{wn:[.5,.5,.5],zeta:[1,1,1]},weights:t.weights,failed:t.failed};
-        if (command === 'set_controller_weights') { t.weights = t.weights.map(w => w.controller === args.weights.controller ? args.weights : w); return; }
+        if (command === 'rw_settings') return {gains:{wn:[.5,.5,.5],zeta:[1,1,1]},weights:t.weights,failed:t.failed,exmpc:t.exmpc};
+        if (command === 'set_controller_weights') { t.weights = t.weights.map(w => w.controller === args.weights.controller ? args.weights : w); if (args.weights.controller === 'exmpc') t.exmpc = args.weights.q[0] === 95 ? {horizon:3,solution:'exmpc_N3_6e9ebc2e456c.npz'} : {horizon:1,solution:''}; return; }
         if (command === 'set_sdre_settings' || command === 'set_nmpc_settings' || command === 'set_mpc_limits') return;
         if (command === 'record_start') return {recording:true,path:'/tmp/hil_test.csv',rows:0,error:''};
         if (command === 'record_status') return {recording:true,path:'/tmp/hil_test.csv',rows:12,error:''};
@@ -137,6 +137,12 @@ try {
     await click(`set-${kind}`); await pause();
     assert.deepEqual((await calls("set_controller_weights")).at(-1).args.weights.r, [11,12,13,14]);
   }
+  const horizon = () => evaluate("(()=>{const e=document.getElementById('exmpc-horizon');return e.className+'|'+e.textContent})()");
+  assert.match(await horizon(), /^warn small\|Horizon: N=1, no saved pdaqp solution/);
+  for (const [k,v] of [95,110,95,10,10,10].entries()) await fill(`exmpc-q-${k}`, v);
+  for (let k=0;k<4;k++) await fill(`exmpc-r-${k}`, 2);
+  await click("set-exmpc"); await pause();
+  assert.equal(await horizon(), "good small|Horizon: N=3, saved pdaqp solution (exmpc_N3_6e9ebc2e456c.npz)");
   assert.equal(await evaluate("document.getElementById('mpc-umin-0').closest('.card') === document.getElementById('set-mpc').closest('.card') && document.getElementById('mpc-q-0').closest('.card') === document.getElementById('set-mpc').closest('.card')"), true);
   assert.equal(await evaluate("!!document.getElementById('set-mpc-limits')"), false);
   const limitCalls = (await calls("set_mpc_limits")).length, weightCalls = (await calls("set_controller_weights")).length;
