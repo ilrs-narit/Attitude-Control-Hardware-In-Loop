@@ -20,6 +20,7 @@ type Pass = { aos: number; los: number; samples: Sample[] };
 let timer = 0;
 let gen = 0; // +1 per start and stop: a goal that lands after its feed ended is late
 let inflight: Promise<unknown> | null = null;
+let searching = false;
 
 const utc = (t: number) => `${new Date(t * 1000).toISOString().slice(11, 19)}Z`;
 
@@ -37,23 +38,29 @@ export function stopPass(why?: string): Promise<unknown> {
 
 async function flyPass() {
   if (timer) return void stopPass("THEOS-2 pass stopped, the rig holds the last angle");
+  if (searching) return;
   const scale = num("pass-scale");
   if (!(scale > 0 && scale <= 1)) return say("THEOS-2 pass: scale must be above 0 and at most 1");
   const start = Date.parse(`${$<HTMLInputElement>("pass-start").value}Z`);
   if (!Number.isFinite(start)) return say("THEOS-2 pass: fill in the start (UTC)");
+  // a Stop, another goal or the app going away during the search cancels it
+  const my = ++gen;
   let pass: Pass;
+  searching = true;
+  say("THEOS-2 pass: looking for the pass…");
   try {
     pass = await invoke<Pass>("theos2_pass", { start: Math.floor(start / 1000) });
   } catch (e) {
     return say(`THEOS-2 pass: ${e}`);
+  } finally {
+    searching = false;
   }
+  if (my !== gen || document.hidden) return say("THEOS-2 pass cancelled");
   const peak = scale * Math.max(...pass.samples.map((s) => Math.max(Math.abs(s.roll), Math.abs(s.pitch))));
   $("pass-summary").textContent =
     `AOS ${utc(pass.aos)} · LOS ${utc(pass.los)} (${pass.los - pass.aos + 1} s) · peak ${fmt(peak, 1)}° at ×${scale}`;
   if (peak > TILT_MAX_DEG) return say(`THEOS-2 pass: peak ${fmt(peak, 1)}° is past ${TILT_MAX_DEG}°, lower the scale`);
 
-  await stopPass();
-  const my = gen;
   const ctrl = controller();
   const t0 = performance.now();
   let sent = false;

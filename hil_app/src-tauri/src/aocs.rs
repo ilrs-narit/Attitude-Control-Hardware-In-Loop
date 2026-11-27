@@ -214,7 +214,7 @@ pub fn pass_after(start: i64) -> Result<Pass, String> {
     let k_aos = (aos - first) as usize;
     let k_los = (los - first) as usize;
     let rate = |k0: usize, k1: usize, f: fn(&Sample) -> f64| {
-        if k0 == k1 {
+        if aos == los {
             0.0
         } else {
             f(&samples[k1]) - f(&samples[k0])

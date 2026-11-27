@@ -89,6 +89,7 @@ export function setupRw() {
   $("set-failures").onclick = async () => {
     const button = $<HTMLButtonElement>("set-failures");
     button.disabled = true;
+    stopPass();
     try {
       const failed = [1, 2, 3, 4].map((k) => $<HTMLInputElement>(`fail-${k}`).checked);
       await invoke<boolean[]>("set_wheel_failures", { failed });
