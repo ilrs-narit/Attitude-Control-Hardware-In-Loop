@@ -21,4 +21,3 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "hil_interface.ui" = ["fonts/*.ttf", "fonts/OFL.txt"]   # the UI fonts, Barlow (SIL Open Font License)
-"hil_interface.control" = ["exmpc_solutions/*.npz"]   # explicit MPC solutions, tools/build_exmpc.py
