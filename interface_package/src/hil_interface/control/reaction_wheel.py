@@ -1,9 +1,91 @@
 """Attitude control for the reaction wheel rig: PD, LQR, online MPC and explicit MPC."""
+import hashlib
 import math
+from datetime import datetime, timezone
 from itertools import product
+from pathlib import Path
+
 import control as ct
 import numpy as np
 import quaternion
+
+# saved explicit MPC solutions (PWA), see save_exmpc and tools/build_exmpc.py
+EXMPC_DIR = Path(__file__).with_name("exmpc_solutions")
+# the arrays of a saved PWA: critical region k is region_A[rows k] @ x <= region_b[rows k],
+# rows k = region_rows[k]:region_rows[k + 1], with u0 = region_law[k] @ [x, 1] there
+PWA_KEYS = ("region_A", "region_b", "region_rows", "region_law", "state_max")
+
+
+def exmpc_fingerprint(H, F, u_min, u_max, N):
+    """Identifies one explicit MPC problem: the condensed cost (so the model,
+    sampling rate, wheel mask and weights), the horizon and the limits.
+    Rounded so the same settings on another machine give the same text"""
+    digest = hashlib.sha256()
+    for array in (H, F, u_min, u_max, [N]):
+        digest.update(np.round(np.asarray(array, float), 9).tobytes())
+    return digest.hexdigest()
+
+
+def solve_exmpc_pwa(H, F, u_min, u_max, state_max, nu):
+    """Solves min 0.5 U'HU + (F'x)'U, u_min <= U <= u_max for every
+    -state_max <= x <= state_max with pdaqp (needs its Julia runtime).
+    Only the critical regions are kept: pdaqp's search tree takes minutes and
+    grows to hundreds of thousands of nodes, one check of all regions at once
+    (evaluate_pwa) takes about a millisecond.
+
+    Returns:
+        dict: the PWA as plain arrays, see PWA_KEYS. Only u0, the first nu
+            outputs (the torques applied now), is kept
+    """
+    from pdaqp import MPQP
+
+    n = H.shape[0]
+    A_in = np.vstack([np.eye(n), -np.eye(n)])
+    b_in = np.concatenate([np.tile(u_max, n // nu), -np.tile(u_min, n // nu)])
+    problem = MPQP(H, np.zeros(n), F.T, A_in, b_in, np.zeros((2 * n, F.shape[0])),
+                   -state_max, state_max, out_inds=list(range(nu)))
+    problem.solve()
+    regions = problem.CRs
+    return {
+        "region_A": np.vstack([np.asarray(cr.Ath, float) for cr in regions]),
+        "region_b": np.concatenate([np.asarray(cr.bth, float).ravel() for cr in regions]),
+        "region_rows": np.cumsum([0] + [len(np.ravel(cr.bth)) for cr in regions]),
+        "region_law": np.array([np.asarray(cr.z, float).reshape(nu, -1) for cr in regions]),
+        "state_max": np.asarray(state_max, float),
+    }
+
+
+def save_exmpc(folder, pwa, fingerprint, Q_matrix, R_matrix, N, sf, wheel_mask):
+    """Writes a PWA from solve_exmpc_pwa to folder/exmpc_N<N>_<fingerprint>.npz
+
+    Returns:
+        Path: the file written
+    """
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"exmpc_N{N}_{fingerprint[:12]}.npz"
+    np.savez_compressed(
+        path, fingerprint=np.array(fingerprint), Q=np.asarray(Q_matrix, float), R=np.asarray(R_matrix, float),
+        N=N, sampling_frequency=sf, wheel_mask=np.asarray(wheel_mask, float),
+        solved_at=np.array(datetime.now(timezone.utc).isoformat(timespec="seconds")), **pwa)
+    return path
+
+
+def evaluate_pwa(pwa, state):
+    """u0 of a saved PWA at this state. A state outside the solved box is
+    clipped to its edge first. Takes the region the state is in; on a shared
+    edge, or in a gap of rounding size between regions, the one it is least
+    outside of
+
+    Returns:
+        np.ndarray: the first wheel torques of the plan [Nm]
+    """
+    x = np.clip(state, -pwa["state_max"], pwa["state_max"])
+    outside = pwa["region_A"] @ x - pwa["region_b"]
+    worst = np.maximum.reduceat(outside, pwa["region_rows"][:-1])
+    law = pwa["region_law"][np.argmin(worst)]
+    return law[:, :-1] @ x + law[:, -1]
+
 
 class ReactionWheelControl:
     """Attitude controllers for the 4 reaction wheel pyramid.
@@ -304,24 +386,33 @@ class ReactionWheelControl:
         self.QP.update(l=np.tile(u_min, self._mpc_N), u=np.tile(u_max, self._mpc_N))
         self._mpc_bounds = (u_min, u_max)
 
-    def exMPC_formulation(self, Q_matrix, R_matrix, state_max=[], N=3, u_max=0.05, u_min=-0.05):
-        """Solve the explicit MPC offline with pdaqp.
+    def exMPC_formulation(self, Q_matrix, R_matrix, state_max=None, N=3, u_max=0.05, u_min=-0.05,
+                          solution_dir=None, solve=True):
+        """Set up the explicit MPC: the same QP as MPC_formulation, solved ahead
+        of time for every state as a piecewise affine (PWA) law.
 
-        Solves the same QP as MPC_formulation for every state in
-        -state_max <= state <= state_max ahead of time, as a set of regions with an
-        affine law each, and builds a search tree over them. Call it once before
-        exMPC_controller. It can take minutes: the number of regions grows fast
-        with N, so keep N about 1-3.
+        N = 1 is solved here in NumPy (3^4 active sets, exact, any state).
+        N > 1 uses a PWA saved by save_exMPC in solution_dir when one matches
+        this model, weights, horizon and limits (no Julia needed). Otherwise,
+        with solve=True, pdaqp solves it for -state_max <= state <= state_max
+        and the result is saved there for the next time; it can take minutes.
 
         Args:
             Q_matrix: 6x6 state weight.
             R_matrix: 4x4 wheel torque weight.
-            state_max: 6 values, the largest state the solution covers.
+            state_max: 6 values, the largest state a new solution covers.
             N: horizon length in steps, 3 by default.
             u_max, u_min: wheel torque limits [Nm], +-0.05 by default.
+            solution_dir: folder of saved PWA files, EXMPC_DIR by default.
+            solve: False raises FileNotFoundError instead of running pdaqp.
+
+        Raises:
+            FileNotFoundError: no saved PWA matches and solve is False.
         """
         _, P, Ad, Bd = self.LQR_gain_calculation(Q_matrix, R_matrix)
         H, F = self._condensed_matrices(Ad, Bd, Q_matrix, R_matrix, P, N)
+        for name in ('_explicit_regions', '_pwa'):
+            self.__dict__.pop(name, None)
 
         if N == 1:
             # Four box-constrained inputs have only 3^4 active sets: exact affine laws, no Julia runtime.
@@ -341,20 +432,22 @@ class ReactionWheelControl:
                 self._explicit_regions.append((a, b, k, c))
             return
 
-        from pdaqp import MPQP
-
-        # ==== MPQP Formulation ====
-        # min 0.5 U'HU + (f + F'theta)'U  s.t.  A U <= b + B theta,  theta = state
-        # keep N small (about 1-3), the number of regions grows fast with N
-        n = N * self._nu
-        A_in = np.vstack([np.eye(n), -np.eye(n)])                       # U <= u_max, -U <= -u_min
-        b_in = np.concatenate([u_max * np.ones(n), -u_min * np.ones(n)])
-        B_in = np.zeros((2 * n, self._nx))                              # limits don't depend on the state
-        self.mpQP = MPQP(H, np.zeros(n), F.T, A_in, b_in, B_in,
-                         -np.asarray(state_max, float), np.asarray(state_max, float))
-        self.mpQP.solve()
-        self.mpQP_tree = self.mpQP.build_tree()
-        self._state_max = np.asarray(state_max, float)
+        u_min, u_max = self._input_limits(u_max, u_min)
+        fingerprint = exmpc_fingerprint(H, F, u_min, u_max, N)
+        folder = Path(solution_dir) if solution_dir is not None else EXMPC_DIR
+        for path in sorted(folder.glob("*.npz")) if folder.is_dir() else []:
+            with np.load(path) as saved:
+                if str(saved["fingerprint"]) == fingerprint:
+                    self._pwa = {key: saved[key] for key in PWA_KEYS}
+                    self.exmpc_file = path
+                    return
+        if not solve:
+            raise FileNotFoundError(f"no saved explicit MPC for these weights, N={N} and limits in {folder}")
+        if state_max is None:
+            raise ValueError("state_max is needed to solve a new explicit MPC")
+        self._pwa = solve_exmpc_pwa(H, F, u_min, u_max, np.asarray(state_max, float), self._nu)
+        self.exmpc_file = save_exmpc(folder, self._pwa, fingerprint, Q_matrix, R_matrix, N,
+                                     self.sampling_frequency, self._wheel_mask)
 
     def MPC_controller(self, q_c, w_c, q_d, w_d):
         """Solve the online MPC for the current state.
@@ -392,7 +485,7 @@ class ReactionWheelControl:
                 if np.all(a @ state <= b + 1e-9):
                     return (k @ state + c) * self._wheel_mask
             raise ValueError("no explicit MPC region for the measured state")
-        # the explicit solution only covers -state_max <= state <= state_max
-        state = np.clip(state, -self._state_max, self._state_max)
-        return self.mpQP_tree.evaluate(state)[:self._nu]    # apply only u0, the first 4 wheel torques
+        if not hasattr(self, '_pwa'):
+            raise ValueError("call exMPC_formulation before exMPC_controller")
+        return evaluate_pwa(self._pwa, state) * self._wheel_mask
     

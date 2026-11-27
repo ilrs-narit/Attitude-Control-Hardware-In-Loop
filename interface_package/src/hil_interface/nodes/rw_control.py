@@ -41,6 +41,9 @@ from ..control.reaction_wheel import ReactionWheelControl
 GRPC_PORT = 50052
 HARDWARE_HOST = "localhost:50051"
 CONTROL_PERIOD = 0.02  # s, 50 Hz, the hardware node still publishes at 200 Hz
+# exMPC horizon when tools/build_exmpc.py saved a solution for the applied
+# weights (control/exmpc_solutions/), otherwise N = 1, solved exactly at Apply
+EXMPC_N = 3
 SOLVER_PERIOD = 0.1  # s, SDRE and NMPC solve at 10 Hz, the 50 Hz loop holds the newest torque between
 SOLVER_TIMEOUT = 0.35  # s, an SDRE or NMPC torque older than this is a fault (3 missed solves)
 FIRST_SOLVE_TIMEOUT = 1.0  # s for the first SDRE or NMPC torque of a goal, 0 Nm until then
@@ -501,7 +504,12 @@ class RWControlNode:
                     candidate.MPC_formulation(q, r, N=10, u_max=list(self.mpc_limits.u_max),
                                               u_min=list(self.mpc_limits.u_min))
                 else:
-                    candidate.exMPC_formulation(q, r, N=1)
+                    try:  # a PWA saved by tools/build_exmpc.py, never solved here (Julia, minutes)
+                        candidate.exMPC_formulation(q, r, N=EXMPC_N, solve=False)
+                        print(f"exMPC: N={EXMPC_N} from {candidate.exmpc_file.name}", flush=True)
+                    except FileNotFoundError:
+                        candidate.exMPC_formulation(q, r, N=1)
+                        print(f"exMPC: no saved N={EXMPC_N} solution for these weights, using N=1", flush=True)
             except Exception as error:
                 raise ValueError(f"controller formulation failed: {error}") from error
             with self.lock:

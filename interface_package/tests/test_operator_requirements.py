@@ -30,6 +30,28 @@ class TestPredictiveControl(unittest.TestCase):
             np.testing.assert_allclose(explicit, online, atol=1e-7)
             self.assertLessEqual(max(abs(explicit)), 0.05 + 1e-10)
 
+    def test_saved_n3_explicit_mpc_matches_online_qp_without_pdaqp(self):
+        q, r = np.diag([95, 110, 95, 10, 10, 10]), np.diag([2, 2, 2, 2])
+        explicit = ReactionWheelControl(sf=50)
+        explicit.exMPC_formulation(q, r, N=3, solve=False)  # the committed file, never pdaqp
+        self.assertTrue(explicit.exmpc_file.name.startswith("exmpc_N3_"))
+        online = ReactionWheelControl(sf=50)
+        online.MPC_formulation(q, r, N=3)
+        random = np.random.default_rng(7)
+        for _ in range(300):
+            current = quaternion.from_rotation_vector(random.uniform(-0.6, 0.6, 3) * random.choice([0.01, 1]))
+            rates = random.uniform(-0.2, 0.2, 3) * random.choice([0.01, 1])
+            args = (current, rates, quaternion.one, np.zeros(3))
+            np.testing.assert_allclose(explicit.exMPC_controller(*args), online.MPC_controller(*args), atol=1e-7)
+
+    def test_explicit_mpc_without_a_saved_solution_is_refused_not_solved(self):
+        control = ReactionWheelControl(sf=50)
+        with self.assertRaises(FileNotFoundError):
+            control.exMPC_formulation(np.diag([1.0] * 6), np.diag([1.0] * 4), N=3, solve=False)
+        control.use_wheels((1, 2, 3))  # another model: the all-wheel file must not match
+        with self.assertRaises(FileNotFoundError):
+            control.exMPC_formulation(np.diag([95, 110, 95, 10, 10, 10]), np.diag([2.0] * 4), N=3, solve=False)
+
     def test_nominal_com_uses_metres_and_all_four_masses(self):
         expected = 25.7 * np.array([0, 0, -0.005]) / 26.7
         np.testing.assert_allclose(mb.center_of_mass([0.2] * 4), expected, atol=1e-15)
@@ -138,6 +160,19 @@ class TestRWOperatorRPC(RWNodeTestBase):
                 self.assertEqual({s.controller for s in statuses}, {kind})
                 self.assertLess(statuses[-1].torque_z, 0)
                 self.assertLessEqual(max(abs(v) for s in statuses for v in s.wheel_torques), 0.05)
+
+    def test_explicit_mpc_uses_the_saved_n3_solution_for_its_weights(self):
+        saved = rw.ControllerWeights(controller=rw.RW_EXMPC, q=[95, 110, 95, 10, 10, 10], r=[2] * 4)
+        self.stub.SetControllerWeights(saved, timeout=3)
+        self.assertTrue(hasattr(self.node.prepared[rw.RW_EXMPC], "_pwa"), "N=3 from the saved file")
+        other = rw.ControllerWeights(controller=rw.RW_EXMPC, q=[100] * 3 + [10] * 3, r=[100] * 4)
+        self.stub.SetControllerWeights(other, timeout=3)
+        self.assertTrue(hasattr(self.node.prepared[rw.RW_EXMPC], "_explicit_regions"), "no file: N=1")
+        self.stub.SetControllerWeights(saved, timeout=3)
+        stream, statuses = self.execute(rw.RWGoal(state=rw.RW_HOVER, controller=rw.RW_EXMPC), 5)
+        stream.cancel()
+        self.assertEqual({s.controller for s in statuses}, {rw.RW_EXMPC})
+        self.assertLessEqual(max(abs(v) for s in statuses for v in s.wheel_torques), 0.05)
 
     def test_mpc_limits_survive_apply_and_change_a_running_goal(self):
         limits = rw.MPCLimits(u_min=[-0.01, -0.02, -0.01, -0.02], u_max=[0.02, 0.01, 0.02, 0.01])
