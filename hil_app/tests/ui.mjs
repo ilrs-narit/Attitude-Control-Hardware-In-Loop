@@ -76,7 +76,13 @@ try {
         if (command === 'link_state') return {hardware:true,rw:true,amb:true};
         if (command.startsWith('watch_')) { t.channels[command] = args.onData; return new Promise(() => {}); }
         if (command === 'rw_settings') return {gains:{wn:[.5,.5,.5],zeta:[1,1,1]},weights:t.weights,failed:t.failed,exmpc:t.exmpc};
-        if (command === 'set_controller_weights') { t.weights = t.weights.map(w => w.controller === args.weights.controller ? args.weights : w); if (args.weights.controller === 'exmpc') t.exmpc = args.weights.q[0] === 95 ? {horizon:3,solution:'exmpc_N3_6e9ebc2e456c.npz'} : {horizon:1,solution:''}; return; }
+        if (command === 'set_controller_weights') {
+          const w = args.weights, fits = w.q[0] === 95;
+          if (w.controller === 'exmpc' && w.horizon === 'saved' && !fits) throw 'no saved N=3 pdaqp solution for these weights';
+          t.weights = t.weights.map(old => old.controller === w.controller ? w : old);
+          if (w.controller === 'exmpc') t.exmpc = fits && w.horizon !== 'exact' ? {horizon:3,solution:'exmpc_N3_6e9ebc2e456c.npz'} : {horizon:1,solution:''};
+          return;
+        }
         if (command === 'set_sdre_settings' || command === 'set_nmpc_settings' || command === 'set_mpc_limits') return;
         if (command === 'record_start') return {recording:true,path:'/tmp/hil_test.csv',rows:0,error:''};
         if (command === 'record_status') return {recording:true,path:'/tmp/hil_test.csv',rows:12,error:''};
@@ -143,6 +149,16 @@ try {
   for (let k=0;k<4;k++) await fill(`exmpc-r-${k}`, 2);
   await click("set-exmpc"); await pause();
   assert.equal(await horizon(), "good small|Horizon: N=3, saved pdaqp solution (exmpc_N3_6e9ebc2e456c.npz)");
+  assert.equal((await calls("set_controller_weights")).at(-1).args.weights.horizon, "auto");
+  await fill("exmpc-choice", "exact"); await click("set-exmpc"); await pause();
+  assert.equal((await calls("set_controller_weights")).at(-1).args.weights.horizon, "exact");
+  assert.match(await horizon(), /^warn small\|Horizon: N=1,/);
+  await fill("exmpc-choice", "saved"); await fill("exmpc-q-0", 100); await click("set-exmpc"); await pause();
+  assert.match(await evaluate("document.getElementById('message').textContent"), /EXMPC weights refused: .*no saved N=3/);
+  assert.match(await horizon(), /^warn small\|Horizon: N=1,/, "a refused Apply keeps the one in use");
+  await fill("exmpc-q-0", 95); await click("set-exmpc"); await pause();
+  assert.match(await horizon(), /^good small\|Horizon: N=3,/);
+  await fill("exmpc-choice", "auto"); await click("set-exmpc"); await pause();
   assert.equal(await evaluate("document.getElementById('mpc-umin-0').closest('.card') === document.getElementById('set-mpc').closest('.card') && document.getElementById('mpc-q-0').closest('.card') === document.getElementById('set-mpc').closest('.card')"), true);
   assert.equal(await evaluate("!!document.getElementById('set-mpc-limits')"), false);
   const limitCalls = (await calls("set_mpc_limits")).length, weightCalls = (await calls("set_controller_weights")).length;

@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::link::{GoalEvent, Rig, Slot, COMMAND_TIMEOUT};
 use crate::pb::rw::{
-    ControllerWeights, MpcLimits, NmpcSettings, RwStatusRequest, SdreSettings, WheelFailures,
+    ControllerWeights, ExmpcChoice, MpcLimits, NmpcSettings, RwStatusRequest, SdreSettings, WheelFailures,
 };
 use crate::pb::rw::{LqrWeights, PdGains, RwController, RwGoal, RwState, RwStatus, RwStopRequest};
 use crate::status_text;
@@ -310,11 +310,46 @@ pub async fn watch_rw(rig: State<'_, Rig>, on_data: Channel<RwStatusOut>) -> Res
     super::hardware::forward(stream, on_data, RwStatusOut::from).await
 }
 
+/// exMPC only: which horizon Apply sets up, see ExmpcChoice in rw_control.proto
+#[derive(Deserialize, Serialize, Clone, Copy, Default, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Horizon {
+    /// the saved N = 3 pdaqp solution when one fits, else N = 1
+    #[default]
+    Auto,
+    /// the saved N = 3 solution, refused by the node without one
+    Saved,
+    /// N = 1, solved exactly at Apply
+    Exact,
+}
+
+impl From<Horizon> for ExmpcChoice {
+    fn from(h: Horizon) -> Self {
+        match h {
+            Horizon::Auto => Self::ExmpcAuto,
+            Horizon::Saved => Self::ExmpcSavedN3,
+            Horizon::Exact => Self::ExmpcExactN1,
+        }
+    }
+}
+
+impl From<ExmpcChoice> for Horizon {
+    fn from(c: ExmpcChoice) -> Self {
+        match c {
+            ExmpcChoice::ExmpcAuto => Self::Auto,
+            ExmpcChoice::ExmpcSavedN3 => Self::Saved,
+            ExmpcChoice::ExmpcExactN1 => Self::Exact,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct ControlWeights {
     controller: Controller,
     q: [f64; 6],
     r: [f64; 4],
+    #[serde(default)]
+    horizon: Horizon,
 }
 
 impl TryFrom<ControlWeights> for ControllerWeights {
@@ -335,7 +370,8 @@ impl TryFrom<ControlWeights> for ControllerWeights {
             controller: RwController::from(w.controller).into(),
             q: w.q.to_vec(),
             r: w.r.to_vec(),
-            ..Default::default() // the exMPC fields are the node's reply
+            exmpc_choice: ExmpcChoice::from(w.horizon).into(),
+            ..Default::default() // horizon and solution are the node's reply
         })
     }
 }
@@ -573,6 +609,9 @@ pub async fn rw_settings(rig: State<'_, Rig>) -> Result<Settings, String> {
             controller,
             q: w.q.try_into().map_err(|_| "invalid Q length")?,
             r: w.r.try_into().map_err(|_| "invalid R length")?,
+            horizon: ExmpcChoice::try_from(w.exmpc_choice)
+                .map(Horizon::from)
+                .unwrap_or_default(),
         });
     }
     Ok(Settings {
@@ -603,16 +642,23 @@ mod tests {
                 controller,
                 q: [1., 2., 3., 4., 5., 6.],
                 r: [10., 20., 30., 40.],
+                horizon: Horizon::Exact,
             })
             .unwrap();
             assert_eq!(w.controller, expected as i32);
             assert_eq!(w.r, [10., 20., 30., 40.]);
+            assert_eq!(w.exmpc_choice, ExmpcChoice::ExmpcExactN1 as i32);
+        }
+        assert_eq!(Horizon::default(), Horizon::Auto, "weights without a horizon mean Auto");
+        for h in [Horizon::Auto, Horizon::Saved, Horizon::Exact] {
+            assert_eq!(Horizon::from(ExmpcChoice::from(h)), h);
         }
         for bad in [0., -1., f64::NAN, f64::INFINITY] {
             assert!(ControllerWeights::try_from(ControlWeights {
                 controller: Controller::Lqr,
                 q: [1.; 6],
                 r: [1., 1., 1., bad],
+                horizon: Horizon::Auto,
             })
             .is_err());
         }

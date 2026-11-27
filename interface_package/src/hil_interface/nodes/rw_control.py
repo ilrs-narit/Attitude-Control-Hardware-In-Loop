@@ -327,6 +327,7 @@ class RWControlNode:
         self.config_lock = threading.Lock()
         self.prepared = {}
         self.controller_weights = {kind: (*LQR_WEIGHTS[:6], *([LQR_WEIGHTS[6]] * 4)) for kind in (LQR, MPC, EXMPC)}
+        self.exmpc_choice = rw_control_pb2.EXMPC_AUTO
         self.nonlinear_settings = {SDRE: default_sdre(), NMPC: default_nmpc()}
         self.mpc_limits = rw_control_pb2.MPCLimits(u_min=[-MAX_TORQUE_NM] * 4, u_max=[MAX_TORQUE_NM] * 4)
 
@@ -489,7 +490,16 @@ class RWControlNode:
             raise ValueError(f"no LQR gain for {weights}")
         return np.asarray(gain, float)
 
-    def set_controller_weights(self, kind, weights):
+    def set_controller_weights(self, kind, weights, exmpc_choice=rw_control_pb2.EXMPC_AUTO):
+        """New LQR, MPC or exMPC weights, used from the next goal with that controller
+
+        Args:
+            exmpc_choice: exMPC only, rw_control_pb2.ExmpcChoice
+
+        Raises:
+            ValueError: no formulation for these weights, or EXMPC_SAVED_N3
+                without a saved solution for them; the old one stays
+        """
         if kind == LQR:
             self.set_lqr_weights(weights)
             return
@@ -503,18 +513,29 @@ class RWControlNode:
                 if kind == MPC:
                     candidate.MPC_formulation(q, r, N=10, u_max=list(self.mpc_limits.u_max),
                                               u_min=list(self.mpc_limits.u_min))
+                elif exmpc_choice == rw_control_pb2.EXMPC_EXACT_N1:
+                    candidate.exMPC_formulation(q, r, N=1)
+                    print("exMPC: N=1 as chosen", flush=True)
                 else:
                     try:  # a PWA saved by tools/build_exmpc.py, never solved here (Julia, minutes)
                         candidate.exMPC_formulation(q, r, N=EXMPC_N, solve=False)
                         print(f"exMPC: N={EXMPC_N} from {candidate.exmpc_file.name}", flush=True)
                     except FileNotFoundError:
-                        candidate.exMPC_formulation(q, r, N=1)
-                        print(f"exMPC: no saved N={EXMPC_N} solution for these weights, using N=1", flush=True)
+                        if exmpc_choice == rw_control_pb2.EXMPC_SAVED_N3:
+                            candidate = None
+                        else:
+                            candidate.exMPC_formulation(q, r, N=1)
+                            print(f"exMPC: no saved N={EXMPC_N} solution for these weights, using N=1", flush=True)
             except Exception as error:
                 raise ValueError(f"controller formulation failed: {error}") from error
+            if candidate is None:
+                raise ValueError(f"no saved N={EXMPC_N} pdaqp solution for these weights; "
+                                 "solve one with tools/build_exmpc.py or choose Auto or N=1")
             with self.lock:
                 self.prepared[kind] = candidate
                 self.controller_weights[kind] = tuple(weights)
+                if kind == EXMPC:
+                    self.exmpc_choice = exmpc_choice
 
     def set_mpc_limits(self, limits):
         """New online MPC torque limits, kept across Apply and Wheel Fail changes.
@@ -586,6 +607,8 @@ class RWControlNode:
         """The weights in use; for exMPC also its horizon and saved solution. Caller holds self.lock"""
         values = self.controller_weights[kind]
         message = rw_control_pb2.ControllerWeights(controller=kind, q=values[:6], r=values[6:])
+        if kind == EXMPC:
+            message.exmpc_choice = self.exmpc_choice
         prepared = self.prepared.get(kind) if kind == EXMPC else None
         if prepared is not None:
             message.exmpc_horizon = prepared.exmpc_horizon
@@ -869,8 +892,10 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
         if (request.controller not in (LQR, MPC, EXMPC) or len(request.q) != 6 or len(request.r) != 4
                 or not all(math.isfinite(v) and v > 0 for v in values)):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "expected LQR/MPC/exMPC, six positive Q and four positive R")
+        if request.exmpc_choice not in rw_control_pb2.ExmpcChoice.values():
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "unknown exMPC choice")
         try:
-            self.node.set_controller_weights(request.controller, values)
+            self.node.set_controller_weights(request.controller, values, request.exmpc_choice)
         except ValueError as error:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
         return self.node.controller_weights_message(request.controller)

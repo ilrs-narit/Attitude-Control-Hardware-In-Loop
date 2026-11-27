@@ -200,6 +200,26 @@ class TestRWOperatorRPC(RWNodeTestBase):
         self.assertEqual({s.controller for s in statuses}, {rw.RW_EXMPC})
         self.assertLessEqual(max(abs(v) for s in statuses for v in s.wheel_torques), 0.05)
 
+    def test_operator_chooses_the_exmpc_horizon(self):
+        saved = dict(controller=rw.RW_EXMPC, q=[95, 110, 95, 10, 10, 10], r=[2] * 4)
+        other = dict(controller=rw.RW_EXMPC, q=[100] * 3 + [10] * 3, r=[100] * 4)
+        reply = self.stub.SetControllerWeights(rw.ControllerWeights(**saved, exmpc_choice=rw.EXMPC_EXACT_N1), timeout=3)
+        self.assertEqual((reply.exmpc_horizon, reply.exmpc_solution, reply.exmpc_choice), (1, "", rw.EXMPC_EXACT_N1))
+        self.assertTrue(hasattr(self.node.prepared[rw.RW_EXMPC], "_explicit_regions"), "N=1 although a file fits")
+        reply = self.stub.SetControllerWeights(rw.ControllerWeights(**saved, exmpc_choice=rw.EXMPC_SAVED_N3), timeout=3)
+        self.assertEqual((reply.exmpc_horizon, reply.exmpc_choice), (3, rw.EXMPC_SAVED_N3))
+        with self.assertRaises(grpc.RpcError) as refused:
+            self.stub.SetControllerWeights(rw.ControllerWeights(**other, exmpc_choice=rw.EXMPC_SAVED_N3), timeout=3)
+        self.assertEqual(refused.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertIn("no saved N=3", refused.exception.details())
+        kept = next(w for w in self.stub.GetSettings(rw.RWStatusRequest(), timeout=2).weights
+                    if w.controller == rw.RW_EXMPC)
+        self.assertEqual((list(kept.q), kept.exmpc_horizon, kept.exmpc_choice),
+                         (saved["q"], 3, rw.EXMPC_SAVED_N3), "a refused Apply keeps the one in use")
+        with self.assertRaises(grpc.RpcError) as unknown:
+            self.stub.SetControllerWeights(rw.ControllerWeights(**saved, exmpc_choice=7), timeout=3)
+        self.assertEqual(unknown.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
     def test_mpc_limits_survive_apply_and_change_a_running_goal(self):
         limits = rw.MPCLimits(u_min=[-0.01, -0.02, -0.01, -0.02], u_max=[0.02, 0.01, 0.02, 0.01])
         self.assertEqual(self.stub.SetMPCLimits(limits, timeout=3), limits)

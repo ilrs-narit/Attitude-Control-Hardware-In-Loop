@@ -25,6 +25,12 @@ class RWController(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     RW_EXMPC: _ClassVar[RWController]
     RW_SDRE: _ClassVar[RWController]
     RW_NMPC: _ClassVar[RWController]
+
+class ExmpcChoice(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    EXMPC_AUTO: _ClassVar[ExmpcChoice]
+    EXMPC_SAVED_N3: _ClassVar[ExmpcChoice]
+    EXMPC_EXACT_N1: _ClassVar[ExmpcChoice]
 RW_STOP: RWState
 RW_HOVER: RWState
 RW_MOVETO: RWState
@@ -35,6 +41,9 @@ RW_MPC: RWController
 RW_EXMPC: RWController
 RW_SDRE: RWController
 RW_NMPC: RWController
+EXMPC_AUTO: ExmpcChoice
+EXMPC_SAVED_N3: ExmpcChoice
+EXMPC_EXACT_N1: ExmpcChoice
 
 class Header(_message.Message):
     __slots__ = ("stamp", "seq")
@@ -103,18 +112,20 @@ class RWStatusRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class ControllerWeights(_message.Message):
-    __slots__ = ("controller", "q", "r", "exmpc_horizon", "exmpc_solution")
+    __slots__ = ("controller", "q", "r", "exmpc_horizon", "exmpc_solution", "exmpc_choice")
     CONTROLLER_FIELD_NUMBER: _ClassVar[int]
     Q_FIELD_NUMBER: _ClassVar[int]
     R_FIELD_NUMBER: _ClassVar[int]
     EXMPC_HORIZON_FIELD_NUMBER: _ClassVar[int]
     EXMPC_SOLUTION_FIELD_NUMBER: _ClassVar[int]
+    EXMPC_CHOICE_FIELD_NUMBER: _ClassVar[int]
     controller: RWController
     q: _containers.RepeatedScalarFieldContainer[float]
     r: _containers.RepeatedScalarFieldContainer[float]
     exmpc_horizon: int
     exmpc_solution: str
-    def __init__(self, controller: _Optional[_Union[RWController, str]] = ..., q: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ..., exmpc_horizon: _Optional[int] = ..., exmpc_solution: _Optional[str] = ...) -> None: ...
+    exmpc_choice: ExmpcChoice
+    def __init__(self, controller: _Optional[_Union[RWController, str]] = ..., q: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ..., exmpc_horizon: _Optional[int] = ..., exmpc_solution: _Optional[str] = ..., exmpc_choice: _Optional[_Union[ExmpcChoice, str]] = ...) -> None: ...
 
 class WheelFailures(_message.Message):
     __slots__ = ("failed",)

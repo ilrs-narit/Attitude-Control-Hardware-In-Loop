@@ -64,6 +64,15 @@ message ControllerWeights {
     // (before the first Apply, after a Wheel Fail change)
     uint32 exmpc_horizon = 4;
     string exmpc_solution = 5; // file name of the saved pdaqp PWA, empty for N = 1
+    // exMPC only, the operator's choice, kept by the node and returned as set:
+    // EXMPC_AUTO the saved N = 3 solution when one fits the weights, else N = 1;
+    // EXMPC_SAVED_N3 refused when no saved solution fits; EXMPC_EXACT_N1 always N = 1
+    ExmpcChoice exmpc_choice = 6;
+}
+enum ExmpcChoice {
+    EXMPC_AUTO = 0;
+    EXMPC_SAVED_N3 = 1;
+    EXMPC_EXACT_N1 = 2;
 }
 message WheelFailures { repeated bool failed = 1; } // exactly 4, true commands zero torque
 message SDRESettings {
