@@ -15,6 +15,7 @@ import { forgetMasses, massesMoving, setupMasses, showMasses } from "./nodes/mas
 import { takeCounts, watch } from "./core/watch";
 import { setupRecord } from "./core/record";
 import { setupPlot, showPlot } from "./tabs/plot";
+import { setupGlobe, showGlobe } from "./tabs/globe";
 
 const REFRESH_MS = 100;
 const RATES_S = 2;
@@ -26,6 +27,7 @@ function showTab(tab: string) {
   document.querySelectorAll<HTMLElement>(".panel").forEach((p) => (p.hidden = p.id !== `tab-${tab}`));
   showGraphs(tab === "graphs");
   showPlot(tab === "plot");
+  showGlobe(tab === "orbit");
   remember("tab", tab);
 }
 document.querySelectorAll<HTMLElement>("[role=tab]").forEach((b) => (b.onclick = () => showTab(b.dataset.tab!)));
@@ -117,4 +119,5 @@ setupMasses();
 setupGraphs();
 setupRecord();
 setupPlot();
+setupGlobe();
 showTab(remember("tab") ?? "settings");

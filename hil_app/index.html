@@ -289,6 +289,25 @@
         </div>
       </section>
 
+      <!-- Orbit: THEOS-2 over a 3D Earth, in real time -->
+      <section class="panel orbit" id="tab-orbit" role="tabpanel" aria-labelledby="nav-orbit" hidden>
+        <div id="globe" class="globe">
+          <div class="globe-hud">
+            <b id="globe-time">—</b>
+            <span><span class="swatch sat"></span>THEOS-2 <span id="globe-where">—</span></span>
+            <span><span class="swatch gs"></span><span id="globe-look">TT&amp;C: —</span></span>
+            <span id="globe-pass">Next pass: —</span>
+            <span id="globe-tle" class="muted"></span>
+          </div>
+          <div class="globe-tools">
+            <label><input id="globe-follow" type="checkbox" checked /> Follow THEOS-2</label>
+            <button id="globe-gs-view" class="compact">View TT&amp;C</button>
+          </div>
+          <span id="globe-sat" class="globe-label" hidden>THEOS-2</span>
+          <span id="globe-gs" class="globe-label gs" hidden>TT&amp;C</span>
+        </div>
+      </section>
+
       <!-- Plot: one big plot of the signals picked, like PlotJuggler -->
       <section class="panel plot" id="tab-plot" role="tabpanel" aria-labelledby="nav-plot" hidden>
         <aside class="card plot-side">
@@ -380,6 +399,7 @@
         <button role="tab" id="nav-fly" data-tab="fly" aria-selected="true">Fly</button>
         <button role="tab" id="nav-graphs" data-tab="graphs">Graphs</button>
         <button role="tab" id="nav-plot" data-tab="plot">Plot</button>
+        <button role="tab" id="nav-orbit" data-tab="orbit">Orbit</button>
         <button role="tab" id="nav-tune" data-tab="tune">Tune</button>
         <button role="tab" id="nav-settings" data-tab="settings">Settings</button>
       </nav>

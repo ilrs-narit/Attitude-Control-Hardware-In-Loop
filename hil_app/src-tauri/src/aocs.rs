@@ -364,17 +364,38 @@ pub async fn theos2_pass(start: i64, tle: Tle) -> Result<Pass, String> {
         .map_err(|e| e.to_string())?
 }
 
+impl From<Look> for Where {
+    fn from(look: Look) -> Self {
+        Where {
+            elevation: look.elevation,
+            range_km: look.range_km,
+            lat: look.lla[0].to_degrees(),
+            lon: look.lla[1].to_degrees(),
+            alt_km: look.lla[2],
+        }
+    }
+}
+
 /// Where THEOS-2 is at `t` (unix s), seen from the station
 #[tauri::command]
 pub fn theos2_where(t: i64, tle: Tle) -> Result<Where, String> {
-    let look = Orbit::new(&tle)?.look(t)?;
-    Ok(Where {
-        elevation: look.elevation,
-        range_km: look.range_km,
-        lat: look.lla[0].to_degrees(),
-        lon: look.lla[1].to_degrees(),
-        alt_km: look.lla[2],
-    })
+    Ok(Orbit::new(&tle)?.look(t)?.into())
+}
+
+/// Most points `theos2_track` gives at once
+const TRACK_MAX: i64 = 5000;
+
+/// Where THEOS-2 is from `start` to `end` (unix s) every `step` s, for the globe
+#[tauri::command]
+pub fn theos2_track(start: i64, end: i64, step: i64, tle: Tle) -> Result<Vec<Where>, String> {
+    if step <= 0 || end < start || (end - start) / step >= TRACK_MAX {
+        return Err(format!("track: need step > 0, end >= start, under {TRACK_MAX} points"));
+    }
+    let orbit = Orbit::new(&tle)?;
+    (start..=end)
+        .step_by(step as usize)
+        .map(|t| Ok(orbit.look(t)?.into()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -424,6 +445,17 @@ mod tests {
         let mut bad = TLE.map(String::from);
         bad[0].replace_range(68..69, "0"); // checksum digit
         assert!(theos2_where(0, Some(bad)).is_err());
+    }
+
+    #[test]
+    fn track_is_the_orbit() {
+        let track = theos2_track(1_793_806_553, 1_793_806_553 + 5832, 6, None).unwrap();
+        assert_eq!(track.len(), 973);
+        // one period later the sub-satellite latitude is back, the Earth turned under it
+        let (a, b) = (&track[0], track.last().unwrap());
+        assert!((a.lat - b.lat).abs() < 0.5, "{a:?} {b:?}");
+        assert!(theos2_track(0, 10, 0, None).is_err());
+        assert!(theos2_track(0, 1_000_000, 1, None).is_err());
     }
 
     #[test]

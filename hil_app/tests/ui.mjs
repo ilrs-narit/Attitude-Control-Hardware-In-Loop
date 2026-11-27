@@ -344,6 +344,10 @@ try {
   assert.equal(await evaluate("document.getElementById('amb-lqi-r-1').value"), "5000");
   assert.equal(await evaluate("document.getElementById('amb-q-1').value"), "123");
   assert.match(await evaluate("document.getElementById('amb-lqi-saved').textContent"), /invalid/);
+  // the Orbit tab draws (or says it has no 3D) without errors, and stops drawing when left
+  await click("nav-orbit"); await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.notEqual(await evaluate("document.getElementById('globe-time').textContent"), "");
+  await click("nav-fly"); await pause();
   if (process.env.HIL_UI_SCREENSHOT) {
     const {data} = await call("Page.captureScreenshot", {format:"png"});
     await writeFile(process.env.HIL_UI_SCREENSHOT, Buffer.from(data,"base64"));

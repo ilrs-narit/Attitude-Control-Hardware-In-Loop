@@ -91,7 +91,15 @@ measured on the air bearing yet), so a scaled peak past 25° does not start.
 RW Stop, STOP ALL, any other RW goal, Wheel Fail, a fault, a lost goal stream
 or the app going to the background cancels it, armed or running; **Cancel
 pass** leaves a running rig on its last angle. SDRE and NMPC reset with every
-goal, so once a second here. `cargo test aocs` checks the port against the
+goal, so once a second here. The **Orbit** tab shows it on a 3D Earth (three.js) in real time: day, night
+and city lights where the sun is now, clouds, the atmosphere; THEOS-2 from
+SGP4 each second with its path from half an orbit back to one ahead, the TT&C
+station with its 0° and 50° ground circles, the line of sight while THEOS-2 is
+above the station's horizon, and the next pass's countdown. It uses the same
+TLE as the pass card. **Follow THEOS-2** keeps the camera on it; drag to look
+round, pinch or scroll to zoom. Textures: NASA Blue Marble / Black Marble
+(public domain) from three.js's examples, in `src/assets/earth`; it draws only
+while the tab is open. `cargo test aocs` checks the port against the
 script's CSV in `AOCS_package/HIL_export` (worst 0.002°).
 
 ## Layout
@@ -114,6 +122,7 @@ hil_app/
 │   ├── tabs/
 │   │   ├── fly.ts          horizon and readouts
 │   │   ├── graphs.ts       uPlot charts and number tables
+│   │   ├── globe.ts        Orbit tab: THEOS-2 over a 3D Earth (three.js)
 │   │   └── tune.ts         gains, weights, hold-to-run Manual
 │   └── styles.css
 └── src-tauri/              Rust side

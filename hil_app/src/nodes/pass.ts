@@ -39,7 +39,7 @@ const where = (w: Where) =>
   `THEOS-2 ${fmt(w.lat, 2, true)}° ${fmt(w.lon, 2, true)}° ${fmt(w.alt_km, 0)} km · el ${fmt(w.elevation, 1, true)}° · ${fmt(w.range_km, 0)} km`;
 
 /** The pasted TLE's two lines (a name line is skipped), null for the built-in one */
-function tle(): [string, string] | null | undefined {
+export function tle(): [string, string] | null | undefined {
   const lines = $<HTMLTextAreaElement>("pass-tle").value.split("\n").map((l) => l.trim()).filter((l) => /^[12] /.test(l));
   if (!lines.length) return null;
   return lines.length === 2 && lines[0][0] === "1" && lines[1][0] === "2" ? [lines[0], lines[1]] : undefined;
