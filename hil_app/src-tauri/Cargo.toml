@@ -15,7 +15,7 @@ tonic-prost-build = "0.14"
 [dependencies]
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["net", "sync", "time"] }
+tokio = { version = "1", features = ["net", "sync", "time", "io-util"] }
 tonic = "0.14"
 tonic-prost = "0.14"
 prost = "0.14"
@@ -26,6 +26,7 @@ ring = "0.17"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = "0.5"
 sgp4 = "2.4.0"
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "time"] }

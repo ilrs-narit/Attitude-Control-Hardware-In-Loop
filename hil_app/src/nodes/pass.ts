@@ -1,4 +1,5 @@
-// THEOS-2 pass in the RW card: the next pass over the TT&C station from
+// THEOS-2 pass in the RW card: the TLE from CelesTrak (or pasted, or the
+// built-in one), the next pass over the TT&C station from
 // src-tauri/src/aocs.rs (the port of AOCS_package/Thoes2.m), in real time.
 // Nothing is sent until the pass's first second comes on this device's UTC
 // clock; then each second's MoveTo goes at that second, roll and pitch scaled
@@ -16,6 +17,8 @@ const TILT_MAX_DEG = 25;
 const POLL_MS = 200;
 /** days, an older TLE is flagged: SGP4 drifts by km a day */
 const TLE_OLD_DAYS = 3;
+/** ms between CelesTrak fetches: it updates about this often and blocks clients that ask more */
+const FETCH_EVERY_MS = 2 * 3600e3;
 
 type Sample = {
   t: number; mode: "nadir" | "slew" | "track"; roll: number; pitch: number; off_nadir: number;
@@ -59,15 +62,28 @@ async function flyPass() {
   if (searching) return;
   const scale = num("pass-scale");
   if (!(scale > 0 && scale <= 1)) return say("THEOS-2 pass: scale must be above 0 and at most 1");
-  const lines = tle();
-  if (lines === undefined) return say("THEOS-2 pass: paste TLE line 1 and line 2, or leave it empty");
-  remember("pass-tle", $<HTMLTextAreaElement>("pass-tle").value);
-  // a Stop, another goal or the app going away during the search cancels it
+  // a Stop, another goal or the app going away during the fetch or search cancels it
   const my = ++gen;
   let pass: Pass;
+  let fetchNote = "";
+  let lines: ReturnType<typeof tle>;
   searching = true;
-  say("THEOS-2 pass: looking for the next pass…");
   try {
+    if ($<HTMLInputElement>("pass-auto").checked && Date.now() - Number(remember("pass-tle-at") ?? 0) > FETCH_EVERY_MS) {
+      say("THEOS-2 pass: fetching the TLE from CelesTrak…");
+      try {
+        const fresh = await invoke<[string, string]>("theos2_fetch_tle");
+        $<HTMLTextAreaElement>("pass-tle").value = fresh.join("\n");
+        remember("pass-tle-at", String(Date.now()));
+      } catch (e) {
+        fetchNote = `${e}, using the TLE below · `;
+      }
+      if (my !== gen) return say("THEOS-2 pass cancelled");
+    }
+    lines = tle();
+    if (lines === undefined) return say("THEOS-2 pass: paste TLE line 1 and line 2, or leave it empty");
+    remember("pass-tle", $<HTMLTextAreaElement>("pass-tle").value);
+    say("THEOS-2 pass: looking for the next pass…");
     pass = await invoke<Pass>("theos2_pass", { start: Math.floor(Date.now() / 1000), tle: lines });
   } catch (e) {
     return say(`THEOS-2 pass: ${e}`);
@@ -77,7 +93,7 @@ async function flyPass() {
   if (my !== gen || document.hidden) return say("THEOS-2 pass cancelled");
   const peak = scale * Math.max(...pass.samples.map((s) => Math.max(Math.abs(s.roll), Math.abs(s.pitch))));
   const age = (Date.now() / 1000 - pass.tle_epoch) / 86400;
-  $("pass-summary").textContent = `NORAD ${pass.norad_id}, TLE ${fmt(age, 1)} days old${age > TLE_OLD_DAYS ? " (paste a fresh one)" : ""} · ` +
+  $("pass-summary").textContent = `${fetchNote}NORAD ${pass.norad_id}, TLE ${fmt(age, 1)} days old${age > TLE_OLD_DAYS ? " (paste a fresh one)" : ""} · ` +
     `AOS ${utc(pass.aos)} · LOS ${utc(pass.los)} (${pass.los - pass.aos + 1} s) · peak ${fmt(peak, 1)}° at ×${scale}`;
   if (peak > TILT_MAX_DEG) return say(`THEOS-2 pass: peak ${fmt(peak, 1)}° is past ${TILT_MAX_DEG}°, lower the scale`);
 

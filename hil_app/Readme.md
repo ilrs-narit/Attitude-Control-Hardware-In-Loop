@@ -80,9 +80,12 @@ days ahead), 60 s nadir, the 60 s Hermite slew, the track, the slew back and
 60 s nadir. **Fly next pass** arms it: nothing moves until its first second on
 this device's UTC clock (keep it NTP-synced), the card counts down and shows
 where THEOS-2 is now; then each second's MoveTo (roll, pitch from nadir, yaw
-0, the selected controller) goes at that second. **TLE** takes lines 1 and 2
-from CelesTrak (NORAD 58016), empty uses the built-in one of 2026-11-03; the
-summary shows its age, and an old TLE puts the pass seconds off.
+0, the selected controller) goes at that second. The TLE comes from CelesTrak
+(NORAD 58016, HTTPS from the Rust side with built-in Mozilla roots), at most
+every 2 hours since CelesTrak blocks clients that ask more; with the box
+unticked, or when CelesTrak does not answer in 10 s, the **TLE** field is used
+(the last fetched or a pasted one), and empty uses the built-in one of
+2026-11-03. The summary shows its age; an old TLE puts the pass seconds off.
 **Scale** multiplies roll and pitch: the node faults at 30° (`MAX_TILT`, not
 measured on the air bearing yet), so a scaled peak past 25° does not start.
 RW Stop, STOP ALL, any other RW goal, Wheel Fail, a fault, a lost goal stream

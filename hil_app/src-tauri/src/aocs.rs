@@ -12,10 +12,21 @@
 //! Not ported: the ECI quaternion (MATLAB's is GCRF, the rig does not use
 //! it), the CSV / JSON export, the plots and the viewer.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::pki_types::ServerName;
 use serde::Serialize;
 use sgp4::chrono::DateTime;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
-/// built in, epoch 2026-11-03; the page can send a fresher one
+const NORAD_ID: u64 = 58016;
+const CELESTRAK: &str = "celestrak.org";
+const CELESTRAK_PATH: &str = "/NORAD/elements/gp.php?CATNR=58016&FORMAT=tle";
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// built in, epoch 2026-11-03; the page sends a fresher one from CelesTrak or pasted
 const TLE: [&str; 2] = [
     "1 58016U 23155A   26307.97273824  .00000416  00000-0  59540-4 0  9994",
     "2 58016  97.9066  16.9530 0001280  99.7167 260.4190 14.81633102166120",
@@ -279,6 +290,72 @@ pub fn pass_after(start: i64, tle: &Tle) -> Result<Pass, String> {
     })
 }
 
+/// GET https://host/path. HTTP/1.0: the body is plain to the close, no chunks.
+async fn https_get(host: &str, path: &str) -> Result<String, String> {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let name = ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
+    let tcp = TcpStream::connect((host, 443)).await.map_err(|e| e.to_string())?;
+    let mut tls = TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    let request =
+        format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: hil-app\r\nConnection: close\r\n\r\n");
+    tls.write_all(request.as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    // some servers close without TLS close_notify; the TLE checksums catch a cut body
+    if let Err(e) = tls.read_to_end(&mut raw).await {
+        if e.kind() != std::io::ErrorKind::UnexpectedEof || raw.is_empty() {
+            return Err(e.to_string());
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n").ok_or("no HTTP reply")?;
+    let status = head.lines().next().unwrap_or_default();
+    if status.split_whitespace().nth(1) != Some("200") {
+        return Err(format!("answered {status}"));
+    }
+    Ok(body.to_owned())
+}
+
+/// THEOS-2's two TLE lines out of a CelesTrak reply, checksums checked
+fn parse_tle(body: &str) -> Result<[String; 2], String> {
+    let line = |n: &str| {
+        body.lines()
+            .map(str::trim)
+            .find(|l| l.starts_with(n))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("no TLE in the reply: {}", body.trim()))
+    };
+    let tle = [line("1 ")?, line("2 ")?];
+    let elements = sgp4::Elements::from_tle(None, tle[0].as_bytes(), tle[1].as_bytes())
+        .map_err(|e| format!("TLE: {e}"))?;
+    if elements.norad_id != NORAD_ID {
+        return Err(format!("TLE of NORAD {}, not THEOS-2", elements.norad_id));
+    }
+    Ok(tle)
+}
+
+/// The newest THEOS-2 TLE from CelesTrak. CelesTrak blocks clients that
+/// fetch the same data often: the page fetches at most every 2 hours.
+#[tauri::command]
+pub async fn theos2_fetch_tle() -> Result<[String; 2], String> {
+    let body = tokio::time::timeout(FETCH_TIMEOUT, https_get(CELESTRAK, CELESTRAK_PATH))
+        .await
+        .map_err(|_| format!("CelesTrak did not answer in {} s", FETCH_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("CelesTrak: {e}"))?;
+    parse_tle(&body).map_err(|e| format!("CelesTrak: {e}"))
+}
+
 /// The pass for the page; the search runs off the main thread
 #[tauri::command]
 pub async fn theos2_pass(start: i64, tle: Tle) -> Result<Pass, String> {
@@ -347,5 +424,23 @@ mod tests {
         let mut bad = TLE.map(String::from);
         bad[0].replace_range(68..69, "0"); // checksum digit
         assert!(theos2_where(0, Some(bad)).is_err());
+    }
+
+    #[test]
+    fn celestrak_reply_is_parsed() {
+        let reply = format!("THEOS-2                 \r\n{}\r\n{}\r\n", TLE[0], TLE[1]);
+        assert_eq!(parse_tle(&reply).unwrap(), TLE.map(String::from));
+        assert!(parse_tle("No GP data found").is_err());
+        let other = "1 25544U 98067A   26307.50000000  .00016717  00000-0  10270-3 0  9005\n\
+                     2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537";
+        assert!(parse_tle(other).is_err(), "only THEOS-2 (or a bad checksum)");
+    }
+
+    /// needs the internet and CelesTrak: cargo test celestrak_live -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn celestrak_live() {
+        let tle = theos2_fetch_tle().await.unwrap();
+        assert!(tle[0].starts_with("1 58016"));
     }
 }

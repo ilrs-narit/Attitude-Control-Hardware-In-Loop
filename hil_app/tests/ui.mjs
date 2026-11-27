@@ -85,6 +85,7 @@ try {
         if (command === 'rw_execute') { t.rwGoal=args.onEvent; t.rw.state = args.goal.mode.toUpperCase(); t.rw.controller = args.goal.controller.toUpperCase(); t.emit(); return; }
         if (command === 'theos2_pass' && t.holdPass) return new Promise(resolve => t.releasePass=resolve);
         if (command === 'theos2_pass') { const t0 = Math.floor(Date.now()/1000) + (t.passIn || 0); return {aos:t0+1,los:t0+2,tle_epoch:t0-86400,norad_id:58016,samples:[0,28,20,10,0,0].map((roll,i)=>({t:t0+i,mode:roll?'track':'nadir',roll,pitch:-roll/2,off_nadir:roll,elevation:50,range_km:800,lat:13,lon:101,alt_km:630}))}; }
+        if (command === 'theos2_fetch_tle') { if (t.fetchFails) throw 'CelesTrak did not answer in 10 s'; return ['1 58016U 23155A   26307.97273824  .00000416  00000-0  59540-4 0  9994','2 58016  97.9066  16.9530 0001280  99.7167 260.4190 14.81633102166120']; }
         if (command === 'theos2_where') return {elevation:-40,range_km:9000,lat:-50,lon:20,alt_km:630};
         if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
         if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; if (t.amb.mode === 'z') Object.assign(t.amb, {z_batch_target_s:args.goal.z?.batch_s ?? 60,z_period_s:args.goal.z?.period_s ?? .25,z_kr:args.goal.z?.kr ?? [.04,.04,.04],z_batch_s:37.5,z_samples:150,z_rank:3,z_condition:2e4,z_tilt_span:[3.2,1.8],z_result:'CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm'}); t.amb.homing=!!args.goal.home_all; t.emit(); return; }
@@ -167,8 +168,13 @@ try {
   // then MoveTo each second, scaled; RW Stop ends the feed for good
   const moves = async () => (await calls("rw_execute")).length;
   let sent = await moves();
-  await fill("pass-scale", 1); await click("pass-fly"); await pause();
+  await evaluate("__test.fetchFails=true"); await fill("pass-scale", 1); await click("pass-fly"); await pause();
   assert.equal(await moves(), sent, "a 28° peak must not start");
+  assert.match(await evaluate("document.getElementById('pass-summary').textContent"), /^CelesTrak did not answer in 10 s, using the TLE below · NORAD 58016/);
+  await evaluate("__test.fetchFails=false"); await click("pass-fly"); await pause();
+  assert.match(await evaluate("document.getElementById('pass-tle').value"), /^1 58016U.*\n2 58016 /);
+  const fetches = (await calls("theos2_fetch_tle")).length;
+  assert.equal(fetches, 2);
   await fill("pass-scale", 0.5);
   await evaluate("__test.passIn=30"); await click("pass-fly");
   await new Promise(resolve => setTimeout(resolve, 1200));
@@ -189,6 +195,7 @@ try {
   await evaluate("__test.holdPass=false; const t0=Math.floor(Date.now()/1000); __test.releasePass({aos:t0,los:t0,tle_epoch:t0,norad_id:58016,samples:[{t:t0,mode:'track',roll:10,pitch:0},{t:t0+1,mode:'track',roll:10,pitch:0}]})");
   await new Promise(resolve => setTimeout(resolve, 1200));
   assert.equal(await moves(), sent, "STOP ALL during the pass search must cancel it");
+  assert.equal((await calls("theos2_fetch_tle")).length, fetches, "CelesTrak at most every 2 h");
   assert.equal(await evaluate("document.getElementById('amb-z-settings').disabled"), true);
   await radio("amb-mode", "z");
   assert.equal(await evaluate("document.getElementById('amb-weights').disabled"), true);
