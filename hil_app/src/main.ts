@@ -9,6 +9,7 @@ import { setupLink } from "./link";
 import { live, type Attitude, type Masses, type Wheels, type RwStatus, type AmbStatus } from "./core/live";
 import { ambGoal, setupAmb, showAmb } from "./nodes/amb";
 import { rwGoal, rwStop, setupRw, showRw } from "./nodes/rw";
+import { stopPass } from "./nodes/pass";
 import { dropManual, manualHeld, setupTune, readSettings } from "./tabs/tune";
 import { forgetMasses, massesMoving, setupMasses, showMasses } from "./nodes/masses";
 import { takeCounts, watch } from "./core/watch";
@@ -32,6 +33,7 @@ document.querySelectorAll<HTMLElement>("[role=tab]").forEach((b) => (b.onclick =
 // ---- STOP ALL: the masses, RW and AMB at once, no question first ----
 
 async function stopAll() {
+  stopPass();
   forgetMasses();
   live.rwRequested = live.ambRequested = "STOP";
   document.querySelectorAll<HTMLInputElement>('input[name="rw-state"], input[name="amb-run"]').forEach((r) => (r.checked = r.value === "STOP"));

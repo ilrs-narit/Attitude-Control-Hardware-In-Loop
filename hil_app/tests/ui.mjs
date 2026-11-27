@@ -83,6 +83,7 @@ try {
         if (command === 'record_stop') return {recording:false,path:'/tmp/hil_test.csv',rows:12,error:''};
         if (command === 'set_pd_gains') return args.gains;
         if (command === 'rw_execute') { t.rwGoal=args.onEvent; t.rw.state = args.goal.mode.toUpperCase(); t.rw.controller = args.goal.controller.toUpperCase(); t.emit(); return; }
+        if (command === 'theos2_pass') return {aos:1,los:2,samples:[0,28,20,10,0,0].map((roll,t)=>({t,mode:roll?'track':'nadir',roll,pitch:-roll/2,off_nadir:roll,elevation:50,range_km:800,lat:13,lon:101,alt_km:630}))};
         if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
         if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; if (t.amb.mode === 'z') Object.assign(t.amb, {z_batch_target_s:args.goal.z?.batch_s ?? 60,z_period_s:args.goal.z?.period_s ?? .25,z_kr:args.goal.z?.kr ?? [.04,.04,.04],z_batch_s:37.5,z_samples:150,z_rank:3,z_condition:2e4,z_tilt_span:[3.2,1.8],z_result:'CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm'}); t.amb.homing=!!args.goal.home_all; t.emit(); return; }
         if (command === 'amb_stop') { t.amb.state='STOP'; t.emit(); return 'AMB stopped'; }
@@ -160,6 +161,20 @@ try {
   assert.equal((await calls("rw_execute")).at(-1).args.goal.controller, "nmpc");
   await radio("rw-state", "STOP"); await pause();
   await radio("rw-ctrl", "pd");
+  // THEOS-2 pass: a peak past 25° never starts; MoveTo each second, scaled; RW Stop ends the feed for good
+  const moves = async () => (await calls("rw_execute")).length;
+  let sent = await moves();
+  await fill("pass-scale", 1); await click("pass-fly"); await pause();
+  assert.equal(await moves(), sent, "a 28° peak must not start");
+  await fill("pass-scale", 0.5); await click("pass-fly"); await pause();
+  assert.equal(await moves(), sent + 1);
+  assert.deepEqual((await calls("rw_execute")).at(-1).args.goal, {mode:"moveto",controller:"pd",roll:0,pitch:0,yaw:0});
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  const second = (await calls("rw_execute")).at(-1).args.goal;
+  assert.ok(Math.abs(second.roll - 14 * Math.PI / 180) < 1e-9 && Math.abs(second.pitch + 7 * Math.PI / 180) < 1e-9);
+  await click("rw-stop"); sent = await moves();
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.equal(await moves(), sent, "RW Stop must end the pass feed");
   assert.equal(await evaluate("document.getElementById('amb-z-settings').disabled"), true);
   await radio("amb-mode", "z");
   assert.equal(await evaluate("document.getElementById('amb-weights').disabled"), true);

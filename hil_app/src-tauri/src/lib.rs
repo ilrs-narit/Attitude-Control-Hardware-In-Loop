@@ -7,10 +7,12 @@
 //! - `nodes::hardware`: the telemetry streams, the mass stop
 //! - `nodes::rw`: RW goals, Stop, gains, the Manual deadman
 //! - `nodes::amb`: the Balance goal and its Stop
+//! - `aocs`: the THEOS-2 pass over the TT&C station (port of AOCS_package/Thoes2.m)
 //!
 //! The Rust side owns the gRPC streams; the page gets them through Tauri
 //! channels at `link::gate::SHOW_PERIOD`, not at the nodes' full rate.
 
+mod aocs;
 mod link;
 mod nodes;
 
@@ -105,6 +107,7 @@ pub fn run() {
             rw::set_lqr_weights,
             amb::amb_execute,
             amb::amb_stop,
+            aocs::theos2_pass,
             stop_all
         ])
         .run(tauri::generate_context!())

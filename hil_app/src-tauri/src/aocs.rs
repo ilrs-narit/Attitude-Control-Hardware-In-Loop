@@ -1,0 +1,299 @@
+//! THEOS-2 over the TT&C station, the Rust port of `AOCS_package/Thoes2.m`.
+//!
+//! SGP4 gives the orbit in TEME; turning it by GMST gives it Earth-fixed.
+//! The first pass above `MIN_ELEVATION_DEG` after the start is tracked:
+//! roll and pitch from the nadir frame (z to Earth centre, y = -orbit
+//! normal, x ~ along-track; pitch about y, then roll about x, yaw 0) that
+//! point body +z at the station, with cubic Hermite slews from nadir before
+//! AOS and back after LOS. The page feeds the angles to the rig as MoveTo
+//! goals, one a second (nodes/pass.ts).
+//!
+//! Not ported: the ECI quaternion (MATLAB's is GCRF, the rig does not use
+//! it), the CSV / JSON export, the plots and the viewer.
+
+use serde::Serialize;
+use sgp4::chrono::DateTime;
+
+const TLE: [&str; 2] = [
+    "1 58016U 23155A   26307.97273824  .00000416  00000-0  59540-4 0  9994",
+    "2 58016  97.9066  16.9530 0001280  99.7167 260.4190 14.81633102166120",
+];
+const GS_LAT_DEG: f64 = 13.101491536209627;
+const GS_LON_DEG: f64 = 100.9302021144367;
+const GS_ALT_KM: f64 = 0.054;
+const MIN_ELEVATION_DEG: f64 = 50.0;
+const SLEW_S: i64 = 60;
+/// nadir before the slew in and after the slew out, the rig settles there
+const MARGIN_S: i64 = 60;
+/// how far after the start a pass is looked for
+const SEARCH_S: i64 = 3 * 86_400;
+
+type V3 = [f64; 3];
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn unit(a: V3) -> V3 {
+    let n = dot(a, a).sqrt();
+    a.map(|x| x / n)
+}
+
+// WGS84
+const A_KM: f64 = 6378.137;
+const E2: f64 = (2.0 - 1.0 / 298.257223563) / 298.257223563;
+
+fn lla_to_ecef(lat: f64, lon: f64, alt: f64) -> V3 {
+    let n = A_KM / (1.0 - E2 * lat.sin().powi(2)).sqrt();
+    [
+        (n + alt) * lat.cos() * lon.cos(),
+        (n + alt) * lat.cos() * lon.sin(),
+        (n * (1.0 - E2) + alt) * lat.sin(),
+    ]
+}
+
+/// geodetic lat, lon [rad], alt [km]
+fn ecef_to_lla(r: V3) -> V3 {
+    let p = r[0].hypot(r[1]);
+    let mut lat = r[2].atan2(p * (1.0 - E2));
+    let mut alt = 0.0;
+    for _ in 0..5 {
+        let n = A_KM / (1.0 - E2 * lat.sin().powi(2)).sqrt();
+        alt = p / lat.cos() - n;
+        lat = r[2].atan2(p * (1.0 - E2 * n / (n + alt)));
+    }
+    [lat, r[1].atan2(r[0]), alt]
+}
+
+#[derive(Serialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Nadir,
+    Slew,
+    Track,
+}
+
+/// One second of the pass, angles in degrees
+#[derive(Serialize, Debug)]
+pub struct Sample {
+    /// unix s, UTC
+    t: i64,
+    mode: Mode,
+    roll: f64,
+    pitch: f64,
+    off_nadir: f64,
+    /// of THEOS-2 seen from the station
+    elevation: f64,
+    range_km: f64,
+    lat: f64,
+    lon: f64,
+    alt_km: f64,
+}
+
+#[derive(Serialize, Debug)]
+pub struct Pass {
+    /// unix s, the first and last second above MIN_ELEVATION_DEG
+    aos: i64,
+    los: i64,
+    samples: Vec<Sample>,
+}
+
+struct Orbit {
+    elements: sgp4::Elements,
+    constants: sgp4::Constants,
+    gs: V3,
+    up: V3,
+}
+
+/// THEOS-2 at one second, seen from the station
+struct Look {
+    elevation: f64,
+    range_km: f64,
+    /// the station in the nadir frame, unit
+    los_body: V3,
+    lla: V3,
+}
+
+impl Orbit {
+    fn new() -> Result<Self, String> {
+        let elements = sgp4::Elements::from_tle(None, TLE[0].as_bytes(), TLE[1].as_bytes())
+            .map_err(|e| format!("THEOS-2 TLE: {e}"))?;
+        let constants =
+            sgp4::Constants::from_elements(&elements).map_err(|e| format!("THEOS-2 TLE: {e}"))?;
+        let (lat, lon) = (GS_LAT_DEG.to_radians(), GS_LON_DEG.to_radians());
+        Ok(Orbit {
+            elements,
+            constants,
+            gs: lla_to_ecef(lat, lon, GS_ALT_KM),
+            up: [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()],
+        })
+    }
+
+    fn look(&self, t: i64) -> Result<Look, String> {
+        let time = DateTime::from_timestamp(t, 0)
+            .ok_or_else(|| format!("time {t} out of range"))?
+            .naive_utc();
+        let minutes = self
+            .elements
+            .datetime_to_minutes_since_epoch(&time)
+            .map_err(|e| e.to_string())?;
+        let p = self.constants.propagate(minutes).map_err(|e| format!("SGP4: {e}"))?;
+        // TEME -> Earth-fixed axes; the velocity stays inertial, as Thoes2.m's
+        // vel_ecef + omega x r
+        let gmst = sgp4::iau_epoch_to_sidereal_time(sgp4::julian_years_since_j2000(&time));
+        let (s, c) = gmst.sin_cos();
+        let turn = |v: V3| [c * v[0] + s * v[1], -s * v[0] + c * v[1], v[2]];
+        let (r, v) = (turn(p.position), turn(p.velocity));
+
+        let los = [self.gs[0] - r[0], self.gs[1] - r[1], self.gs[2] - r[2]];
+        let range_km = dot(los, los).sqrt();
+        let los = unit(los);
+        // nadirDCM
+        let z = unit(r.map(|x| -x));
+        let y = unit(cross(z, v));
+        let x = cross(y, z);
+        Ok(Look {
+            // the station looks up at r - gs = -los
+            elevation: (-dot(los, self.up)).asin().to_degrees(),
+            range_km,
+            los_body: [dot(x, los), dot(y, los), dot(z, los)],
+            lla: ecef_to_lla(r),
+        })
+    }
+}
+
+/// The first pass above MIN_ELEVATION_DEG that starts after `start` (unix
+/// s), from MARGIN_S of nadir before the slew in to MARGIN_S after the slew
+/// out, one sample a second.
+pub fn pass_after(start: i64) -> Result<Pass, String> {
+    let orbit = Orbit::new()?;
+    let above = |t: i64| Ok::<_, String>(orbit.look(t)?.elevation >= MIN_ELEVATION_DEG);
+    // a pass already on at the start is skipped: it has no slew in
+    let mut was = above(start)?;
+    let mut aos = None;
+    for t in start + 1..start + SEARCH_S {
+        let now = above(t)?;
+        if now && !was {
+            aos = Some(t);
+            break;
+        }
+        was = now;
+    }
+    let aos = aos.ok_or_else(|| {
+        format!("no THEOS-2 pass above {MIN_ELEVATION_DEG}° within {} days", SEARCH_S / 86_400)
+    })?;
+    let mut los = aos;
+    while above(los + 1)? {
+        los += 1;
+    }
+
+    let first = aos - SLEW_S - MARGIN_S;
+    let mut samples = (first..=los + SLEW_S + MARGIN_S)
+        .map(|t| {
+            let look = orbit.look(t)?;
+            let tracking = (aos..=los).contains(&t);
+            let b = look.los_body;
+            Ok(Sample {
+                t,
+                mode: if tracking { Mode::Track } else { Mode::Nadir },
+                roll: if tracking { (-b[1]).asin().to_degrees() } else { 0.0 },
+                pitch: if tracking { b[0].atan2(b[2]).to_degrees() } else { 0.0 },
+                off_nadir: 0.0,
+                elevation: look.elevation,
+                range_km: look.range_km,
+                lat: look.lla[0].to_degrees(),
+                lon: look.lla[1].to_degrees(),
+                alt_km: look.lla[2],
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    // Hermite slews: the angle and rate at AOS / LOS, 0 and 0 at nadir.
+    // Rates as MATLAB's gradient: one-sided at the ends of the pass.
+    let k_aos = (aos - first) as usize;
+    let k_los = (los - first) as usize;
+    let rate = |k0: usize, k1: usize, f: fn(&Sample) -> f64| {
+        if k0 == k1 {
+            0.0
+        } else {
+            f(&samples[k1]) - f(&samples[k0])
+        }
+    };
+    let roll = |s: &Sample| s.roll;
+    let pitch = |s: &Sample| s.pitch;
+    let (d_roll_in, d_pitch_in) = (rate(k_aos, k_aos + 1, roll), rate(k_aos, k_aos + 1, pitch));
+    let (d_roll_out, d_pitch_out) = (rate(k_los - 1, k_los, roll), rate(k_los - 1, k_los, pitch));
+    let (roll_in, pitch_in) = (samples[k_aos].roll, samples[k_aos].pitch);
+    let (roll_out, pitch_out) = (samples[k_los].roll, samples[k_los].pitch);
+    let slew = SLEW_S as f64;
+    for k in 1..=SLEW_S as usize {
+        // in: s = 0 .. 59/60 before AOS
+        let s = (SLEW_S as usize - k) as f64 / slew;
+        let h = |p: f64, dp: f64| (3.0 * s * s - 2.0 * s.powi(3)) * p + (s.powi(3) - s * s) * slew * dp;
+        let sample = &mut samples[k_aos - k];
+        sample.mode = Mode::Slew;
+        (sample.roll, sample.pitch) = (h(roll_in, d_roll_in), h(pitch_in, d_pitch_in));
+        // out: s = 1/60 .. 1 after LOS
+        let s = k as f64 / slew;
+        let h = |p: f64, dp: f64| {
+            (2.0 * s.powi(3) - 3.0 * s * s + 1.0) * p + (s.powi(3) - 2.0 * s * s + s) * slew * dp
+        };
+        let sample = &mut samples[k_los + k];
+        sample.mode = Mode::Slew;
+        (sample.roll, sample.pitch) = (h(roll_out, d_roll_out), h(pitch_out, d_pitch_out));
+    }
+    for s in &mut samples {
+        s.off_nadir = (s.roll.to_radians().cos() * s.pitch.to_radians().cos())
+            .acos()
+            .to_degrees();
+    }
+    Ok(Pass { aos, los, samples })
+}
+
+/// The pass for the page; the search runs off the main thread
+#[tauri::command]
+pub async fn theos2_pass(start: i64) -> Result<Pass, String> {
+    tauri::async_runtime::spawn_blocking(move || pass_after(start))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Thoes2.m's own output for its scenario (start 2026-11-04 15:30 UTC)
+    const MATLAB: &str = include_str!("../../../AOCS_package/HIL_export/theos2_attitude_cmd.csv");
+
+    #[test]
+    fn matches_thoes2_m() {
+        let start = DateTime::parse_from_rfc3339("2026-11-04T15:30:00Z").unwrap().timestamp();
+        let pass = pass_after(start).unwrap();
+        let rows: Vec<Vec<f64>> = MATLAB
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').skip(1).map(|x| x.parse().unwrap()).collect())
+            .collect();
+        // t_s, mode, roll, pitch, yaw, off_nadir
+        let tracked: Vec<f64> = rows.iter().filter(|r| r[1] == 2.0).map(|r| r[0]).collect();
+        assert_eq!(pass.aos - start, tracked[0] as i64, "AOS");
+        assert_eq!(pass.los - start, *tracked.last().unwrap() as i64, "LOS");
+        let mut worst = 0.0f64;
+        for s in &pass.samples {
+            let row = &rows[(s.t - start) as usize];
+            assert_eq!(row[0] as i64, s.t - start);
+            let mode = match s.mode {
+                Mode::Nadir => 0.0,
+                Mode::Slew => 1.0,
+                Mode::Track => 2.0,
+            };
+            assert_eq!(row[1], mode, "mode at t_s {}", row[0]);
+            for (mine, theirs) in [(s.roll, row[2]), (s.pitch, row[3]), (s.off_nadir, row[5])] {
+                worst = worst.max((mine - theirs).abs());
+            }
+        }
+        assert!(worst < 0.01, "worst roll/pitch/off-nadir difference {worst}°");
+        assert!(pass.samples.iter().all(|s| s.alt_km > 600.0 && s.alt_km < 660.0));
+    }
+}

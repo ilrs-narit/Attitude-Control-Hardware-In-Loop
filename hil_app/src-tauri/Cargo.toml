@@ -25,6 +25,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 ring = "0.17"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = "0.5"
+sgp4 = "2.4.0"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "time"] }

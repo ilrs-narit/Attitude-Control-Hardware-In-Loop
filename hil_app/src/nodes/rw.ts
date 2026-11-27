@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { $, deg, fmt, num, rad, say } from "../core/dom";
 import { Goal } from "../core/goal";
 import { live, type RwStatus } from "../core/live";
+import { setupPass, stopPass } from "./pass";
 
 const FAULT_FREE = ["", "Stop command", "goal stream closed"];
 
@@ -13,12 +14,13 @@ export const rwGoal = new Goal<RwStatus>("rw_execute", (s) => {
   if (s.state === "STOP" || s.state === "MANUAL") live.rwGoal = null;
 });
 
-function controller(): string {
+export function controller(): string {
   return document.querySelector<HTMLInputElement>('input[name="rw-ctrl"]:checked')!.value;
 }
 
 /** Starts an RW goal; Manual comes from tune.ts with its torques */
 export async function rwExecute(mode: "hover" | "moveto" | "manual", torques = [0, 0, 0, 0]) {
+  await stopPass(); // the pass's last goal lands before this one
   const sp = [num("sp-roll"), num("sp-pitch"), num("sp-yaw")];
   if (mode === "moveto" && !sp.every(Number.isFinite)) return say("MoveTo: fill in roll, pitch, yaw");
   const [roll, pitch, yaw] = mode === "moveto" ? sp.map(rad) : [0, 0, 0];
@@ -36,6 +38,7 @@ export async function rwExecute(mode: "hover" | "moveto" | "manual", torques = [
 }
 
 export async function rwStop() {
+  stopPass();
   live.rwRequested = "STOP";
   document.querySelectorAll<HTMLInputElement>('input[name="rw-state"]').forEach((r) => (r.checked = r.value === "STOP"));
   try {
@@ -82,6 +85,7 @@ export function setupRw() {
   });
   $("moveto").onclick = () => rwExecute("moveto").catch(() => {});
   $("rw-stop").onclick = rwStop;
+  setupPass();
   $("set-failures").onclick = async () => {
     const button = $<HTMLButtonElement>("set-failures");
     button.disabled = true;
