@@ -177,17 +177,48 @@ class TestRWOperatorRPC(RWNodeTestBase):
                 self.assertLessEqual(max(abs(v) for s in statuses for v in s.wheel_torques), 0.05)
 
     def test_explicit_mpc_uses_the_saved_n3_solution_for_its_weights(self):
+        def in_use():  # what the UI shows: the horizon and saved solution in GetSettings
+            weights = self.stub.GetSettings(rw.RWStatusRequest(), timeout=2).weights
+            exmpc = next(w for w in weights if w.controller == rw.RW_EXMPC)
+            return exmpc.exmpc_horizon, exmpc.exmpc_solution
+
+        self.assertEqual(in_use(), (0, ""), "not set up before the first Apply")
         saved = rw.ControllerWeights(controller=rw.RW_EXMPC, q=[95, 110, 95, 10, 10, 10], r=[2] * 4)
-        self.stub.SetControllerWeights(saved, timeout=3)
+        reply = self.stub.SetControllerWeights(saved, timeout=3)
         self.assertTrue(hasattr(self.node.prepared[rw.RW_EXMPC], "_pwa"), "N=3 from the saved file")
+        self.assertEqual((reply.exmpc_horizon, reply.exmpc_solution), (3, "exmpc_N3_6e9ebc2e456c.npz"))
+        self.assertEqual(list(reply.q), list(saved.q))
+        self.assertEqual(in_use(), (3, "exmpc_N3_6e9ebc2e456c.npz"))
         other = rw.ControllerWeights(controller=rw.RW_EXMPC, q=[100] * 3 + [10] * 3, r=[100] * 4)
-        self.stub.SetControllerWeights(other, timeout=3)
+        reply = self.stub.SetControllerWeights(other, timeout=3)
         self.assertTrue(hasattr(self.node.prepared[rw.RW_EXMPC], "_explicit_regions"), "no file: N=1")
+        self.assertEqual((reply.exmpc_horizon, reply.exmpc_solution), (1, ""))
+        self.assertEqual(in_use(), (1, ""))
         self.stub.SetControllerWeights(saved, timeout=3)
         stream, statuses = self.execute(rw.RWGoal(state=rw.RW_HOVER, controller=rw.RW_EXMPC), 5)
         stream.cancel()
         self.assertEqual({s.controller for s in statuses}, {rw.RW_EXMPC})
         self.assertLessEqual(max(abs(v) for s in statuses for v in s.wheel_torques), 0.05)
+
+    def test_operator_chooses_the_exmpc_horizon(self):
+        saved = dict(controller=rw.RW_EXMPC, q=[95, 110, 95, 10, 10, 10], r=[2] * 4)
+        other = dict(controller=rw.RW_EXMPC, q=[100] * 3 + [10] * 3, r=[100] * 4)
+        reply = self.stub.SetControllerWeights(rw.ControllerWeights(**saved, exmpc_choice=rw.EXMPC_EXACT_N1), timeout=3)
+        self.assertEqual((reply.exmpc_horizon, reply.exmpc_solution, reply.exmpc_choice), (1, "", rw.EXMPC_EXACT_N1))
+        self.assertTrue(hasattr(self.node.prepared[rw.RW_EXMPC], "_explicit_regions"), "N=1 although a file fits")
+        reply = self.stub.SetControllerWeights(rw.ControllerWeights(**saved, exmpc_choice=rw.EXMPC_SAVED_N3), timeout=3)
+        self.assertEqual((reply.exmpc_horizon, reply.exmpc_choice), (3, rw.EXMPC_SAVED_N3))
+        with self.assertRaises(grpc.RpcError) as refused:
+            self.stub.SetControllerWeights(rw.ControllerWeights(**other, exmpc_choice=rw.EXMPC_SAVED_N3), timeout=3)
+        self.assertEqual(refused.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertIn("no saved N=3", refused.exception.details())
+        kept = next(w for w in self.stub.GetSettings(rw.RWStatusRequest(), timeout=2).weights
+                    if w.controller == rw.RW_EXMPC)
+        self.assertEqual((list(kept.q), kept.exmpc_horizon, kept.exmpc_choice),
+                         (saved["q"], 3, rw.EXMPC_SAVED_N3), "a refused Apply keeps the one in use")
+        with self.assertRaises(grpc.RpcError) as unknown:
+            self.stub.SetControllerWeights(rw.ControllerWeights(**saved, exmpc_choice=7), timeout=3)
+        self.assertEqual(unknown.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
 
     def test_mpc_limits_survive_apply_and_change_a_running_goal(self):
         limits = rw.MPCLimits(u_min=[-0.01, -0.02, -0.01, -0.02], u_max=[0.02, 0.01, 0.02, 0.01])
