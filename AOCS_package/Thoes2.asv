@@ -1,0 +1,127 @@
+clear; clc;
+%% === Kepler orbital elements (TLE) ===
+TLE_lines = ["THEOS-2";
+"1 58016U 23155A   26307.97273824  .00000416  00000-0  59540-4 0  9994";
+"2 58016  97.9066  16.9530 0001280  99.7167 260.4190 14.81633102166120"];
+
+% write only the two TLE lines to a file
+fid = fopen("theos2.tle", "w");
+if fid < 0
+    error("Could not open theos2.tle for writing.");
+end
+fprintf(fid, "%s\n", TLE_lines(2:3));
+fclose(fid);
+
+%% === Satellite scenario ===
+start_time  = datetime(2026, 11, 4, 15, 30, 0, 'TimeZone', 'UTC');
+stop_time   = start_time + hours(0.3);
+sample_time = 1;                                   % [s]
+sc  = satelliteScenario(start_time, stop_time, sample_time);
+sat = satellite(sc, "theos2.tle", 'Name', 'THEOS-2');
+pointAt(sat, "nadir");
+
+%% === Ground station ===
+gs_lat  = 13.101491536209627;   % [deg] latitude
+gs_long = 100.9302021144367;    % [deg] longitude
+gs_alt  = 54;                   % [m]   altitude
+minElevation = 10;              % [deg]
+gs = groundStation(sc, gs_lat, gs_long, ...
+    'Altitude', gs_alt, ...                        % FIX: altitude was never passed in
+    'MinElevationAngle', minElevation, ...
+    'Name', 'TT&C');
+
+% FIX: keep the access object so you can query it
+ac = access(sat, gs);
+pass_table = accessIntervals(ac);
+disp(pass_table);
+
+viewer = satelliteScenarioViewer(sc);
+
+%% === Orientation extraction ===
+% FIX: states() returns [position, velocity, time] - the 3rd output is time,
+% not a quaternion. Attitude comes from attitude().
+[pos_eci_sat, vel_eci_sat, t] = states(sat, "CoordinateFrame", "inertial");   % 3xN [m], [m/s]
+
+% Nadir-pointing body frame (LVLH-style), built from r and v in GCRF:
+%   z_b -> toward Earth centre (nadir)
+%   y_b -> negative orbit normal
+%   x_b -> completes the right-handed frame (~ along velocity)
+N = size(pos_eci_sat, 2);
+C_eci2body = zeros(3, 3, N);
+for k = 1:N
+    r = pos_eci_sat(:, k);
+    v = vel_eci_sat(:, k);
+    z_b = -r / norm(r);
+    y_b = cross(z_b, v);  y_b = y_b / norm(y_b);
+    x_b = cross(y_b, z_b);
+    C_eci2body(:, :, k) = [x_b.'; y_b.'; z_b.'];   % rows = body axes in ECI
+end
+q_eci_body_sat = dcm2quat(C_eci2body).';           % 4xN, scalar-first [w x y z]
+
+% Satellite position/velocity in ECEF
+[pos_ecef_sat, vel_ecef_sat, ~] = states(sat, "CoordinateFrame", "ecef");     % 3xN [m], [m/s]
+
+% Ground station in ECEF
+% FIX: lla2ecef returns 1x3; transpose to 3x1 so it lines up with the 3xN states
+pos_ecef_gs = lla2ecef([gs_lat, gs_long, gs_alt]).';                          % 3x1 [m]
+
+% Elevation/azimuth as seen from the ground station
+[az_gs, el_gs, rng_gs] = aer(gs, sat);                % 1xN [deg, deg, m]
+
+%% === Pointing toward TT&C, relative to nadir, during the pass ===
+% Work entirely in ECEF so no ECI<->ECEF conversion is needed.
+% The nadir frame is the same physical frame as above; we just express it in ECEF.
+% states(...,'ecef') removes Earth rotation from velocity, so add it back to
+% get the inertial velocity direction (keeps x_b/y_b identical to the ECI build).
+omega_E = [0; 0; 7.2921158553e-5];                                  % [rad/s]
+vel_inert_in_ecef = vel_ecef_sat + cross(repmat(omega_E, 1, N), pos_ecef_sat);
+
+idx = find(el_gs >= minElevation);         % samples from AOS (10 deg) to LOS (10 deg)
+if isempty(idx)
+    error("No pass above %g deg in this scenario window.", minElevation);
+end
+
+M = numel(idx);
+los_body  = zeros(3, M);   % unit vector sat->GS in nadir body frame
+for j = 1:M
+    k = idx(j);
+    r = pos_ecef_sat(:, k);
+    v = vel_inert_in_ecef(:, k);
+    z_b = -r / norm(r);                               % nadir
+    y_b = cross(z_b, v);  y_b = y_b / norm(y_b);      % -orbit normal
+    x_b = cross(y_b, z_b);                            % ~along-track
+    los = pos_ecef_gs - r;  los = los / norm(los);
+    los_body(:, j) = [x_b.'; y_b.'; z_b.'] * los;
+end
+
+% Angles relative to nadir pointing
+%   off_nadir : total tilt of the +z (boresight) axis away from nadir
+%   pitch     : rotation about body y, + tilts boresight forward (+x, along-track)
+%   roll      : rotation about body x applied after pitch (sequence: pitch then roll),
+%               + tilts boresight toward -y
+%   az_body   : direction of the target around the nadir axis, measured from +x toward +y
+off_nadir = acosd(los_body(3, :));
+pitch     = atan2d(los_body(1, :), los_body(3, :));
+roll      = asind(-los_body(2, :));
+az_body   = atan2d(los_body(2, :), los_body(1, :));
+
+pointing = table(t(idx).', el_gs(idx).', rng_gs(idx).'/1e3, ...
+                 off_nadir.', roll.', pitch.', az_body.', ...
+    'VariableNames', {'Time_UTC','Elevation_deg','Range_km', ...
+                      'OffNadir_deg','Roll_deg','Pitch_deg','AzBody_deg'});
+
+fprintf("AOS: %s   LOS: %s   (%.1f min)\n", string(t(idx(1))), string(t(idx(end))), ...
+        minutes(t(idx(end)) - t(idx(1))));
+disp(pointing(1:30:end, :));               % every 30 s; use pointing for full 1 s data
+
+%% === Plots ===
+figure;
+subplot(2,1,1);
+plot(t, el_gs); hold on; yline(minElevation, '--r', 'Min elevation');
+ylabel('Elevation [deg]'); grid on; title('THEOS-2 elevation from TT&C');
+
+subplot(2,1,2);
+plot(t(idx), off_nadir, t(idx), roll, t(idx), pitch, 'LineWidth', 1.2);
+legend('Off-nadir', 'Roll', 'Pitch', 'Location', 'best');
+xlabel('Time (UTC)'); ylabel('Angle from nadir [deg]'); grid on;
+title('Pointing toward TT&C relative to nadir');

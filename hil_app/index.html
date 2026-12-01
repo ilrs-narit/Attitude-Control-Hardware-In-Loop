@@ -78,6 +78,18 @@
             <button id="rw-stop" class="danger">RW Stop</button>
           </div>
           <fieldset>
+            <legend>THEOS-2 pass · the next one over TT&amp;C, in real time</legend>
+            <label class="row"><input id="pass-auto" type="checkbox" checked /> Fetch the TLE from CelesTrak (at most every 2 h)</label>
+            <label>TLE, lines 1 and 2 (empty: built-in, 2026-11-03)
+              <textarea id="pass-tle" rows="2" spellcheck="false" placeholder="1 58016U …&#10;2 58016 …"></textarea></label>
+            <div class="grid3">
+              <label>Scale <input id="pass-scale" type="number" value="0.8" min="0.05" max="1" step="0.05" /></label>
+            </div>
+            <button id="pass-fly" class="primary">Fly next pass</button>
+            <div id="pass-summary" class="muted small"></div>
+            <div id="pass-now" class="small"></div>
+          </fieldset>
+          <fieldset>
             <legend>Wheel Fail · commanded zero torque</legend>
             <div class="row seg wrap">
               <label><input id="fail-1" type="checkbox" /> Motor 1</label>
@@ -280,6 +292,25 @@
         </div>
       </section>
 
+      <!-- Orbit: THEOS-2 over a 3D Earth, in real time -->
+      <section class="panel orbit" id="tab-orbit" role="tabpanel" aria-labelledby="nav-orbit" hidden>
+        <div id="globe" class="globe">
+          <div class="globe-hud">
+            <b id="globe-time">—</b>
+            <span><span class="swatch sat"></span>THEOS-2 <span id="globe-where">—</span></span>
+            <span><span class="swatch gs"></span><span id="globe-look">TT&amp;C: —</span></span>
+            <span id="globe-pass">Next pass: —</span>
+            <span id="globe-tle" class="muted"></span>
+          </div>
+          <div class="globe-tools">
+            <label><input id="globe-follow" type="checkbox" checked /> Follow THEOS-2</label>
+            <button id="globe-gs-view" class="compact">View TT&amp;C</button>
+          </div>
+          <span id="globe-sat" class="globe-label" hidden>THEOS-2</span>
+          <span id="globe-gs" class="globe-label gs" hidden>TT&amp;C</span>
+        </div>
+      </section>
+
       <!-- Plot: one big plot of the signals picked, like PlotJuggler -->
       <section class="panel plot" id="tab-plot" role="tabpanel" aria-labelledby="nav-plot" hidden>
         <aside class="card plot-side">
@@ -392,6 +423,7 @@
         <button role="tab" id="nav-fly" data-tab="fly" aria-selected="true">Fly</button>
         <button role="tab" id="nav-graphs" data-tab="graphs">Graphs</button>
         <button role="tab" id="nav-plot" data-tab="plot">Plot</button>
+        <button role="tab" id="nav-orbit" data-tab="orbit">Orbit</button>
         <button role="tab" id="nav-tune" data-tab="tune">Tune</button>
         <button role="tab" id="nav-settings" data-tab="settings">Settings</button>
       </nav>

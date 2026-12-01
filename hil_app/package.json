@@ -13,10 +13,12 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
+    "three": "^0.187.0",
     "uplot": "^1.6.32"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
+    "@types/three": "^0.187.0",
     "typescript": "~6.0.3",
     "vite": "^8.3.7"
   }

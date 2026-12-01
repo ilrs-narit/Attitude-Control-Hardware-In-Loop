@@ -4,6 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { $, deg, fmt, num, rad, remember, say } from "../core/dom";
 import { Goal } from "../core/goal";
 import { live, type RwStatus } from "../core/live";
+import { isConnected } from "../link";
+import { setupPass, stopPass } from "./pass";
 
 const FAULT_FREE = ["", "Stop command", "goal stream closed"];
 
@@ -13,12 +15,14 @@ export const rwGoal = new Goal<RwStatus>("rw_execute", (s) => {
   if (s.state === "STOP" || s.state === "MANUAL") live.rwGoal = null;
 });
 
-function controller(): string {
+export function controller(): string {
   return document.querySelector<HTMLInputElement>('input[name="rw-ctrl"]:checked')!.value;
 }
 
 /** Starts an RW goal; Manual comes from tune.ts with its torques */
 export async function rwExecute(mode: "hover" | "moveto" | "manual", torques = [0, 0, 0, 0]) {
+  await stopPass(); // the pass's last goal lands before this one
+  if ($<HTMLButtonElement>("set-failures").disabled) throw new Error("Wheel Fail is still applying");
   const sp = [num("sp-roll"), num("sp-pitch"), num("sp-yaw")];
   if (mode === "moveto" && !sp.every(Number.isFinite)) return say("MoveTo: fill in roll, pitch, yaw");
   const [roll, pitch, yaw] = mode === "moveto" ? sp.map(rad) : [0, 0, 0];
@@ -36,6 +40,7 @@ export async function rwExecute(mode: "hover" | "moveto" | "manual", torques = [
 }
 
 export async function rwStop() {
+  stopPass(undefined, true);
   live.rwRequested = "STOP";
   document.querySelectorAll<HTMLInputElement>('input[name="rw-state"]').forEach((r) => (r.checked = r.value === "STOP"));
   try {
@@ -125,19 +130,26 @@ export function setupRw() {
   });
   $("moveto").onclick = () => rwExecute("moveto").catch(() => {});
   $("rw-stop").onclick = rwStop;
+  setupPass();
   setupPlotRw();
   $("set-failures").onclick = async () => {
     const button = $<HTMLButtonElement>("set-failures");
     button.disabled = true;
+    const late = stopPass();
     try {
       const failed = [1, 2, 3, 4].map((k) => $<HTMLInputElement>(`fail-${k}`).checked);
+      if (late) await late;
+      if (!isConnected()) return say("Wheel Fail: connect to the rig first");
       await invoke<boolean[]>("set_wheel_failures", { failed });
       live.rwRequested = "STOP";
       document.querySelectorAll<HTMLInputElement>('input[name="rw-state"]').forEach((r) => (r.checked = r.value === "STOP"));
       say(failed.some(Boolean)
         ? "Wheel Fail confirmed. Reapply MPC/exMPC weights before restarting. SDRE and NMPC need all four wheels."
         : "Wheel Fail confirmed. Reapply MPC/exMPC/SDRE/NMPC settings before restarting.");
-    } catch (e) { say(`Wheel Fail refused: ${e}`); }
+    } catch (e) {
+      if (late && isConnected()) await rwStop();
+      say(`Wheel Fail refused: ${e}`);
+    }
     finally { button.disabled = false; }
   };
 }
