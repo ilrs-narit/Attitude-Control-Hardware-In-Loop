@@ -9,9 +9,13 @@ import { setupLink } from "./link";
 import { live, type Attitude, type Masses, type Wheels, type RwStatus, type AmbStatus } from "./core/live";
 import { ambGoal, setupAmb, showAmb } from "./nodes/amb";
 import { rwGoal, rwStop, setupRw, showRw } from "./nodes/rw";
+import { stopPass } from "./nodes/pass";
 import { dropManual, manualHeld, setupTune, readSettings } from "./tabs/tune";
 import { forgetMasses, massesMoving, setupMasses, showMasses } from "./nodes/masses";
 import { takeCounts, watch } from "./core/watch";
+import { setupRecord } from "./core/record";
+import { setupPlot, showPlot } from "./tabs/plot";
+import { setupGlobe, showGlobe } from "./tabs/globe";
 
 const REFRESH_MS = 100;
 const RATES_S = 2;
@@ -22,6 +26,8 @@ function showTab(tab: string) {
   document.querySelectorAll<HTMLElement>("[role=tab]").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
   document.querySelectorAll<HTMLElement>(".panel").forEach((p) => (p.hidden = p.id !== `tab-${tab}`));
   showGraphs(tab === "graphs");
+  showPlot(tab === "plot");
+  showGlobe(tab === "orbit");
   remember("tab", tab);
 }
 document.querySelectorAll<HTMLElement>("[role=tab]").forEach((b) => (b.onclick = () => showTab(b.dataset.tab!)));
@@ -29,6 +35,7 @@ document.querySelectorAll<HTMLElement>("[role=tab]").forEach((b) => (b.onclick =
 // ---- STOP ALL: the masses, RW and AMB at once, no question first ----
 
 async function stopAll() {
+  stopPass(undefined, true);
   forgetMasses();
   live.rwRequested = live.ambRequested = "STOP";
   document.querySelectorAll<HTMLInputElement>('input[name="rw-state"], input[name="amb-run"]').forEach((r) => (r.checked = r.value === "STOP"));
@@ -48,8 +55,10 @@ $("stop").onclick = stopAll;
 // the phone screen goes off or the app goes to the background: stop, the
 // operator cannot see the rig from the app any more
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && (rwGoal.running || ambGoal.running || manualHeld() || massesMoving() ||
-      (live.rw && live.rw.state !== "STOP") || (live.amb && live.amb.state !== "STOP"))) stopAll();
+  if (!document.hidden) return;
+  const late = stopPass("THEOS-2 pass cancelled: the app went to the background", true);
+  if (late || rwGoal.running || ambGoal.running || manualHeld() || massesMoving() ||
+      (live.rw && live.rw.state !== "STOP") || (live.amb && live.amb.state !== "STOP")) stopAll();
 });
 
 // ---- streams ----
@@ -69,6 +78,7 @@ function onConnected() {
 }
 
 function onDisconnected() {
+  const late = stopPass("THEOS-2 pass cancelled: the rig connection changed");
   rwGoal.forget();
   ambGoal.forget();
   live.attitude = live.wheels = live.masses = null;
@@ -76,6 +86,7 @@ function onDisconnected() {
   live.massAt = live.rwAt = live.ambAt = 0;
   live.rwRequested = live.ambRequested = null;
   forgetMasses();
+  return late;
 }
 
 // ---- one refresh of every card ----
@@ -109,4 +120,7 @@ setupAmb();
 setupTune();
 setupMasses();
 setupGraphs();
+setupRecord();
+setupPlot();
+setupGlobe();
 showTab(remember("tab") ?? "settings");

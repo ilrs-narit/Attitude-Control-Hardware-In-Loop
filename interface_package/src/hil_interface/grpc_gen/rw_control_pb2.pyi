@@ -23,6 +23,14 @@ class RWController(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     RW_LQR: _ClassVar[RWController]
     RW_MPC: _ClassVar[RWController]
     RW_EXMPC: _ClassVar[RWController]
+    RW_SDRE: _ClassVar[RWController]
+    RW_NMPC: _ClassVar[RWController]
+
+class ExmpcChoice(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    EXMPC_AUTO: _ClassVar[ExmpcChoice]
+    EXMPC_SAVED_N3: _ClassVar[ExmpcChoice]
+    EXMPC_EXACT_N1: _ClassVar[ExmpcChoice]
 RW_STOP: RWState
 RW_HOVER: RWState
 RW_MOVETO: RWState
@@ -31,6 +39,11 @@ RW_PD: RWController
 RW_LQR: RWController
 RW_MPC: RWController
 RW_EXMPC: RWController
+RW_SDRE: RWController
+RW_NMPC: RWController
+EXMPC_AUTO: ExmpcChoice
+EXMPC_SAVED_N3: ExmpcChoice
+EXMPC_EXACT_N1: ExmpcChoice
 
 class Header(_message.Message):
     __slots__ = ("stamp", "seq")
@@ -99,14 +112,20 @@ class RWStatusRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class ControllerWeights(_message.Message):
-    __slots__ = ("controller", "q", "r")
+    __slots__ = ("controller", "q", "r", "exmpc_horizon", "exmpc_solution", "exmpc_choice")
     CONTROLLER_FIELD_NUMBER: _ClassVar[int]
     Q_FIELD_NUMBER: _ClassVar[int]
     R_FIELD_NUMBER: _ClassVar[int]
+    EXMPC_HORIZON_FIELD_NUMBER: _ClassVar[int]
+    EXMPC_SOLUTION_FIELD_NUMBER: _ClassVar[int]
+    EXMPC_CHOICE_FIELD_NUMBER: _ClassVar[int]
     controller: RWController
     q: _containers.RepeatedScalarFieldContainer[float]
     r: _containers.RepeatedScalarFieldContainer[float]
-    def __init__(self, controller: _Optional[_Union[RWController, str]] = ..., q: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ...) -> None: ...
+    exmpc_horizon: int
+    exmpc_solution: str
+    exmpc_choice: ExmpcChoice
+    def __init__(self, controller: _Optional[_Union[RWController, str]] = ..., q: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ..., exmpc_horizon: _Optional[int] = ..., exmpc_solution: _Optional[str] = ..., exmpc_choice: _Optional[_Union[ExmpcChoice, str]] = ...) -> None: ...
 
 class WheelFailures(_message.Message):
     __slots__ = ("failed",)
@@ -114,15 +133,59 @@ class WheelFailures(_message.Message):
     failed: _containers.RepeatedScalarFieldContainer[bool]
     def __init__(self, failed: _Optional[_Iterable[bool]] = ...) -> None: ...
 
+class SDRESettings(_message.Message):
+    __slots__ = ("q", "r", "tau_max")
+    Q_FIELD_NUMBER: _ClassVar[int]
+    R_FIELD_NUMBER: _ClassVar[int]
+    TAU_MAX_FIELD_NUMBER: _ClassVar[int]
+    q: _containers.RepeatedScalarFieldContainer[float]
+    r: _containers.RepeatedScalarFieldContainer[float]
+    tau_max: float
+    def __init__(self, q: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ..., tau_max: _Optional[float] = ...) -> None: ...
+
+class NMPCSettings(_message.Message):
+    __slots__ = ("w_q", "q_w", "r", "w_h", "tau_max", "rpm_max", "rate_max", "du_max")
+    W_Q_FIELD_NUMBER: _ClassVar[int]
+    Q_W_FIELD_NUMBER: _ClassVar[int]
+    R_FIELD_NUMBER: _ClassVar[int]
+    W_H_FIELD_NUMBER: _ClassVar[int]
+    TAU_MAX_FIELD_NUMBER: _ClassVar[int]
+    RPM_MAX_FIELD_NUMBER: _ClassVar[int]
+    RATE_MAX_FIELD_NUMBER: _ClassVar[int]
+    DU_MAX_FIELD_NUMBER: _ClassVar[int]
+    w_q: float
+    q_w: _containers.RepeatedScalarFieldContainer[float]
+    r: _containers.RepeatedScalarFieldContainer[float]
+    w_h: float
+    tau_max: float
+    rpm_max: float
+    rate_max: _containers.RepeatedScalarFieldContainer[float]
+    du_max: _containers.RepeatedScalarFieldContainer[float]
+    def __init__(self, w_q: _Optional[float] = ..., q_w: _Optional[_Iterable[float]] = ..., r: _Optional[_Iterable[float]] = ..., w_h: _Optional[float] = ..., tau_max: _Optional[float] = ..., rpm_max: _Optional[float] = ..., rate_max: _Optional[_Iterable[float]] = ..., du_max: _Optional[_Iterable[float]] = ...) -> None: ...
+
+class MPCLimits(_message.Message):
+    __slots__ = ("u_min", "u_max")
+    U_MIN_FIELD_NUMBER: _ClassVar[int]
+    U_MAX_FIELD_NUMBER: _ClassVar[int]
+    u_min: _containers.RepeatedScalarFieldContainer[float]
+    u_max: _containers.RepeatedScalarFieldContainer[float]
+    def __init__(self, u_min: _Optional[_Iterable[float]] = ..., u_max: _Optional[_Iterable[float]] = ...) -> None: ...
+
 class RWSettings(_message.Message):
-    __slots__ = ("gains", "weights", "failed")
+    __slots__ = ("gains", "weights", "failed", "sdre", "nmpc", "mpc_limits")
     GAINS_FIELD_NUMBER: _ClassVar[int]
     WEIGHTS_FIELD_NUMBER: _ClassVar[int]
     FAILED_FIELD_NUMBER: _ClassVar[int]
+    SDRE_FIELD_NUMBER: _ClassVar[int]
+    NMPC_FIELD_NUMBER: _ClassVar[int]
+    MPC_LIMITS_FIELD_NUMBER: _ClassVar[int]
     gains: PDGains
     weights: _containers.RepeatedCompositeFieldContainer[ControllerWeights]
     failed: _containers.RepeatedScalarFieldContainer[bool]
-    def __init__(self, gains: _Optional[_Union[PDGains, _Mapping]] = ..., weights: _Optional[_Iterable[_Union[ControllerWeights, _Mapping]]] = ..., failed: _Optional[_Iterable[bool]] = ...) -> None: ...
+    sdre: SDRESettings
+    nmpc: NMPCSettings
+    mpc_limits: MPCLimits
+    def __init__(self, gains: _Optional[_Union[PDGains, _Mapping]] = ..., weights: _Optional[_Iterable[_Union[ControllerWeights, _Mapping]]] = ..., failed: _Optional[_Iterable[bool]] = ..., sdre: _Optional[_Union[SDRESettings, _Mapping]] = ..., nmpc: _Optional[_Union[NMPCSettings, _Mapping]] = ..., mpc_limits: _Optional[_Union[MPCLimits, _Mapping]] = ...) -> None: ...
 
 class LQRWeights(_message.Message):
     __slots__ = ("q_att_x", "q_att_y", "q_att_z", "q_rate_x", "q_rate_y", "q_rate_z", "r", "r_wheels")

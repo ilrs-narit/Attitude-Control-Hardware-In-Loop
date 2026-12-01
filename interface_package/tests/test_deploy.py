@@ -26,7 +26,7 @@ class DeploymentTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.source = Path(self.temp.name, "source")
         self.repo = Path(self.temp.name, "production")
-        subprocess.run(("git", "init", "-q", "--initial-branch=Interface", str(self.source)), check=True)
+        subprocess.run(("git", "init", "-q", "--initial-branch=main", str(self.source)), check=True)
         deploy.git(self.source, "config", "user.name", "Deployment test")
         deploy.git(self.source, "config", "user.email", "test@example.invalid")
         self.previous = self.change("interface_package/src/runtime.py", "old = True\n")
@@ -60,7 +60,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_wrong_branch_is_refused(self):
         deploy.git(self.repo, "checkout", "-qb", "operator-work")
-        with self.assertRaisesRegex(RuntimeError, "branch Interface"):
+        with self.assertRaisesRegex(RuntimeError, "branch main"):
             deploy.preflight(self.source, self.repo, self.previous)
 
     def test_older_commit_cannot_overwrite_newer_production(self):

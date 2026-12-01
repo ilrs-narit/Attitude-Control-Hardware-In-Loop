@@ -80,7 +80,7 @@ jobs:
   deploy:
     name: Deploy tested server to Latte
     needs: [test, desktop]
-    if: github.ref == 'refs/heads/Interface' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: [self-hosted, Linux, X64, hil-latte]
     timeout-minutes: 10
     concurrency:

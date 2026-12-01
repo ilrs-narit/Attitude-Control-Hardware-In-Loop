@@ -14,3 +14,4 @@ scipy==1.18.1
 control==0.10.2
 proxsuite==0.8.1
 pdaqp==0.7.1
+casadi==3.8.0

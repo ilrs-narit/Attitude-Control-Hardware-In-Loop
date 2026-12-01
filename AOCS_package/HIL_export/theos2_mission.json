@@ -1,0 +1,42 @@
+{
+  "satellite": "THEOS-2",
+  "tle": [
+    "1 58016U 23155A   26307.97273824  .00000416  00000-0  59540-4 0  9994",
+    "2 58016  97.9066  16.9530 0001280  99.7167 260.4190 14.81633102166120"
+  ],
+  "orbital_elements": {
+    "epoch_utc": "2026-11-03T23:20:44.583Z",
+    "semi_major_axis_m": 7.0023109608876426E+6,
+    "eccentricity": 0.000128,
+    "inclination_deg": 97.9066,
+    "raan_deg": 16.953,
+    "arg_perigee_deg": 99.716700000000017,
+    "mean_anomaly_deg": 260.419,
+    "mean_motion_deg_s": 0.06173471258333333,
+    "period_s": 5831.4031917464554,
+    "bstar": 5.9540000000000009E-5
+  },
+  "ground_station": {
+    "name": "TT&C",
+    "lat_deg": 13.101491536209627,
+    "lon_deg": 100.9302021144367,
+    "alt_m": 54,
+    "min_elevation_deg": 50
+  },
+  "scenario": {
+    "start_utc": "2026-11-04T15:30:00Z",
+    "stop_utc": "2026-11-04T15:48:00Z",
+    "sample_time_s": 1,
+    "aos_utc": "2026-11-04T15:35:53Z",
+    "los_utc": "2026-11-04T15:37:22Z",
+    "slew_time_s": 60
+  },
+  "frames": {
+    "eci": "GCRF",
+    "ecef": "ITRF",
+    "body": "nadir frame: z to Earth centre, y = -orbit normal, x ~ along-track",
+    "euler": "pitch about body y, then roll about body x, yaw = 0",
+    "quaternion": "scalar-first [w x y z], rotates ECI to body",
+    "mode": "0 = nadir, 1 = slew, 2 = tracking TT&C"
+  }
+}

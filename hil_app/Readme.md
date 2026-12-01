@@ -73,6 +73,36 @@ LQR, MPC and exMPC, Wheel Fail flags, AMB xy/z and COM, manual mass positions,
 voltage/battery and power telemetry. See [implementation decisions and checks](docs/ui-requirements.md).
 Recording and the PyQt Idle / RW / AMB mode switches remain outside this spec.
 
+**THEOS-2 pass** in Fly → Reaction wheels flies the next pass of
+`AOCS_package/Thoes2.m` in real time, ported to Rust (`src-tauri/src/aocs.rs`,
+SGP4). Fly searches 7 days ahead for the first pass above 50° over TT&C whose
+lead-in is still in the future. It flies 60 s nadir, the 60 s Hermite slew,
+the track, the slew back and 60 s nadir. **Fly next pass** arms it. The card
+counts down and shows where THEOS-2 is now. Nothing moves until the first
+sample on this device's UTC clock (keep it NTP-synced). Each MoveTo (roll, pitch from nadir, yaw
+0, the selected controller) goes at that second. The TLE comes from CelesTrak
+(NORAD 58016, HTTPS from the Rust side with built-in Mozilla roots), at most
+every 2 hours since CelesTrak blocks clients that ask more; with the box
+unticked, or when CelesTrak does not answer in 10 s, the **TLE** field is used
+(the last fetched or a pasted one), and empty uses the built-in one of
+2026-11-03. The summary shows its age; an old TLE puts the pass seconds off.
+**Scale** multiplies roll and pitch: the node faults at 30° (`MAX_TILT`, not
+measured on the air bearing yet), so a scaled peak past 25° does not start.
+RW Stop, STOP ALL, any other RW goal, Wheel Fail, a fault, a lost goal stream,
+a missed UTC sample, a rig connection change or the app going to the background
+cancels it, armed or running. **Cancel pass** leaves a running rig on its last
+angle. SDRE and NMPC reset with every
+goal, so once a second here. The **Orbit** tab shows it on a 3D Earth (three.js) in real time: day, night
+and city lights where the sun is now, clouds, the atmosphere; THEOS-2 from
+SGP4 each second with its path from half an orbit back to one ahead, the TT&C
+station with its 0° and 50° ground circles, the line of sight while THEOS-2 is
+above the station's horizon, and the next pass's countdown. It uses the same
+TLE as the pass card. **Follow THEOS-2** keeps the camera on it; drag to look
+round, pinch or scroll to zoom. Textures: NASA Blue Marble / Black Marble
+(public domain) from three.js's examples, in `src/assets/earth`; it draws only
+while the tab is open. `cargo test aocs` checks the port against the
+script's CSV in `AOCS_package/HIL_export` (worst 0.002°).
+
 ## Layout
 
 ```
@@ -88,10 +118,12 @@ hil_app/
 │   │   └── goal.ts         one goal stream (RW or AMB)
 │   ├── nodes/              one file per control node: goal, Stop, its Fly card
 │   │   ├── rw.ts
+│   │   ├── pass.ts         THEOS-2 pass in real time, MoveTo each UTC second
 │   │   └── amb.ts
 │   ├── tabs/
 │   │   ├── fly.ts          horizon and readouts
 │   │   ├── graphs.ts       uPlot charts and number tables
+│   │   ├── globe.ts        Orbit tab: THEOS-2 over a 3D Earth (three.js)
 │   │   └── tune.ts         gains, weights, hold-to-run Manual
 │   └── styles.css
 └── src-tauri/              Rust side
@@ -100,6 +132,7 @@ hil_app/
     ├── gen/android/        Android project (signing in app/build.gradle.kts)
     └── src/
         ├── lib.rs          app setup, command list, STOP ALL, error text
+        ├── aocs.rs         THEOS-2 pass over TT&C, port of AOCS_package/Thoes2.m
         ├── link.rs         connect / disconnect, the shared `Rig` state, goal streams
         ├── link/
         │   ├── tls.rs      TLS to the nodes, pinned certificate, token, node probe

@@ -23,8 +23,8 @@ def preflight(source, repo, commit):
         raise RuntimeError("Expected a full tested commit SHA")
     if source == repo or git(source, "rev-parse", "HEAD") != commit:
         raise RuntimeError("Source must be a separate checkout of the tested commit")
-    if git(repo, "branch", "--show-current") != "Interface":
-        raise RuntimeError("Production must be on branch Interface")
+    if git(repo, "branch", "--show-current") != "main":
+        raise RuntimeError("Production must be on branch main")
     if git(repo, "status", "--porcelain"):
         raise RuntimeError("Production has local changes; preserve and reconcile them first")
     previous = git(repo, "rev-parse", "HEAD")
@@ -32,7 +32,7 @@ def preflight(source, repo, commit):
     try:
         git(source, "merge-base", "--is-ancestor", previous, commit)
     except subprocess.CalledProcessError as error:
-        raise RuntimeError("Production history differs from Interface; reconcile it before deploying") from error
+        raise RuntimeError("Production history differs from main; reconcile it before deploying") from error
     changed = git(source, "diff", "--name-only", previous, commit).splitlines()
     protected = ("interface_package/requirements", "interface_package/systemd/",
                  "interface_package/pyproject.toml")

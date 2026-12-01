@@ -21,6 +21,8 @@ enum RWController {
     RW_LQR = 1;   // LQR on the linearized model, weights from SetLQRWeights
     RW_MPC = 2;
     RW_EXMPC = 3;
+    RW_SDRE = 4;  // state-dependent Riccati, settings from SetSDRESettings
+    RW_NMPC = 5;  // nonlinear MPC, settings from SetNMPCSettings
 }
 
 message RWGoal {
@@ -57,12 +59,49 @@ message ControllerWeights {
     RWController controller = 1;
     repeated double q = 2; // 6, quaternion error xyz then rate error xyz, above 0
     repeated double r = 3; // 4, wheel torque penalties, above 0
+    // set by the node for exMPC, ignored in requests: the horizon in use, 3 from
+    // a saved pdaqp solution or 1 solved exactly at Apply; 0 when not set up
+    // (before the first Apply, after a Wheel Fail change)
+    uint32 exmpc_horizon = 4;
+    string exmpc_solution = 5; // file name of the saved pdaqp PWA, empty for N = 1
+    // exMPC only, the operator's choice, kept by the node and returned as set:
+    // EXMPC_AUTO the saved N = 3 solution when one fits the weights, else N = 1;
+    // EXMPC_SAVED_N3 refused when no saved solution fits; EXMPC_EXACT_N1 always N = 1
+    ExmpcChoice exmpc_choice = 6;
+}
+enum ExmpcChoice {
+    EXMPC_AUTO = 0;
+    EXMPC_SAVED_N3 = 1;
+    EXMPC_EXACT_N1 = 2;
 }
 message WheelFailures { repeated bool failed = 1; } // exactly 4, true commands zero torque
+message SDRESettings {
+    repeated double q = 1;  // 6, quaternion error xyz then rate error xyz, above 0
+    repeated double r = 2;  // 4, wheel torque penalties, above 0
+    double tau_max = 3;     // Nm per wheel, above 0, at most 0.05
+}
+message NMPCSettings {
+    double w_q = 1;             // attitude error weight, above 0
+    repeated double q_w = 2;    // 3, body rate error weights, above 0
+    repeated double r = 3;      // 4, wheel torque weights, above 0
+    double w_h = 4;             // wheel momentum weight, 0 or above
+    double tau_max = 5;         // Nm per wheel, above 0, at most 0.05
+    double rpm_max = 6;         // wheel speed limit, above 0, below the 7000 rpm fault
+    repeated double rate_max = 7; // 3, rad/s body rate limit per axis, 0: off
+    repeated double du_max = 8;   // 4, Nm change per 0.1 s prediction step per wheel, 0: off
+}
+// online MPC wheel torque limits, Nm, wheels 1-4. Within +-0.05, u_min <= 0 <= u_max, u_min < u_max
+message MPCLimits {
+    repeated double u_min = 1;  // 4
+    repeated double u_max = 2;  // 4
+}
 message RWSettings {
     PDGains gains = 1;
     repeated ControllerWeights weights = 2;
     repeated bool failed = 3;
+    SDRESettings sdre = 4;
+    NMPCSettings nmpc = 5;
+    MPCLimits mpc_limits = 6;
 }
 
 // LQR weights: Q = diag(q_att_x, q_att_y, q_att_z, q_rate_x, q_rate_y, q_rate_z)
@@ -93,7 +132,13 @@ service RWControlService {
     rpc GetSettings(RWStatusRequest) returns (RWSettings);
     rpc SetControllerWeights(ControllerWeights) returns (ControllerWeights);
     rpc SetWheelFailures(WheelFailures) returns (WheelFailures);
-    // runs one goal and streams its status at 200 Hz. The stream ends after the
+    // SDRE and NMPC settings, also while a goal runs. The first call prepares
+    // the solver; a goal with that controller is refused until then
+    rpc SetSDRESettings(SDRESettings) returns (SDRESettings);
+    rpc SetNMPCSettings(NMPCSettings) returns (NMPCSettings);
+    // online MPC torque limits, also while a goal runs, used from the next step
+    rpc SetMPCLimits(MPCLimits) returns (MPCLimits);
+    // runs one goal and streams its status at 50 Hz. The stream ends after the
     // status that went to RW_STOP (Stop, a fault), or when a new Execute replaces
     // it. Cancelling the stream stops the wheels. Refused with FAILED_PRECONDITION
     // when a fault is already there, nothing is sent to the wheels then

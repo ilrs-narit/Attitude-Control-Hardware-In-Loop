@@ -6,19 +6,23 @@
 //! wheels are stopped.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 
 use crate::link::{GoalEvent, Rig, Slot, COMMAND_TIMEOUT};
-use crate::pb::rw::{ControllerWeights, RwStatusRequest, WheelFailures};
+use crate::pb::rw::{
+    ControllerWeights, ExmpcChoice, MpcLimits, NmpcSettings, RwStatusRequest, SdreSettings, WheelFailures,
+};
 use crate::pb::rw::{LqrWeights, PdGains, RwController, RwGoal, RwState, RwStatus, RwStopRequest};
 use crate::status_text;
 
 const MAX_TORQUE_NM: f64 = 0.05; // per wheel, nodes.rw_control.MAX_TORQUE_NM
 const MANUAL_DEADMAN: Duration = Duration::from_millis(300);
+/// the first SDRE / NMPC settings build the solver on the rig
+const SOLVER_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +39,8 @@ pub enum Controller {
     Lqr,
     Mpc,
     Exmpc,
+    Sdre,
+    Nmpc,
 }
 
 impl From<Controller> for RwController {
@@ -44,6 +50,8 @@ impl From<Controller> for RwController {
             Controller::Lqr => Self::RwLqr,
             Controller::Mpc => Self::RwMpc,
             Controller::Exmpc => Self::RwExmpc,
+            Controller::Sdre => Self::RwSdre,
+            Controller::Nmpc => Self::RwNmpc,
         }
     }
 }
@@ -121,6 +129,8 @@ impl From<RwStatus> for RwStatusOut {
                 Ok(RwController::RwLqr) => "LQR",
                 Ok(RwController::RwMpc) => "MPC",
                 Ok(RwController::RwExmpc) => "exMPC",
+                Ok(RwController::RwSdre) => "SDRE",
+                Ok(RwController::RwNmpc) => "NMPC",
                 _ => "PD",
             },
             reason: s.reason,
@@ -151,16 +161,26 @@ pub async fn rw_execute(
     rig: State<'_, Rig>,
     goal: GoalIn,
     on_event: Channel<GoalEvent<RwStatusOut>>,
+    pass_second: Option<u64>,
 ) -> Result<(), String> {
     let manual = goal.mode == Mode::Manual;
     let goal = RwGoal::try_from(goal)?;
-    let stream = rig
-        .rw()
-        .await?
-        .execute(goal)
-        .await
-        .map_err(status_text)?
-        .into_inner();
+    let mut rw = rig.rw().await?;
+    let execute = rw.execute(goal);
+    let response = if let Some(second) = pass_second {
+        let now = SystemTime::UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?;
+        if now.as_secs() != second {
+            return Err("THEOS-2 goal missed its UTC second".into());
+        }
+        // Bound the wait for acceptance; the accepted goal stream stays open.
+        let remaining = Duration::from_secs(second + 1) - now;
+        tokio::time::timeout(remaining, execute)
+            .await
+            .map_err(|_| "THEOS-2 goal was not confirmed in its UTC second")?
+    } else {
+        execute.await
+    };
+    let stream = response.map_err(status_text)?.into_inner();
     rig.follow_goal(Slot::Rw, stream, on_event, |s: &RwStatus| {
         (s.state, s.holding)
     });
@@ -300,22 +320,59 @@ pub async fn watch_rw(rig: State<'_, Rig>, on_data: Channel<RwStatusOut>) -> Res
     super::hardware::forward(stream, on_data, RwStatusOut::from).await
 }
 
+/// exMPC only: which horizon Apply sets up, see ExmpcChoice in rw_control.proto
+#[derive(Deserialize, Serialize, Clone, Copy, Default, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Horizon {
+    /// the saved N = 3 pdaqp solution when one fits, else N = 1
+    #[default]
+    Auto,
+    /// the saved N = 3 solution, refused by the node without one
+    Saved,
+    /// N = 1, solved exactly at Apply
+    Exact,
+}
+
+impl From<Horizon> for ExmpcChoice {
+    fn from(h: Horizon) -> Self {
+        match h {
+            Horizon::Auto => Self::ExmpcAuto,
+            Horizon::Saved => Self::ExmpcSavedN3,
+            Horizon::Exact => Self::ExmpcExactN1,
+        }
+    }
+}
+
+impl From<ExmpcChoice> for Horizon {
+    fn from(c: ExmpcChoice) -> Self {
+        match c {
+            ExmpcChoice::ExmpcAuto => Self::Auto,
+            ExmpcChoice::ExmpcSavedN3 => Self::Saved,
+            ExmpcChoice::ExmpcExactN1 => Self::Exact,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct ControlWeights {
     controller: Controller,
     q: [f64; 6],
     r: [f64; 4],
+    #[serde(default)]
+    horizon: Horizon,
 }
 
 impl TryFrom<ControlWeights> for ControllerWeights {
     type Error = String;
     fn try_from(w: ControlWeights) -> Result<Self, String> {
-        if matches!(w.controller, Controller::Pd)
-            || !w
-                .q
-                .iter()
-                .chain(w.r.iter())
-                .all(|v| v.is_finite() && *v > 0.0)
+        if matches!(
+            w.controller,
+            Controller::Pd | Controller::Sdre | Controller::Nmpc
+        ) || !w
+            .q
+            .iter()
+            .chain(w.r.iter())
+            .all(|v| v.is_finite() && *v > 0.0)
         {
             return Err("LQR/MPC/exMPC weights must be finite and above zero".into());
         }
@@ -323,6 +380,8 @@ impl TryFrom<ControlWeights> for ControllerWeights {
             controller: RwController::from(w.controller).into(),
             q: w.q.to_vec(),
             r: w.r.to_vec(),
+            exmpc_choice: ExmpcChoice::from(w.horizon).into(),
+            ..Default::default() // horizon and solution are the node's reply
         })
     }
 }
@@ -337,6 +396,154 @@ pub async fn set_controller_weights(
     tokio::time::timeout(Duration::from_secs(15), rw.set_controller_weights(request))
         .await
         .map_err(|_| "weights timed out; read settings to confirm")?
+        .map_err(status_text)?;
+    Ok(())
+}
+
+/// SDRE weights and torque limit, the node checks them
+#[derive(Deserialize, Serialize)]
+pub struct Sdre {
+    q: [f64; 6],
+    r: [f64; 4],
+    tau_max: f64,
+}
+
+/// NMPC weights and constraints, the node checks them. 0 turns a rate or
+/// torque-step limit off
+#[derive(Deserialize, Serialize)]
+pub struct Nmpc {
+    w_q: f64,
+    q_w: [f64; 3],
+    r: [f64; 4],
+    w_h: f64,
+    tau_max: f64,
+    rpm_max: f64,
+    rate_max: [f64; 3],
+    du_max: [f64; 4],
+}
+
+impl From<Sdre> for SdreSettings {
+    fn from(s: Sdre) -> Self {
+        Self {
+            q: s.q.to_vec(),
+            r: s.r.to_vec(),
+            tau_max: s.tau_max,
+        }
+    }
+}
+
+impl From<Nmpc> for NmpcSettings {
+    fn from(s: Nmpc) -> Self {
+        Self {
+            w_q: s.w_q,
+            q_w: s.q_w.to_vec(),
+            r: s.r.to_vec(),
+            w_h: s.w_h,
+            tau_max: s.tau_max,
+            rpm_max: s.rpm_max,
+            rate_max: s.rate_max.to_vec(),
+            du_max: s.du_max.to_vec(),
+        }
+    }
+}
+
+impl TryFrom<SdreSettings> for Sdre {
+    type Error = &'static str;
+    fn try_from(s: SdreSettings) -> Result<Self, Self::Error> {
+        Ok(Self {
+            q: s.q.try_into().map_err(|_| "invalid SDRE Q length")?,
+            r: s.r.try_into().map_err(|_| "invalid SDRE R length")?,
+            tau_max: s.tau_max,
+        })
+    }
+}
+
+impl TryFrom<NmpcSettings> for Nmpc {
+    type Error = &'static str;
+    fn try_from(s: NmpcSettings) -> Result<Self, Self::Error> {
+        Ok(Self {
+            w_q: s.w_q,
+            q_w: s.q_w.try_into().map_err(|_| "invalid NMPC rate weights")?,
+            r: s.r.try_into().map_err(|_| "invalid NMPC R length")?,
+            w_h: s.w_h,
+            tau_max: s.tau_max,
+            rpm_max: s.rpm_max,
+            rate_max: s
+                .rate_max
+                .try_into()
+                .map_err(|_| "invalid NMPC rate limits")?,
+            du_max: s
+                .du_max
+                .try_into()
+                .map_err(|_| "invalid NMPC torque-step limits")?,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn set_sdre_settings(rig: State<'_, Rig>, settings: Sdre) -> Result<(), String> {
+    let mut rw = rig.rw().await?;
+    tokio::time::timeout(
+        SOLVER_SETUP_TIMEOUT,
+        rw.set_sdre_settings(SdreSettings::from(settings)),
+    )
+    .await
+    .map_err(|_| "SDRE settings timed out; read settings to confirm")?
+    .map_err(status_text)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_nmpc_settings(rig: State<'_, Rig>, settings: Nmpc) -> Result<(), String> {
+    let mut rw = rig.rw().await?;
+    tokio::time::timeout(
+        SOLVER_SETUP_TIMEOUT,
+        rw.set_nmpc_settings(NmpcSettings::from(settings)),
+    )
+    .await
+    .map_err(|_| "NMPC settings timed out; read settings to confirm")?
+    .map_err(status_text)?;
+    Ok(())
+}
+
+/// Online MPC torque limits per wheel, Nm, the node checks them
+#[derive(Deserialize, Serialize)]
+pub struct Limits {
+    u_min: [f64; 4],
+    u_max: [f64; 4],
+}
+
+impl From<Limits> for MpcLimits {
+    fn from(l: Limits) -> Self {
+        Self {
+            u_min: l.u_min.to_vec(),
+            u_max: l.u_max.to_vec(),
+        }
+    }
+}
+
+impl TryFrom<MpcLimits> for Limits {
+    type Error = &'static str;
+    fn try_from(l: MpcLimits) -> Result<Self, Self::Error> {
+        Ok(Self {
+            u_min: l
+                .u_min
+                .try_into()
+                .map_err(|_| "invalid MPC minimum length")?,
+            u_max: l
+                .u_max
+                .try_into()
+                .map_err(|_| "invalid MPC maximum length")?,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn set_mpc_limits(rig: State<'_, Rig>, limits: Limits) -> Result<(), String> {
+    let mut rw = rig.rw().await?;
+    tokio::time::timeout(COMMAND_TIMEOUT, rw.set_mpc_limits(MpcLimits::from(limits)))
+        .await
+        .map_err(|_| "MPC constraints timed out; read settings to confirm")?
         .map_err(status_text)?;
     Ok(())
 }
@@ -360,11 +567,34 @@ pub async fn set_wheel_failures(
     Ok(response.failed)
 }
 
+/// The exMPC the node set up at the last Apply: horizon 3 from a saved pdaqp
+/// solution (its file name) or 1 solved exactly; horizon 0 when not set up
+#[derive(Serialize, Debug, PartialEq)]
+pub struct ExmpcInUse {
+    horizon: u32,
+    solution: String,
+}
+
 #[derive(Serialize)]
 pub struct Settings {
     gains: Gains,
     weights: Vec<ControlWeights>,
     failed: Vec<bool>,
+    sdre: Option<Sdre>,
+    nmpc: Option<Nmpc>,
+    mpc_limits: Option<Limits>,
+    exmpc: Option<ExmpcInUse>,
+}
+
+/// None when the node sends no exMPC weights; an older node sends horizon 0
+fn exmpc_in_use(weights: &[ControllerWeights]) -> Option<ExmpcInUse> {
+    weights
+        .iter()
+        .find(|w| w.controller == RwController::RwExmpc as i32)
+        .map(|w| ExmpcInUse {
+            horizon: w.exmpc_horizon,
+            solution: w.exmpc_solution.clone(),
+        })
 }
 
 #[tauri::command]
@@ -376,6 +606,7 @@ pub async fn rw_settings(rig: State<'_, Rig>) -> Result<Settings, String> {
         .map_err(status_text)?
         .into_inner();
     let g = settings.gains.ok_or("node did not return PD gains")?;
+    let exmpc = exmpc_in_use(&settings.weights);
     let mut weights = Vec::new();
     for w in settings.weights {
         let controller = match RwController::try_from(w.controller) {
@@ -388,6 +619,9 @@ pub async fn rw_settings(rig: State<'_, Rig>) -> Result<Settings, String> {
             controller,
             q: w.q.try_into().map_err(|_| "invalid Q length")?,
             r: w.r.try_into().map_err(|_| "invalid R length")?,
+            horizon: ExmpcChoice::try_from(w.exmpc_choice)
+                .map(Horizon::from)
+                .unwrap_or_default(),
         });
     }
     Ok(Settings {
@@ -397,6 +631,10 @@ pub async fn rw_settings(rig: State<'_, Rig>) -> Result<Settings, String> {
         },
         weights,
         failed: settings.failed,
+        sdre: settings.sdre.map(Sdre::try_from).transpose()?,
+        nmpc: settings.nmpc.map(Nmpc::try_from).transpose()?,
+        mpc_limits: settings.mpc_limits.map(Limits::try_from).transpose()?,
+        exmpc,
     })
 }
 
@@ -414,19 +652,48 @@ mod tests {
                 controller,
                 q: [1., 2., 3., 4., 5., 6.],
                 r: [10., 20., 30., 40.],
+                horizon: Horizon::Exact,
             })
             .unwrap();
             assert_eq!(w.controller, expected as i32);
             assert_eq!(w.r, [10., 20., 30., 40.]);
+            assert_eq!(w.exmpc_choice, ExmpcChoice::ExmpcExactN1 as i32);
+        }
+        assert_eq!(Horizon::default(), Horizon::Auto, "weights without a horizon mean Auto");
+        for h in [Horizon::Auto, Horizon::Saved, Horizon::Exact] {
+            assert_eq!(Horizon::from(ExmpcChoice::from(h)), h);
         }
         for bad in [0., -1., f64::NAN, f64::INFINITY] {
             assert!(ControllerWeights::try_from(ControlWeights {
                 controller: Controller::Lqr,
                 q: [1.; 6],
                 r: [1., 1., 1., bad],
+                horizon: Horizon::Auto,
             })
             .is_err());
         }
+    }
+
+    #[test]
+    fn exmpc_horizon_and_solution_reach_the_ui() {
+        let lqr = ControllerWeights {
+            controller: RwController::RwLqr as i32,
+            ..Default::default()
+        };
+        let exmpc = ControllerWeights {
+            controller: RwController::RwExmpc as i32,
+            exmpc_horizon: 3,
+            exmpc_solution: "exmpc_N3_6e9ebc2e456c.npz".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            exmpc_in_use(&[lqr.clone(), exmpc]),
+            Some(ExmpcInUse {
+                horizon: 3,
+                solution: "exmpc_N3_6e9ebc2e456c.npz".into()
+            })
+        );
+        assert_eq!(exmpc_in_use(&[lqr]), None);
     }
 
     fn goal(mode: Mode, torques: [f64; 4]) -> GoalIn {

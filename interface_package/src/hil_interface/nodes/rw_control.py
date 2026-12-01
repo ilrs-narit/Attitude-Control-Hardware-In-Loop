@@ -2,7 +2,7 @@
 
 A client of the hardware node (attitude and wheel telemetry in, wheel torques
 out) and a gRPC server for the UI (goals in, status out). Runs the PD
-controller (PD or LQR, per goal) of ReactionWheelControl at 200 Hz. Run it from interface_package/,
+controller selected per goal (PD, LQR, MPC, exMPC, SDRE or NMPC) at 50 Hz. Run it from interface_package/,
 with the hardware node running:
 
     python -m hil_interface.nodes.rw_control
@@ -18,12 +18,14 @@ goes to Stop: a stale hardware stream, a VESC that does not answer, a wheel at
 MAX_WHEEL_RPM, a tilt past MAX_TILT, a torque command the hardware node refused.
 
 Threads:
-    control timer (control_callback)   one PD step (or the Manual torques) and one SetRWTorque, 200 Hz
+    control timer (control_callback)   one controller step (or the Manual torques) and one SetRWTorque, 50 Hz
     2 listener threads                 the newest Attitude and RWTele from the hardware node
+    1 solver thread per SDRE / NMPC    drives its solver process at 10 Hz, the timer holds the newest result
     gRPC workers                       one per open Execute stream or unary call
 """
 
 import math
+import multiprocessing
 import threading
 import time
 
@@ -33,11 +35,19 @@ import quaternion
 
 from ..grpc_gen import hardware_pb2, hardware_pb2_grpc, rw_control_pb2, rw_control_pb2_grpc
 from ..common import SERVER_OPTIONS, Timer, Topic, euler_to_quaternion, serve
+from ..control import nonlinear_worker
 from ..control.reaction_wheel import ReactionWheelControl
 
 GRPC_PORT = 50052
 HARDWARE_HOST = "localhost:50051"
-CONTROL_PERIOD = 0.005  # s, 200 Hz like the hardware node publishes
+CONTROL_PERIOD = 0.02  # s, 50 Hz, the hardware node still publishes at 200 Hz
+# exMPC horizon when tools/build_exmpc.py saved a solution for the applied
+# weights (control/exmpc_solutions/), otherwise N = 1, solved exactly at Apply
+EXMPC_N = 3
+SOLVER_PERIOD = 0.1  # s, SDRE and NMPC solve at 10 Hz, the 50 Hz loop holds the newest torque between
+SOLVER_TIMEOUT = 0.35  # s, an SDRE or NMPC torque older than this is a fault (3 missed solves)
+FIRST_SOLVE_TIMEOUT = 1.0  # s for the first SDRE or NMPC torque of a goal, 0 Nm until then
+SOLVER_SETUP_TIMEOUT = 25.0  # s for a solver process to start and do its first solve
 MAX_TORQUE_NM = 0.05  # per wheel, the hardware node refuses more (its MAX_TORQUE_NM)
 MAX_WHEEL_RPM = 7000  # motor rpm, a wheel this fast is a fault
 MAX_TILT = math.radians(30)  # rad, roll or pitch past it is a fault. Not measured yet, set it from the air bearing
@@ -55,10 +65,237 @@ STOP, HOVER, MOVETO, MANUAL = (rw_control_pb2.RW_STOP, rw_control_pb2.RW_HOVER, 
                                rw_control_pb2.RW_MANUAL)
 PD, LQR = rw_control_pb2.RW_PD, rw_control_pb2.RW_LQR
 MPC, EXMPC = rw_control_pb2.RW_MPC, rw_control_pb2.RW_EXMPC
+SDRE, NMPC = rw_control_pb2.RW_SDRE, rw_control_pb2.RW_NMPC
 
 
 class GoalRefused(Exception):
     """A goal that cannot start, the message says why"""
+
+
+def default_sdre():
+    """The weights of NonLinearReactionWheelControl, at the rig torque limit"""
+    return rw_control_pb2.SDRESettings(q=[10, 10, 10, 5, 5, 5], r=[1] * 4, tau_max=MAX_TORQUE_NM)
+
+
+def default_nmpc():
+    """The weights of NonLinearReactionWheelControl, at the rig limits, rate limits off"""
+    return rw_control_pb2.NMPCSettings(w_q=200, q_w=[50] * 3, r=[1] * 4, w_h=1e-3, tau_max=MAX_TORQUE_NM,
+                                       rpm_max=6000, rate_max=[0] * 3, du_max=[0] * 4)
+
+
+def sdre_error(s):
+    """
+    Args:
+        s (rw_control_pb2.SDRESettings): from the UI
+
+    Returns:
+        str: what is wrong, empty if nothing
+    """
+    if len(s.q) != 6 or len(s.r) != 4 or not all(math.isfinite(v) and v > 0 for v in (*s.q, *s.r)):
+        return "SDRE: expected six positive Q and four positive R"
+    if not 0 < s.tau_max <= MAX_TORQUE_NM:
+        return f"SDRE: torque limit must be above 0 and at most {MAX_TORQUE_NM} Nm"
+    return ""
+
+
+def nmpc_error(s):
+    """
+    Args:
+        s (rw_control_pb2.NMPCSettings): from the UI
+
+    Returns:
+        str: what is wrong, empty if nothing
+    """
+    if len(s.q_w) != 3 or len(s.r) != 4 or not all(math.isfinite(v) and v > 0 for v in (s.w_q, *s.q_w, *s.r)):
+        return "NMPC: expected positive attitude weight, three rate weights and four R"
+    if not (math.isfinite(s.w_h) and s.w_h >= 0):
+        return "NMPC: momentum weight must be 0 or above"
+    if not 0 < s.tau_max <= MAX_TORQUE_NM:
+        return f"NMPC: torque limit must be above 0 and at most {MAX_TORQUE_NM} Nm"
+    if not 0 < s.rpm_max < MAX_WHEEL_RPM:
+        return f"NMPC: wheel speed limit must be above 0 and below {MAX_WHEEL_RPM} rpm"
+    if len(s.rate_max) != 3 or len(s.du_max) != 4 or not all(
+            math.isfinite(v) and v >= 0 for v in (*s.rate_max, *s.du_max)):
+        return "NMPC: expected three rate limits and four torque-step limits, 0 or above (0: off)"
+    return ""
+
+
+def mpc_limits_error(s):
+    """
+    Args:
+        s (rw_control_pb2.MPCLimits): from the UI
+
+    Returns:
+        str: what is wrong, empty if nothing
+    """
+    if len(s.u_min) != 4 or len(s.u_max) != 4:
+        return "MPC: expected four minimum and four maximum torques"
+    for wheel, (low, high) in enumerate(zip(s.u_min, s.u_max), 1):
+        # written so NaN fails: 0 Nm must stay reachable, and the range must not be empty
+        if not (-MAX_TORQUE_NM <= low <= 0 <= high <= MAX_TORQUE_NM and low < high):
+            return f"MPC wheel {wheel}: need -{MAX_TORQUE_NM} <= min <= 0 <= max <= {MAX_TORQUE_NM} Nm and min < max"
+    return ""
+
+
+def plain_settings(kind, s):
+    """
+    Args:
+        kind: SDRE or NMPC
+        s: rw_control_pb2.SDRESettings or NMPCSettings
+
+    Returns:
+        dict: the fields for the solver process
+    """
+    if kind == SDRE:
+        return {"q": list(s.q), "r": list(s.r), "tau_max": s.tau_max}
+    return {"w_q": s.w_q, "q_w": list(s.q_w), "r": list(s.r), "w_h": s.w_h, "tau_max": s.tau_max,
+            "rpm_max": s.rpm_max, "rate_max": list(s.rate_max), "du_max": list(s.du_max)}
+
+
+class NonlinearSolver:
+    """SDRE or NMPC in its own process (control/nonlinear_worker.py), driven by
+    one thread here, so a slow or crashing solve never holds the control lock
+    or takes the node down. Only converged torques of the current goal are kept."""
+
+    def __init__(self, kind, settings):
+        """Starts the process and waits for its first solve
+
+        Args:
+            kind: SDRE or NMPC
+            settings: rw_control_pb2.SDRESettings or NMPCSettings, already checked
+
+        Raises:
+            ValueError: the solver cannot run
+        """
+        self.kind = kind
+        context = multiprocessing.get_context("spawn")  # never fork a process with gRPC threads
+        self.conn, child = context.Pipe()
+        name = nonlinear_worker.SDRE if kind == SDRE else nonlinear_worker.NMPC
+        self.process = context.Process(target=nonlinear_worker.run, daemon=True, args=(
+            child, name, plain_settings(kind, settings), SOLVER_PERIOD, MAX_TORQUE_NM))
+        self.process.start()
+        child.close()
+        try:
+            if not self.conn.poll(SOLVER_SETUP_TIMEOUT):
+                raise ValueError(f"solver not ready in {SOLVER_SETUP_TIMEOUT} s")
+            status, value = self.conn.recv()
+            if status != "ready":
+                raise ValueError(value)
+        except EOFError:
+            self._end_process()
+            raise ValueError("solver process stopped during setup") from None
+        except ValueError:
+            self._end_process()
+            raise
+        self.wheel_inertia = value
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.job = self.pending = self.result = None
+        self.error = self.failure = ""  # failure: the process is gone, a new goal does not clear it
+        self.generation = 0
+        self.started = time.monotonic()
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    @property
+    def alive(self):
+        return self.thread.is_alive() and not self.failure
+
+    def reset(self):
+        """A new goal: results of the one before no longer count"""
+        with self.lock:
+            self.generation += 1
+            self.job = self.result = None
+            self.error = ""
+            self.started = time.monotonic()
+
+    def configure(self, settings):
+        """New settings, applied before the next solve"""
+        with self.lock:
+            self.pending = plain_settings(self.kind, settings)
+
+    def submit(self, q_c, w_c, q_d, h):
+        """The newest measurement, replaces one not started yet"""
+        with self.lock:
+            self.job = (self.generation, time.monotonic(), quaternion.as_float_array(q_c),
+                        list(w_c), quaternion.as_float_array(q_d), h)
+        self.wake.set()
+
+    def latest(self):
+        """
+        Returns:
+            tuple: ((torques, measurement time) or None, error text, goal start time)
+        """
+        with self.lock:
+            return self.result, self.failure or self.error, self.started
+
+    def close(self):
+        """Ends the thread and the process, does not wait for them"""
+        self.running = False
+        self.wake.set()
+
+    def _end_process(self):
+        try:
+            self.conn.send(None)
+        except (BrokenPipeError, EOFError, OSError):
+            pass
+        self.process.join(0.5)
+        if self.process.is_alive():
+            self.process.terminate()
+            self.process.join(1.0)
+        self.conn.close()
+
+    def _exchange(self, request):
+        """
+        Returns:
+            tuple: the reply, None when closed while waiting
+
+        Raises:
+            EOFError: the process is gone
+        """
+        self.conn.send(request)
+        while not self.conn.poll(0.05):
+            if not self.running:
+                return None
+            if not self.process.is_alive():
+                raise EOFError
+        return self.conn.recv()
+
+    def _run(self):
+        seen = None
+        next_at = 0.0
+        try:
+            while True:
+                self.wake.wait()
+                # at most one solve per SOLVER_PERIOD, then on the newest measurement
+                time.sleep(max(0.0, next_at - time.monotonic()))
+                with self.lock:
+                    self.wake.clear()
+                    job, self.job = self.job, None
+                    pending, self.pending = self.pending, None
+                if not self.running:
+                    return
+                if job is None:
+                    continue
+                generation, measured, q_c, w_c, q_d, h = job
+                next_at = time.monotonic() + SOLVER_PERIOD
+                reply = self._exchange(("solve", pending, generation != seen, q_c, w_c, q_d, h))
+                seen = generation
+                if reply is None:
+                    return
+                with self.lock:
+                    if generation != self.generation:
+                        continue
+                    if reply[0] == "ok":  # not converged: the last good torque, SOLVER_TIMEOUT stops a lasting failure
+                        self.result = (reply[1], measured)
+                    elif reply[0] == "error":
+                        self.error = reply[1]
+        except (EOFError, BrokenPipeError, OSError):
+            with self.lock:
+                self.failure = "solver process stopped"
+        finally:
+            self._end_process()
 
 
 class RWControlNode:
@@ -90,6 +327,9 @@ class RWControlNode:
         self.config_lock = threading.Lock()
         self.prepared = {}
         self.controller_weights = {kind: (*LQR_WEIGHTS[:6], *([LQR_WEIGHTS[6]] * 4)) for kind in (LQR, MPC, EXMPC)}
+        self.exmpc_choice = rw_control_pb2.EXMPC_AUTO
+        self.nonlinear_settings = {SDRE: default_sdre(), NMPC: default_nmpc()}
+        self.mpc_limits = rw_control_pb2.MPCLimits(u_min=[-MAX_TORQUE_NM] * 4, u_max=[MAX_TORQUE_NM] * 4)
 
         self.lock = threading.Lock()
         self.state = STOP
@@ -135,7 +375,10 @@ class RWControlNode:
         with self.lock:
             if self.state != STOP:
                 self._stop("node closed")
-            self.prepared.clear()
+            solvers = [p for p in self.prepared.values() if isinstance(p, NonlinearSolver)]
+            self._clear_prepared()
+        for solver in solvers:
+            solver.thread.join(timeout=3.0)
         self.running = False
         for stream in list(self.streams.values()):
             stream.cancel()
@@ -165,8 +408,12 @@ class RWControlNode:
             if state != MANUAL:
                 if sum(self.failed) > 1:
                     raise GoalRefused("attitude control needs at least three working wheels")
-                if controller in (MPC, EXMPC) and controller not in self.prepared:
+                if controller in (SDRE, NMPC) and any(self.failed):
+                    raise GoalRefused("SDRE and NMPC need all four wheels; clear Wheel Fail first")
+                if controller in (MPC, EXMPC, SDRE, NMPC) and controller not in self.prepared:
                     raise GoalRefused("Apply this controller's weights before starting (again after Wheel Fail changes)")
+                if controller in (SDRE, NMPC):
+                    self.prepared[controller].reset()
             self.goal += 1
             self.state, self.q_d = state, q_d
             self.controller = PD if state == MANUAL else controller
@@ -229,7 +476,7 @@ class RWControlNode:
             weights (tuple): q_att x, y, z, q_rate x, y, z, r
 
         Returns:
-            np.ndarray: the 4x6 LQR gain of the 200 Hz model
+            np.ndarray: the 4x6 LQR gain of the 50 Hz model
 
         Raises:
             ValueError: the Riccati equation has no solution
@@ -243,7 +490,16 @@ class RWControlNode:
             raise ValueError(f"no LQR gain for {weights}")
         return np.asarray(gain, float)
 
-    def set_controller_weights(self, kind, weights):
+    def set_controller_weights(self, kind, weights, exmpc_choice=rw_control_pb2.EXMPC_AUTO):
+        """New LQR, MPC or exMPC weights, used from the next goal with that controller
+
+        Args:
+            exmpc_choice: exMPC only, rw_control_pb2.ExmpcChoice
+
+        Raises:
+            ValueError: no formulation for these weights, or EXMPC_SAVED_N3
+                without a saved solution for them; the old one stays
+        """
         if kind == LQR:
             self.set_lqr_weights(weights)
             return
@@ -255,14 +511,81 @@ class RWControlNode:
             q, r = np.diag(weights[:6]), np.diag(weights[6:])
             try:
                 if kind == MPC:
-                    candidate.MPC_formulation(q, r, N=10)
-                else:
+                    candidate.MPC_formulation(q, r, N=10, u_max=list(self.mpc_limits.u_max),
+                                              u_min=list(self.mpc_limits.u_min))
+                elif exmpc_choice == rw_control_pb2.EXMPC_EXACT_N1:
                     candidate.exMPC_formulation(q, r, N=1)
+                    print("exMPC: N=1 as chosen", flush=True)
+                else:
+                    try:  # a PWA saved by tools/build_exmpc.py, never solved here (Julia, minutes)
+                        candidate.exMPC_formulation(q, r, N=EXMPC_N, solve=False)
+                        print(f"exMPC: N={EXMPC_N} from {candidate.exmpc_file.name}", flush=True)
+                    except FileNotFoundError:
+                        if exmpc_choice == rw_control_pb2.EXMPC_SAVED_N3:
+                            candidate = None
+                        else:
+                            candidate.exMPC_formulation(q, r, N=1)
+                            print(f"exMPC: no saved N={EXMPC_N} solution for these weights, using N=1", flush=True)
             except Exception as error:
                 raise ValueError(f"controller formulation failed: {error}") from error
+            if candidate is None:
+                raise ValueError(f"no saved N={EXMPC_N} pdaqp solution for these weights; "
+                                 "solve one with tools/build_exmpc.py or choose Auto or N=1")
             with self.lock:
                 self.prepared[kind] = candidate
                 self.controller_weights[kind] = tuple(weights)
+                if kind == EXMPC:
+                    self.exmpc_choice = exmpc_choice
+
+    def set_mpc_limits(self, limits):
+        """New online MPC torque limits, kept across Apply and Wheel Fail changes.
+        A prepared MPC uses them from its next step
+
+        Args:
+            limits (rw_control_pb2.MPCLimits): checked by the caller
+        """
+        kept = rw_control_pb2.MPCLimits()
+        kept.CopyFrom(limits)
+        with self.config_lock, self.lock:  # the control step uses the QP under self.lock
+            if MPC in self.prepared:
+                self.prepared[MPC].MPC_set_input_limits(list(kept.u_max), list(kept.u_min))
+            self.mpc_limits = kept
+
+    def set_nonlinear_settings(self, kind, settings):
+        """New SDRE or NMPC settings. The first call starts the solver process
+        and tries one solve; later calls reach it before its next solve
+
+        Args:
+            kind: SDRE or NMPC
+            settings: rw_control_pb2.SDRESettings or NMPCSettings, checked by the caller
+
+        Raises:
+            ValueError: the solver cannot run, the old settings stay
+        """
+        kept = type(settings)()
+        kept.CopyFrom(settings)
+        with self.config_lock:
+            if any(self.failed):
+                raise ValueError("SDRE and NMPC need all four wheels; clear Wheel Fail first")
+            solver = self.prepared.get(kind)
+            if solver is None or not solver.alive:
+                fresh = NonlinearSolver(kind, kept)  # takes seconds, no lock: the running goal goes on
+                with self.lock:
+                    if solver is not None:
+                        solver.close()
+                    self.prepared[kind] = fresh
+                    self.nonlinear_settings[kind] = kept
+            else:
+                with self.lock:
+                    self.nonlinear_settings[kind] = kept
+                solver.configure(kept)
+
+    def _clear_prepared(self):
+        """Caller holds self.lock"""
+        for prepared in self.prepared.values():
+            if isinstance(prepared, NonlinearSolver):
+                prepared.close()
+        self.prepared.clear()
 
     def set_failures(self, failed):
         with self.config_lock:
@@ -278,14 +601,30 @@ class RWControlNode:
                 if self.state != STOP:
                     self._stop("Wheel Fail changed; controller stopped")
                 self.failed, self.control, self.lqr_gain = tuple(failed), candidate, gain
-                self.prepared.clear()
+                self._clear_prepared()
+
+    def _weights_message(self, kind):
+        """The weights in use; for exMPC also its horizon and saved solution. Caller holds self.lock"""
+        values = self.controller_weights[kind]
+        message = rw_control_pb2.ControllerWeights(controller=kind, q=values[:6], r=values[6:])
+        if kind == EXMPC:
+            message.exmpc_choice = self.exmpc_choice
+        prepared = self.prepared.get(kind) if kind == EXMPC else None
+        if prepared is not None:
+            message.exmpc_horizon = prepared.exmpc_horizon
+            message.exmpc_solution = prepared.exmpc_file.name if prepared.exmpc_file else ""
+        return message
+
+    def controller_weights_message(self, kind):
+        with self.lock:
+            return self._weights_message(kind)
 
     def settings(self):
         with self.lock:
-            return rw_control_pb2.RWSettings(gains=self.pd_gains, failed=self.failed, weights=[
-                rw_control_pb2.ControllerWeights(controller=kind, q=values[:6], r=values[6:])
-                for kind, values in self.controller_weights.items()
-            ])
+            return rw_control_pb2.RWSettings(
+                gains=self.pd_gains, failed=self.failed,
+                weights=[self._weights_message(kind) for kind in self.controller_weights],
+                sdre=self.nonlinear_settings[SDRE], nmpc=self.nonlinear_settings[NMPC], mpc_limits=self.mpc_limits)
 
     def _stop(self, reason):
         """Goes to Stop and sends 0 Nm to the 4 wheels once. Caller holds self.lock
@@ -369,6 +708,8 @@ class RWControlNode:
                 control = self.prepared[self.controller]
                 step = control.MPC_controller if self.controller == MPC else control.exMPC_controller
                 u = np.asarray(step(q_c, w_c, self.q_d, [0.0] * 3), float)
+            elif self.controller in (SDRE, NMPC):
+                u = self._nonlinear_torque(q_c, w_c)
             else:
                 u = np.asarray(self.control.PD_controller(q_c, w_c, self.q_d, [0.0, 0.0, 0.0]), float)
             # scale all 4 by the same factor, so the body torque keeps its direction
@@ -390,6 +731,34 @@ class RWControlNode:
         self.torque_axis = -self.control._map_matrix @ u  # the body gets the opposite of the wheels
         if self.state != MANUAL:  # Manual has no goal attitude to hold
             self._update_holding(q_c, w_c)
+
+    def _nonlinear_torque(self, q_c, w_c):
+        """Hands the newest state to the solver thread and takes its newest
+        torque. Caller holds self.lock
+
+        Returns:
+            np.ndarray: 4 wheel torques [Nm], 0 until the first solve of the goal
+
+        Raises:
+            ValueError: the solver failed or has no fresh torque, the step stops the goal
+        """
+        solver = self.prepared[self.controller]
+        motors = sorted(self.newest["rwtele"][0].motors, key=lambda m: m.motor_id)
+        if len(motors) != 4:
+            raise ValueError("SDRE/NMPC need telemetry of all 4 wheels")
+        h = solver.wheel_inertia * np.array([m.rpm for m in motors]) * 2 * math.pi / 60
+        solver.submit(q_c, list(w_c), self.q_d, h)
+        result, error, started = solver.latest()
+        now = time.monotonic()
+        if error:
+            raise ValueError(error)
+        if result is None:
+            if now - started > FIRST_SOLVE_TIMEOUT:
+                raise ValueError(f"no solver result in {FIRST_SOLVE_TIMEOUT} s")
+            return np.zeros(4)
+        if now - result[1] > SOLVER_TIMEOUT:
+            raise ValueError(f"no converged solver result for {SOLVER_TIMEOUT} s")
+        return result[0].copy()
 
     def _fault(self):
         """Checks the newest hardware messages. Caller holds self.lock
@@ -460,8 +829,9 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
     def Execute(self, request, context):
         """Server stream: runs one goal and streams its status until it ends"""
         q_d = manual_u = None
-        if request.controller not in (PD, LQR, MPC, EXMPC):
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"controller {request.controller}, expected RW_PD or RW_LQR")
+        if request.controller not in (PD, LQR, MPC, EXMPC, SDRE, NMPC):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                          f"controller {request.controller}, expected PD, LQR, MPC, exMPC, SDRE or NMPC")
         if request.state == HOVER:
             q_d = euler_to_quaternion(0.0, 0.0, 0.0)
         elif request.state == MANUAL:
@@ -522,10 +892,37 @@ class RWControlServicer(rw_control_pb2_grpc.RWControlServiceServicer):
         if (request.controller not in (LQR, MPC, EXMPC) or len(request.q) != 6 or len(request.r) != 4
                 or not all(math.isfinite(v) and v > 0 for v in values)):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "expected LQR/MPC/exMPC, six positive Q and four positive R")
+        if request.exmpc_choice not in rw_control_pb2.ExmpcChoice.values():
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "unknown exMPC choice")
         try:
-            self.node.set_controller_weights(request.controller, values)
+            self.node.set_controller_weights(request.controller, values, request.exmpc_choice)
         except ValueError as error:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
+        return self.node.controller_weights_message(request.controller)
+
+    def _set_nonlinear(self, kind, request, error, context):
+        if error:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, error)
+        try:
+            self.node.set_nonlinear_settings(kind, request)
+        except ValueError as failure:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(failure))
+        return request
+
+    def SetSDRESettings(self, request, context):
+        """Unary: SDRE weights and torque limit"""
+        return self._set_nonlinear(SDRE, request, sdre_error(request), context)
+
+    def SetNMPCSettings(self, request, context):
+        """Unary: NMPC weights and constraints"""
+        return self._set_nonlinear(NMPC, request, nmpc_error(request), context)
+
+    def SetMPCLimits(self, request, context):
+        """Unary: online MPC torque limits, from the next control step"""
+        error = mpc_limits_error(request)
+        if error:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, error)
+        self.node.set_mpc_limits(request)
         return request
 
     def SetWheelFailures(self, request, context):
