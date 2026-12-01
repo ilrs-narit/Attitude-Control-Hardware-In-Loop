@@ -6,7 +6,7 @@
 //! wheels are stopped.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
@@ -161,16 +161,26 @@ pub async fn rw_execute(
     rig: State<'_, Rig>,
     goal: GoalIn,
     on_event: Channel<GoalEvent<RwStatusOut>>,
+    pass_second: Option<u64>,
 ) -> Result<(), String> {
     let manual = goal.mode == Mode::Manual;
     let goal = RwGoal::try_from(goal)?;
-    let stream = rig
-        .rw()
-        .await?
-        .execute(goal)
-        .await
-        .map_err(status_text)?
-        .into_inner();
+    let mut rw = rig.rw().await?;
+    let execute = rw.execute(goal);
+    let response = if let Some(second) = pass_second {
+        let now = SystemTime::UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?;
+        if now.as_secs() != second {
+            return Err("THEOS-2 goal missed its UTC second".into());
+        }
+        // Bound the wait for acceptance; the accepted goal stream stays open.
+        let remaining = Duration::from_secs(second + 1) - now;
+        tokio::time::timeout(remaining, execute)
+            .await
+            .map_err(|_| "THEOS-2 goal was not confirmed in its UTC second")?
+    } else {
+        execute.await
+    };
+    let stream = response.map_err(status_text)?.into_inner();
     rig.follow_goal(Slot::Rw, stream, on_event, |s: &RwStatus| {
         (s.state, s.holding)
     });

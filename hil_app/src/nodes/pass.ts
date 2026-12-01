@@ -9,7 +9,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { $, fmt, num, rad, remember, say } from "../core/dom";
 import { live } from "../core/live";
-import { controller, rwGoal } from "./rw";
+import { isConnected } from "../link";
+import { controller, rwGoal, rwStop } from "./rw";
 
 /** deg, the scaled pass may not tilt the rig more; the node faults at 30 (rw_control.MAX_TILT) */
 const TILT_MAX_DEG = 25;
@@ -29,8 +30,10 @@ type Where = { elevation: number; range_km: number; lat: number; lon: number; al
 
 let timer = 0;
 let gen = 0; // +1 per start and stop: a goal that lands after its feed ended is late
-let inflight: Promise<unknown> | null = null;
+let inflight: Promise<void> | null = null;
+let stopAfterSend = false;
 let searching = false;
+let fetchAttemptAt = Number(remember("pass-tle-at")) || 0;
 
 const utc = (t: number) => `${new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ")}Z`;
 const hms = (s: number) =>
@@ -40,26 +43,29 @@ const where = (w: Where) =>
 
 /** The pasted TLE's two lines (a name line is skipped), null for the built-in one */
 export function tle(): [string, string] | null | undefined {
-  const lines = $<HTMLTextAreaElement>("pass-tle").value.split("\n").map((l) => l.trim()).filter((l) => /^[12] /.test(l));
+  const lines = $<HTMLTextAreaElement>("pass-tle").value.split("\n").map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return null;
-  return lines.length === 2 && lines[0][0] === "1" && lines[1][0] === "2" ? [lines[0], lines[1]] : undefined;
+  if (lines.length === 3 && !/^[12] /.test(lines[0])) lines.shift();
+  return lines.length === 2 && lines[0].startsWith("1 ") && lines[1].startsWith("2 ") ? [lines[0], lines[1]] : undefined;
 }
 
 /** Ends the feed; resolves once the goal it was sending, if any, is in */
-export function stopPass(why?: string): Promise<unknown> {
+export function stopPass(why?: string, stopLateGoal = false): Promise<void> | undefined {
   gen++;
+  if (inflight && stopLateGoal) stopAfterSend = true;
   if (timer) {
     clearInterval(timer);
     timer = 0;
     $("pass-fly").textContent = "Fly next pass";
     if (why) say(why);
   }
-  return inflight?.catch(() => {}) ?? Promise.resolve();
+  return inflight?.catch(() => {});
 }
 
 async function flyPass() {
   if (timer) return void stopPass("THEOS-2 pass cancelled; a running goal keeps its last angle");
-  if (searching) return;
+  if (searching || inflight || $<HTMLButtonElement>("set-failures").disabled) return;
+  if (!isConnected()) return say("THEOS-2 pass: connect to the rig first");
   const scale = num("pass-scale");
   if (!(scale > 0 && scale <= 1)) return say("THEOS-2 pass: scale must be above 0 and at most 1");
   // a Stop, another goal or the app going away during the fetch or search cancels it
@@ -69,12 +75,18 @@ async function flyPass() {
   let lines: ReturnType<typeof tle>;
   searching = true;
   try {
-    if ($<HTMLInputElement>("pass-auto").checked && Date.now() - Number(remember("pass-tle-at") ?? 0) > FETCH_EVERY_MS) {
+    if ($<HTMLInputElement>("pass-auto").checked && Date.now() - fetchAttemptAt >= FETCH_EVERY_MS) {
+      fetchAttemptAt = Date.now();
+      remember("pass-tle-at", String(fetchAttemptAt));
+      const input = $<HTMLTextAreaElement>("pass-tle");
+      const previous = input.value;
       say("THEOS-2 pass: fetching the TLE from CelesTrak…");
       try {
         const fresh = await invoke<[string, string]>("theos2_fetch_tle");
-        $<HTMLTextAreaElement>("pass-tle").value = fresh.join("\n");
-        remember("pass-tle-at", String(Date.now()));
+        if (input.value === previous) {
+          input.value = fresh.join("\n");
+          remember("pass-tle", input.value);
+        }
       } catch (e) {
         fetchNote = `${e}, using the TLE below · `;
       }
@@ -84,13 +96,14 @@ async function flyPass() {
     if (lines === undefined) return say("THEOS-2 pass: paste TLE line 1 and line 2, or leave it empty");
     remember("pass-tle", $<HTMLTextAreaElement>("pass-tle").value);
     say("THEOS-2 pass: looking for the next pass…");
-    pass = await invoke<Pass>("theos2_pass", { start: Math.floor(Date.now() / 1000), tle: lines });
+    pass = await invoke<Pass>("theos2_pass", { start: Math.floor(Date.now() / 1000), tle: lines, requireLeadIn: true });
   } catch (e) {
-    return say(`THEOS-2 pass: ${e}`);
+    if (my === gen) say(`THEOS-2 pass: ${e}`);
+    return;
   } finally {
     searching = false;
   }
-  if (my !== gen || document.hidden) return say("THEOS-2 pass cancelled");
+  if (my !== gen || document.hidden || !isConnected()) return say("THEOS-2 pass cancelled");
   const peak = scale * Math.max(...pass.samples.map((s) => Math.max(Math.abs(s.roll), Math.abs(s.pitch))));
   const age = (Date.now() / 1000 - pass.tle_epoch) / 86400;
   $("pass-summary").textContent = `${fetchNote}NORAD ${pass.norad_id}, TLE ${fmt(age, 1)} days old${age > TLE_OLD_DAYS ? " (paste a fresh one)" : ""} · ` +
@@ -99,39 +112,50 @@ async function flyPass() {
 
   const ctrl = controller();
   const first = pass.samples[0].t;
-  let last = 0; // the UTC second handled last
+  if (first * 1000 <= Date.now()) return say("THEOS-2 pass: the start time passed during the search; fly the next pass");
+  let next = first;
+  let lastWait = 0;
   let sent = false;
   const step = async () => {
     if (my !== gen || inflight) return; // ended, or the last send is still on its way
     const now = Math.floor(Date.now() / 1000);
-    if (now === last) return;
-    last = now;
-    if (now < first) {
+    if (next === first && now < first) {
+      if (now === lastWait) return;
+      lastWait = now;
       // waiting: the rig is left alone, the page shows where THEOS-2 is now
       const w = await invoke<Where>("theos2_where", { t: now, tle: lines }).catch(() => null);
-      if (my === gen) $("pass-now").textContent = `${utc(now)} · slew starts in ${hms(first - now)}${w ? ` · ${where(w)}` : ""}`;
+      if (my === gen && next === first && now === lastWait) $("pass-now").textContent = `${utc(now)} · lead-in starts in ${hms(first - now)}${w ? ` · ${where(w)}` : ""}`;
       return;
     }
-    const s = pass.samples[now - first];
-    if (!s) return void stopPass(sent ? "THEOS-2 pass done, the rig holds nadir" : "THEOS-2 pass: its time is over");
+    if (now === next - 1) return;
+    const s = pass.samples[next - first];
+    if (!s) return void stopPass("THEOS-2 pass done, the rig holds nadir");
+    if (now !== next) {
+      if (sent) await rwStop();
+      else stopPass();
+      return say("THEOS-2 pass cancelled: missed a UTC sample");
+    }
     if (sent && (!rwGoal.running || live.rw?.state === "STOP")) {
       return void stopPass(`THEOS-2 pass stopped: ${rwGoal.error || live.rw?.reason || "the RW goal ended"}`);
     }
     const [roll, pitch] = [s.roll * scale, s.pitch * scale];
-    inflight = rwGoal.start({ goal: { mode: "moveto", controller: ctrl, roll: rad(roll), pitch: rad(pitch), yaw: 0 } });
+    next++;
+    stopAfterSend = false;
+    inflight = rwGoal.start({ goal: { mode: "moveto", controller: ctrl, roll: rad(roll), pitch: rad(pitch), yaw: 0 }, passSecond: s.t })
+      .finally(async () => {
+        // Stop may arrive before the Execute that was already on its way.
+        if (stopAfterSend && isConnected()) await invoke("rw_stop").catch((e) => say(String(e)));
+      }).catch(async (e) => {
+        if (my !== gen) return;
+        await rwStop();
+        say(`THEOS-2 pass refused: ${e}`);
+      });
     try {
       await inflight;
-    } catch (e) {
-      if (my === gen) stopPass(`THEOS-2 pass refused: ${e}`);
-      return;
     } finally {
       inflight = null;
     }
-    if (my !== gen) {
-      // a Stop came while this goal was on its way and may have landed first
-      if (live.rwRequested === "STOP") invoke("rw_stop").catch(() => {});
-      return;
-    }
+    if (my !== gen) return;
     if (!sent) {
       sent = true;
       live.rwRequested = "MOVETO";

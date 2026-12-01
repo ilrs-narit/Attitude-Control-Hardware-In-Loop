@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const profile = await mkdtemp(join(tmpdir(), "hil-ui-test-"));
-const chrome = spawn(process.env.CHROME_BIN || "/opt/google/chrome/chrome", ["--headless", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"]);
+const chrome = spawn(process.env.CHROME_BIN || "/opt/google/chrome/chrome", ["--headless", "--no-sandbox", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"]);
 let ws;
 try {
   const endpoint = await new Promise((resolve, reject) => {
@@ -51,6 +51,8 @@ try {
   await call("Page.addScriptToEvaluateOnNewDocument", { source: `
     window.__test = { calls: [], channels: {}, seq: 1, failed: [false,false,false,false], holdMass: false };
     const t = window.__test;
+    const realNow = Date.now;
+    Date.now = () => t.now ?? realNow();
     t.weights = ['lqr','mpc','exmpc'].map(controller => ({controller, q:[100,100,100,10,10,10],r:[100,100,100,100]}));
     t.rw = {seq:1,state:'STOP',holding:false,reason:'',goal:0,controller:'PD',torque:[0,0,0],wheel_torques:[0,0,0,0],failed:t.failed,measured_torque:[0,0,0]};
     t.amb = {seq:1,state:'STOP',reason:'',goal:0,cycle:0,tracking:true,roll_est:0,pitch_est:0,targets:[],centering:false,zeroing:false,homing:false,busy:[],controller:'MPC',mode:'xy',com_est:[0,0,-.005],com_identified:false,com_nominal:[0,0,-.005],z_batch_s:0,z_samples:0,z_rank:0,z_condition:0,z_tilt_span:[],z_note:'',z_result:'',z_batch_target_s:0,z_period_s:0,z_kr:[]};
@@ -73,6 +75,7 @@ try {
         t.calls.push({command, args: JSON.parse(JSON.stringify(args))});
         if (command === 'has_token') return false;
         if (command === 'connect') return {kind:'connected'};
+        if (command === 'disconnect') { t.rw.state='STOP'; t.rwGoal=null; t.emit(); return; }
         if (command === 'link_state') return {hardware:true,rw:true,amb:true};
         if (command.startsWith('watch_')) { t.channels[command] = args.onData; return new Promise(() => {}); }
         if (command === 'rw_settings') return {gains:{wn:[.5,.5,.5],zeta:[1,1,1]},weights:t.weights,failed:t.failed};
@@ -82,9 +85,25 @@ try {
         if (command === 'record_status') return {recording:true,path:'/tmp/hil_test.csv',rows:12,error:''};
         if (command === 'record_stop') return {recording:false,path:'/tmp/hil_test.csv',rows:12,error:''};
         if (command === 'set_pd_gains') return args.gains;
-        if (command === 'rw_execute') { t.rwGoal=args.onEvent; t.rw.state = args.goal.mode.toUpperCase(); t.rw.controller = args.goal.controller.toUpperCase(); t.emit(); return; }
+        if (command === 'rw_execute') {
+          const accept = () => { t.rwGoal=args.onEvent; t.rw.state = args.goal.mode.toUpperCase(); t.rw.controller = args.goal.controller.toUpperCase(); t.emit(); };
+          if (t.refusePassGoal && args.passSecond !== undefined) throw 'MoveTo was not confirmed';
+          if (t.holdPassGoal && args.passSecond !== undefined) return new Promise(resolve => t.releasePassGoal = () => { accept(); resolve(); });
+          return accept();
+        }
+        if (command === 'theos2_track') {
+          if (![args.start, args.end, args.step].every(Number.isInteger)) throw 'Track needs integer seconds';
+          return Array.from({length: 1 + Math.floor((args.end - args.start) / args.step)}, (_, i) => ({elevation:15,range_km:800,lat:args.tle ? 22 : 11,lon:101+i/10,alt_km:630}));
+        }
+        if (command === 'theos2_pass' && args.requireLeadIn === false) {
+          if (t.orbitPassFails) throw 'No qualifying pass';
+          const aos = args.start + (args.tle ? 120 : 300);
+          const pass = {aos,los:aos+60,tle_epoch:aos-86400};
+          if (t.holdOrbitPass && args.tle) return new Promise(resolve => t.releaseOrbitPass = () => resolve(pass));
+          return pass;
+        }
         if (command === 'theos2_pass' && t.holdPass) return new Promise(resolve => t.releasePass=resolve);
-        if (command === 'theos2_pass') { const t0 = Math.floor(Date.now()/1000) + (t.passIn || 0); return {aos:t0+1,los:t0+2,tle_epoch:t0-86400,norad_id:58016,samples:[0,28,20,10,0,0].map((roll,i)=>({t:t0+i,mode:roll?'track':'nadir',roll,pitch:-roll/2,off_nadir:roll,elevation:50,range_km:800,lat:13,lon:101,alt_km:630}))}; }
+        if (command === 'theos2_pass') { const t0 = Math.floor(Date.now()/1000) + (t.passIn ?? 2); return {aos:t0+1,los:t0+2,tle_epoch:t0-86400,norad_id:58016,samples:[0,28,20,10,0,0].map((roll,i)=>({t:t0+i,mode:roll?'track':'nadir',roll,pitch:-roll/2,off_nadir:roll,elevation:50,range_km:800,lat:13,lon:101,alt_km:630}))}; }
         if (command === 'theos2_fetch_tle') { if (t.fetchFails) throw 'CelesTrak did not answer in 10 s'; return ['1 58016U 23155A   26307.97273824  .00000416  00000-0  59540-4 0  9994','2 58016  97.9066  16.9530 0001280  99.7167 260.4190 14.81633102166120']; }
         if (command === 'theos2_where') return {elevation:-40,range_km:9000,lat:-50,lon:20,alt_km:630};
         if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
@@ -108,6 +127,13 @@ try {
   const radio = (name, value) => evaluate(`document.querySelector('input[name="${name}"][value="${value}"]').click()`);
   const pause = () => new Promise(resolve => setTimeout(resolve, 160));
   const calls = command => evaluate(`__test.calls.filter(c=>c.command===${JSON.stringify(command)})`);
+  const waitFor = async condition => {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      if (await evaluate(condition)) return;
+      await pause();
+    }
+    assert.fail(`UI did not satisfy ${condition}`);
+  };
   await click("connect"); await pause();
   await click("nav-fly");
   assert.equal(await evaluate("document.querySelectorAll('#pd-sliders input[type=range]').length"), 6);
@@ -164,38 +190,93 @@ try {
   assert.equal((await calls("rw_execute")).at(-1).args.goal.controller, "nmpc");
   await radio("rw-state", "STOP"); await pause();
   await radio("rw-ctrl", "pd");
-  // THEOS-2 pass: a peak past 25° never starts; nothing moves before its UTC second;
-  // then MoveTo each second, scaled; RW Stop ends the feed for good
+  // THEOS-2 pass timing and fetch throttling use a controlled UTC clock.
   const moves = async () => (await calls("rw_execute")).length;
+  const tick = seconds => evaluate(`__test.now += ${seconds} * 1000`);
+  const armed = "document.getElementById('pass-fly').textContent === 'Cancel pass'";
+  const leadIn = "document.getElementById('pass-now').textContent.includes('lead-in starts in')";
   let sent = await moves();
-  await evaluate("__test.fetchFails=true"); await fill("pass-scale", 1); await click("pass-fly"); await pause();
+  await evaluate("__test.now = Math.floor(Date.now()/1000)*1000; __test.fetchFails=true");
+  await fill("pass-scale", 1); await click("pass-fly"); await pause();
   assert.equal(await moves(), sent, "a 28° peak must not start");
   assert.match(await evaluate("document.getElementById('pass-summary').textContent"), /^CelesTrak did not answer in 10 s, using the TLE below · NORAD 58016/);
   await evaluate("__test.fetchFails=false"); await click("pass-fly"); await pause();
-  assert.match(await evaluate("document.getElementById('pass-tle').value"), /^1 58016U.*\n2 58016 /);
+  assert.equal((await calls("theos2_fetch_tle")).length, 1, "a failed fetch still starts the cooldown");
+  await tick(7200); await click("pass-fly"); await pause();
+  const goodTle = await evaluate("document.getElementById('pass-tle').value");
+  assert.match(goodTle, /^1 58016U.*\n2 58016 /);
   const fetches = (await calls("theos2_fetch_tle")).length;
   assert.equal(fetches, 2);
   await fill("pass-scale", 0.5);
-  await evaluate("__test.passIn=30"); await click("pass-fly");
-  await new Promise(resolve => setTimeout(resolve, 1200));
-  assert.equal(await moves(), sent, "a pass 30 s away must not move the rig yet");
-  assert.match(await evaluate("document.getElementById('pass-now').textContent"), /slew starts in 0:00:[23]\d · THEOS-2 -50\.00°/);
-  await click("pass-fly"); await evaluate("__test.passIn=0");
-  await click("pass-fly"); await pause();
-  assert.equal(await moves(), sent + 1);
-  assert.deepEqual((await calls("rw_execute")).at(-1).args.goal, {mode:"moveto",controller:"pd",roll:0,pitch:0,yaw:0});
-  await new Promise(resolve => setTimeout(resolve, 1100));
-  assert.ok((await calls("rw_execute")).some(c => Math.abs(c.args.goal.roll - 14 * Math.PI / 180) < 1e-9 && Math.abs(c.args.goal.pitch + 7 * Math.PI / 180) < 1e-9),
-    "the second second's goal, scaled");
-  await click("rw-stop"); sent = await moves();
-  await new Promise(resolve => setTimeout(resolve, 1200));
+  const searches = (await calls("theos2_pass")).length;
+  await fill("pass-tle", "not a TLE"); await click("pass-fly");
+  assert.equal((await calls("theos2_pass")).length, searches, "malformed input must not use the built-in orbit");
+  await fill("pass-tle", goodTle);
+  await evaluate("__test.passIn=-1"); await click("pass-fly");
+  await waitFor("document.getElementById('message').textContent.includes('start time passed')");
+  assert.equal(await moves(), sent, "an expired lead-in must not start mid-pass");
+  assert.equal((await calls("theos2_pass")).at(-1).args.requireLeadIn, true);
+
+  await evaluate("__test.passIn=2"); await click("pass-fly"); await waitFor(armed); await waitFor(leadIn);
+  assert.equal(await moves(), sent, "the armed pass must wait for its first UTC second");
+  await tick(2); await waitFor(`__test.calls.filter(c=>c.command==='rw_execute').length === ${sent + 1}`);
+  const firstMove = (await calls("rw_execute")).at(-1).args;
+  assert.equal(firstMove.passSecond, await evaluate("Date.now()/1000"));
+  assert.deepEqual(firstMove.goal, {mode:"moveto",controller:"pd",roll:0,pitch:0,yaw:0});
+  await tick(1); await waitFor(`__test.calls.filter(c=>c.command==='rw_execute').length === ${sent + 2}`);
+  const scaled = (await calls("rw_execute")).at(-1).args.goal;
+  assert.ok(Math.abs(scaled.roll - 14 * Math.PI / 180) < 1e-9 && Math.abs(scaled.pitch + 7 * Math.PI / 180) < 1e-9);
+  await click("rw-stop"); sent = await moves(); await tick(1); await pause();
   assert.equal(await moves(), sent, "RW Stop must end the pass feed");
+
+  await click("pass-fly"); await waitFor(armed); await click("disconnect"); await waitFor(`!(${armed})`);
+  await click("pass-fly"); assert.match(await evaluate("document.getElementById('message').textContent"), /connect to the rig first/);
+  await click("connect"); await waitFor("document.getElementById('link-dot').classList.contains('ok')");
+  await tick(2); await pause(); await pause();
+  assert.equal(await moves(), sent, "reconnecting must not resume an armed pass");
+  await click("pass-fly"); await waitFor(armed);
+  await fill("host", "replacement-rig"); await click("connect"); await waitFor(`!(${armed})`);
+  await tick(2); await pause(); await pause();
+  assert.equal(await moves(), sent, "replacing the link must not resume an armed pass");
+
+  await click("pass-fly"); await waitFor(armed); await tick(3);
+  await waitFor("document.getElementById('message').textContent.includes('missed a UTC sample')");
+  assert.equal(await moves(), sent, "a missed first sample must not start mid-pass");
+
+  await evaluate("__test.refusePassGoal=true"); await click("pass-fly"); await waitFor(armed);
+  const stopsBeforeRefusal = (await calls("rw_stop")).length;
+  await tick(2); await waitFor("document.getElementById('message').textContent.includes('pass refused')");
+  assert.equal((await calls("rw_stop")).length, stopsBeforeRefusal + 1, "an unconfirmed sample must stop RW");
+  await evaluate("__test.refusePassGoal=false");
+
+  await evaluate("__test.holdPassGoal=true"); await click("pass-fly"); await waitFor(armed);
+  await tick(2); await waitFor("typeof __test.releasePassGoal === 'function'");
+  const failures = (await calls("set_wheel_failures")).length;
+  await click("set-failures"); await pause();
+  assert.equal((await calls("set_wheel_failures")).length, failures, "Wheel Fail must follow the pending MoveTo");
+  await evaluate("__test.holdPassGoal=false; __test.releasePassGoal()");
+  await waitFor("document.getElementById('message').textContent.includes('Wheel Fail confirmed')");
+  assert.equal(await evaluate("__test.rw.state"), "STOP");
+
+  await evaluate("__test.holdPassGoal=true; delete __test.releasePassGoal");
+  await click("pass-fly"); await waitFor(armed); await tick(2);
+  await waitFor("typeof __test.releasePassGoal === 'function'");
+  const switches = async () => (await evaluate("__test.calls.map(c=>c.command)")).filter(cmd => cmd === "connect" || cmd === "disconnect");
+  const beforeSwitch = (await switches()).length;
+  await click("connect"); await waitFor(`!(${armed})`);
+  assert.deepEqual((await switches()).slice(beforeSwitch), ["disconnect"], "close the old link before draining");
+  await evaluate("__test.holdPassGoal=false; __test.releasePassGoal()");
+  await waitFor("document.getElementById('link-dot').classList.contains('ok') && __test.rw.state === 'STOP'");
+  assert.deepEqual((await switches()).slice(beforeSwitch), ["disconnect", "disconnect", "connect"]);
+  sent = await moves();
+
   await evaluate("__test.holdPass=true"); await click("pass-fly"); await pause();
   await click("stop"); await pause();
-  await evaluate("__test.holdPass=false; const t0=Math.floor(Date.now()/1000); __test.releasePass({aos:t0,los:t0,tle_epoch:t0,norad_id:58016,samples:[{t:t0,mode:'track',roll:10,pitch:0},{t:t0+1,mode:'track',roll:10,pitch:0}]})");
-  await new Promise(resolve => setTimeout(resolve, 1200));
+  await evaluate("__test.holdPass=false; const t0=Math.floor(Date.now()/1000)+2; __test.releasePass({aos:t0,los:t0,tle_epoch:t0,norad_id:58016,samples:[{t:t0,mode:'nadir',roll:0,pitch:0}]})");
+  await tick(2); await pause();
   assert.equal(await moves(), sent, "STOP ALL during the pass search must cancel it");
   assert.equal((await calls("theos2_fetch_tle")).length, fetches, "CelesTrak at most every 2 h");
+  await evaluate("delete __test.now");
   assert.equal(await evaluate("document.getElementById('amb-z-settings').disabled"), true);
   await radio("amb-mode", "z");
   assert.equal(await evaluate("document.getElementById('amb-weights').disabled"), true);
@@ -344,16 +425,37 @@ try {
   assert.equal(await evaluate("document.getElementById('amb-lqi-r-1').value"), "5000");
   assert.equal(await evaluate("document.getElementById('amb-q-1').value"), "123");
   assert.match(await evaluate("document.getElementById('amb-lqi-saved').textContent"), /invalid/);
-  // the Orbit tab draws (or says it has no 3D) without errors, and stops drawing when left
-  await click("nav-orbit"); await new Promise(resolve => setTimeout(resolve, 1500));
-  assert.notEqual(await evaluate("document.getElementById('globe-time').textContent"), "");
+  // Exercise the WebGL view and verify that each result belongs to the current TLE.
+  const orbitLookups = async () => (await calls("theos2_pass")).filter(c => c.args.requireLeadIn === false);
+  await fill("pass-tle", ""); await click("nav-orbit");
+  await waitFor("document.getElementById('globe-pass').textContent.includes('AOS')");
+  await waitFor("document.getElementById('globe-where').textContent.startsWith('11.00°N')");
+  const track = (await calls("theos2_track")).find(c => c.args.step === 20).args;
+  assert.ok(Number.isInteger(track.start) && Number.isInteger(track.end));
+  assert.ok(track.end - track.start > 8000, "the line covers half an orbit back and one ahead");
+
+  await evaluate("__test.holdOrbitPass=true"); await fill("pass-tle", goodTle);
+  await waitFor("typeof __test.releaseOrbitPass === 'function'");
+  await waitFor("document.getElementById('globe-where').textContent.startsWith('22.00°N')");
+  assert.equal(await evaluate("document.getElementById('globe-pass').textContent"), "Next pass: —");
+  await evaluate("__test.orbitPassFails=true"); await fill("pass-tle", "");
+  await waitFor("document.getElementById('globe-pass').textContent.includes('No qualifying pass')");
+  const lookups = (await orbitLookups()).length;
+  await evaluate("__test.releaseOrbitPass()"); await pause(); await pause();
+  assert.equal(await evaluate("document.getElementById('globe-pass').textContent"), "Next pass: No qualifying pass");
+  assert.equal((await orbitLookups()).length, lookups, "a failed search must wait before retrying");
+
+  await fill("pass-tle", "not a TLE");
+  await waitFor("document.getElementById('globe-tle').textContent.startsWith('Invalid TLE')");
+  assert.equal(await evaluate("document.getElementById('globe-where').textContent"), "—");
+  assert.equal((await orbitLookups()).length, lookups, "invalid input must not use the built-in orbit");
   await click("nav-fly"); await pause();
   if (process.env.HIL_UI_SCREENSHOT) {
     const {data} = await call("Page.captureScreenshot", {format:"png"});
     await writeFile(process.env.HIL_UI_SCREENSHOT, Buffer.from(data,"base64"));
   }
   assert.deepEqual(errors, []);
-  console.log("PASS: selectors and feedback, Q/R and LQI validation, independent saved weights across reload, storage failure recovery, xy/z, manual bounds and late-stop, telemetry, layout");
+  console.log("PASS: selectors and feedback, Q/R and LQI validation, saved weights, storage recovery, xy/z, manual bounds and late-stop, telemetry, layout, THEOS-2 pass, TLE and Orbit");
 } finally {
   ws?.close(); chrome.kill("SIGTERM");
   await new Promise(resolve => chrome.once("exit", resolve));

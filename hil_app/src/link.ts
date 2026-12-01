@@ -70,23 +70,41 @@ function showTokenSaved(saved: boolean) {
   $<HTMLInputElement>("token").placeholder = saved ? "saved, type a new one to change it" : "";
 }
 
-export function setupLink(onConnected: () => void, onDisconnected: () => void) {
+export function setupLink(onConnected: () => void, onDisconnected: () => Promise<void> | undefined) {
   const saved = remember("host");
   if (saved) $<HTMLInputElement>("host").value = saved;
-  $("connect").onclick = () => connect(null, onConnected);
-  $("trust-connect").onclick = () => connect($("fingerprint").textContent, onConnected);
+  let changing = false;
+  async function changeLink(open?: () => Promise<void>) {
+    if (changing) return;
+    changing = true;
+    connected = false;
+    const late = onDisconnected();
+    try {
+      if (late) {
+        // Drop the old link now and clear any goal stream registered by a late Execute.
+        await invoke("disconnect");
+        await late;
+      }
+      if (!open || late) await invoke("disconnect");
+      if (open) await open();
+      else {
+        showLink("not connected", false);
+        showNodes({ hardware: false, rw: false, amb: false });
+      }
+    } catch (e) {
+      say(String(e));
+    } finally {
+      changing = false;
+    }
+  }
+  $("connect").onclick = () => changeLink(() => connect(null, onConnected));
+  $("trust-connect").onclick = () => changeLink(() => connect($("fingerprint").textContent, onConnected));
   $("forget").onclick = async () => {
     const host = $<HTMLInputElement>("host").value.trim();
     await invoke("forget_rig", { host }).catch((e) => say(String(e)));
     say(`forgot the certificate of ${host}: the next connect asks again`);
   };
-  $("disconnect").onclick = async () => {
-    connected = false;
-    onDisconnected();
-    await invoke("disconnect");
-    showLink("not connected", false);
-    showNodes({ hardware: false, rw: false, amb: false });
-  };
+  $("disconnect").onclick = () => changeLink();
   invoke<boolean>("has_token").then(showTokenSaved);
   poll();
 }

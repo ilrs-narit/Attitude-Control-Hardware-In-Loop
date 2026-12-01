@@ -27,7 +27,8 @@ const MIN_EL_DEG = 50; // aocs.rs MIN_ELEVATION_DEG
 const ALT_KM = 630; // for the ground circles only
 const PERIOD_S = 5831;
 const TRACK_STEP_S = 20;
-const TRACK_EVERY_S = 60;
+const PAST_STEPS = Math.round(PERIOD_S / 2 / TRACK_STEP_S);
+const REFRESH_MS = 60_000;
 const D = Math.PI / 180;
 
 type Where = { elevation: number; range_km: number; lat: number; lon: number; alt_km: number };
@@ -147,12 +148,18 @@ type Scene = {
 let s: Scene | null = null;
 let shown = false;
 let frame = 0;
-// THEOS-2 at the current second and the next, for the smooth motion
-let now: [Where, Where] | null = null;
-let nowT = 0;
-let trackT = 0;
-let pass: Pass | null = null;
-let passing = false;
+type OrbitData = {
+  input: string;
+  tle: ReturnType<typeof tle>;
+  position?: { t: number; points: Where[] };
+  positionError?: string;
+  positionRequested?: number;
+  trackRetryAt: number;
+  passRetryAt: number;
+  pass?: Pass;
+  passError?: string;
+};
+let orbit: OrbitData | undefined;
 let lastSat: THREE.Vector3 | null = null;
 let snap = true; // Follow turned on: put the camera over THEOS-2 first
 
@@ -230,32 +237,56 @@ function build(): Scene {
   return { renderer, camera, controls, scene, sun, sat, past, ahead, ground, sight };
 }
 
-/** The TLE of the Fly tab's pass card: pasted, fetched, or the built-in one */
-const currentTle = () => tle() ?? null;
-
-async function refresh(ms: number) {
-  const t = Math.floor(ms / 1000);
-  if (t !== nowT) {
-    nowT = t;
-    const two = await invoke<Where[]>("theos2_track", { start: t, end: t + 1, step: 1, tle: currentTle() }).catch(() => null);
-    if (two && t === nowT) now = [two[0], two[1]];
+function refresh(scene: Scene, t: number): OrbitData {
+  const input = $<HTMLTextAreaElement>("pass-tle").value.trim();
+  const lines = [scene.past, scene.ahead, scene.ground];
+  if (!orbit || input !== orbit.input) {
+    orbit = { input, tle: tle(), trackRetryAt: 0, passRetryAt: 0 };
+    for (const line of lines) line.visible = false;
+    snap = true;
   }
-  if (t - trackT >= TRACK_EVERY_S && s) {
-    trackT = t;
-    const track = await invoke<Where[]>("theos2_track",
-      { start: t - PERIOD_S / 2, end: t + PERIOD_S, step: TRACK_STEP_S, tle: currentTle() }).catch(() => null);
-    if (track) {
-      const split = Math.floor(PERIOD_S / 2 / TRACK_STEP_S);
-      s.past.geometry.setFromPoints(track.slice(0, split + 1).map(place));
-      s.ahead.geometry.setFromPoints(track.slice(split).map(place));
-      s.ground.geometry.setFromPoints(track.slice(split).map((w) => at(w.lat, w.lon, 1.002)));
-    }
+  const data = orbit;
+  if (data.tle === undefined) return data;
+  const elapsed = performance.now();
+  if (data.positionRequested !== t) {
+    data.positionRequested = t;
+    void invoke<Where[]>("theos2_track", { start: t, end: t + 1, step: 1, tle: data.tle }).then((points) => {
+      if (data.positionRequested !== t) return;
+      data.position = { t, points };
+      data.positionError = undefined;
+    }).catch((e) => {
+      if (data.positionRequested !== t) return;
+      data.position = undefined;
+      data.positionError = String(e);
+    });
   }
-  if ((!pass || t > pass.los) && !passing) {
-    passing = true;
-    pass = await invoke<Pass>("theos2_pass", { start: t, tle: currentTle() }).catch(() => null);
-    passing = false;
+  if (elapsed >= data.trackRetryAt) {
+    data.trackRetryAt = elapsed + REFRESH_MS;
+    void invoke<Where[]>("theos2_track", {
+      start: t - PAST_STEPS * TRACK_STEP_S, end: t + PERIOD_S, step: TRACK_STEP_S, tle: data.tle,
+    }).then((track) => {
+      if (orbit !== data) return;
+      const ahead = track.slice(PAST_STEPS);
+      scene.past.geometry.setFromPoints(track.slice(0, PAST_STEPS + 1).map(place));
+      scene.ahead.geometry.setFromPoints(ahead.map(place));
+      scene.ground.geometry.setFromPoints(ahead.map((w) => at(w.lat, w.lon, 1.002)));
+      for (const line of lines) line.visible = true;
+    }).catch(() => {
+      if (orbit === data) for (const line of lines) line.visible = false;
+    });
   }
+  if ((!data.pass || t > data.pass.los) && elapsed >= data.passRetryAt) {
+    data.passRetryAt = Infinity;
+    void invoke<Pass>("theos2_pass", { start: t, tle: data.tle, requireLeadIn: false }).then((pass) => {
+      data.pass = pass;
+      data.passError = undefined;
+      data.passRetryAt = 0;
+    }).catch((e) => {
+      data.passError = String(e);
+      data.passRetryAt = performance.now() + REFRESH_MS;
+    });
+  }
+  return data;
 }
 
 /** A point is hidden when the Earth is between it and the camera */
@@ -279,11 +310,19 @@ function draw() {
   if (!shown || !s) return;
   frame = requestAnimationFrame(draw);
   const ms = Date.now();
-  refresh(ms);
+  const t = Math.floor(ms / 1000);
+  const data = refresh(s, t);
+  const position = data.position && t >= data.position.t && t <= data.position.t + 1 ? data.position : undefined;
   s.sun.copy(sunDir(ms));
-  if (now) {
-    const f = ms / 1000 - nowT;
-    const p = place(now[0]).lerp(place(now[1]), Math.min(Math.max(f, 0), 1));
+  s.sat.visible = !!position;
+  s.sight.visible = false;
+  $("globe-sat").hidden = !position;
+  $("globe-time").textContent = utc(t);
+  const host = $("globe");
+  if (position) {
+    const [a, b] = position.points;
+    const f = Math.min(ms / 1000 - position.t, 1);
+    const p = place(a).lerp(place(b), f);
     if ($<HTMLInputElement>("globe-follow").checked) {
       if (snap) s.camera.position.copy(p.clone().normalize().multiplyScalar(s.camera.position.length()));
       // after the snap the camera turns with THEOS-2, the operator can still look round
@@ -292,25 +331,27 @@ function draw() {
     }
     lastSat = p;
     s.sat.position.copy(p);
-    const w = now[0];
+    const w = t === position.t ? a : b;
     const visible = w.elevation > 0;
     s.sight.visible = visible;
     if (visible) {
       s.sight.geometry.setFromPoints([at(GS.lat, GS.lon, 1.003), p]);
       (s.sight.material as THREE.LineBasicMaterial).color.set(w.elevation >= MIN_EL_DEG ? 0x22c55e : 0xe5e7eb);
     }
-    const host = $("globe");
     label("globe-sat", p, s.camera, host);
-    label("globe-gs", at(GS.lat, GS.lon, 1.003), s.camera, host);
-    $("globe-time").textContent = utc(Math.floor(ms / 1000));
     $("globe-where").textContent = `${fmt(Math.abs(w.lat), 2)}°${w.lat >= 0 ? "N" : "S"} ${fmt(Math.abs(w.lon), 2)}°${w.lon >= 0 ? "E" : "W"} · ${fmt(w.alt_km, 0)} km`;
     $("globe-look").textContent = `TT&C: el ${fmt(w.elevation, 1, true)}° · ${fmt(w.range_km, 0)} km${w.elevation >= MIN_EL_DEG ? " · in pass" : visible ? " · in view" : ""}`;
+  } else {
+    $("globe-where").textContent = "—";
+    $("globe-look").textContent = "TT&C: —";
   }
-  const t = Math.floor(ms / 1000);
-  $("globe-pass").textContent = !pass ? "Next pass: —"
+  label("globe-gs", at(GS.lat, GS.lon, 1.003), s.camera, host);
+  const pass = data.pass && t <= data.pass.los ? data.pass : undefined;
+  $("globe-pass").textContent = !pass ? `Next pass: ${data.passError ?? "—"}`
     : t < pass.aos ? `Next pass ≥${MIN_EL_DEG}°: AOS ${utc(pass.aos)}, in ${hms(pass.aos - t)}`
     : `Pass now, LOS in ${hms(pass.los - t)}`;
-  $("globe-tle").textContent = pass ? `TLE ${fmt((ms / 1000 - pass.tle_epoch) / 86400, 1)} days old` : "";
+  $("globe-tle").textContent = data.tle === undefined ? "Invalid TLE: paste lines 1 and 2"
+    : data.positionError ?? (pass ? `TLE ${fmt((ms / 1000 - pass.tle_epoch) / 86400, 1)} days old` : "");
   s.controls.update();
   s.renderer.render(s.scene, s.camera);
 }
@@ -328,7 +369,6 @@ export function showGlobe(on: boolean) {
       return;
     }
   }
-  trackT = 0; // the path may be old
   draw();
 }
 

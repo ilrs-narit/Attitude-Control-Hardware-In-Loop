@@ -144,14 +144,25 @@ struct Look {
     lla: V3,
 }
 
+fn tle_elements(line1: &str, line2: &str) -> Result<sgp4::Elements, String> {
+    let elements = sgp4::Elements::from_tle(None, line1.as_bytes(), line2.as_bytes())
+        .map_err(|e| format!("THEOS-2 TLE: {e}"))?;
+    if elements.norad_id != NORAD_ID {
+        return Err(format!(
+            "TLE of NORAD {}, expected THEOS-2 ({NORAD_ID})",
+            elements.norad_id
+        ));
+    }
+    Ok(elements)
+}
+
 impl Orbit {
     fn new(tle: &Tle) -> Result<Self, String> {
         let [line1, line2] = match tle {
             Some([a, b]) => [a.trim(), b.trim()],
             None => TLE,
         };
-        let elements = sgp4::Elements::from_tle(None, line1.as_bytes(), line2.as_bytes())
-            .map_err(|e| format!("THEOS-2 TLE: {e}"))?;
+        let elements = tle_elements(line1, line2)?;
         let constants =
             sgp4::Constants::from_elements(&elements).map_err(|e| format!("THEOS-2 TLE: {e}"))?;
         let (lat, lon) = (GS_LAT_DEG.to_radians(), GS_LON_DEG.to_radians());
@@ -199,15 +210,16 @@ impl Orbit {
 /// The first pass above MIN_ELEVATION_DEG that starts after `start` (unix
 /// s), from MARGIN_S of nadir before the slew in to MARGIN_S after the slew
 /// out, one sample a second.
-pub fn pass_after(start: i64, tle: &Tle) -> Result<Pass, String> {
+fn pass_after(start: i64, tle: &Tle, require_lead_in: bool) -> Result<Pass, String> {
     let orbit = Orbit::new(tle)?;
     let above = |t: i64| Ok::<_, String>(orbit.look(t)?.elevation >= MIN_ELEVATION_DEG);
     // a pass already on at the start is skipped: it has no slew in
     let mut was = above(start)?;
+    let lead_in = if require_lead_in { SLEW_S + MARGIN_S } else { 0 };
     let mut aos = None;
     for t in start + 1..start + SEARCH_S {
         let now = above(t)?;
-        if now && !was {
+        if now && !was && t - start > lead_in {
             aos = Some(t);
             break;
         }
@@ -337,11 +349,7 @@ fn parse_tle(body: &str) -> Result<[String; 2], String> {
             .ok_or_else(|| format!("no TLE in the reply: {}", body.trim()))
     };
     let tle = [line("1 ")?, line("2 ")?];
-    let elements = sgp4::Elements::from_tle(None, tle[0].as_bytes(), tle[1].as_bytes())
-        .map_err(|e| format!("TLE: {e}"))?;
-    if elements.norad_id != NORAD_ID {
-        return Err(format!("TLE of NORAD {}, not THEOS-2", elements.norad_id));
-    }
+    tle_elements(&tle[0], &tle[1])?;
     Ok(tle)
 }
 
@@ -358,8 +366,8 @@ pub async fn theos2_fetch_tle() -> Result<[String; 2], String> {
 
 /// The pass for the page; the search runs off the main thread
 #[tauri::command]
-pub async fn theos2_pass(start: i64, tle: Tle) -> Result<Pass, String> {
-    tauri::async_runtime::spawn_blocking(move || pass_after(start, &tle))
+pub async fn theos2_pass(start: i64, tle: Tle, require_lead_in: bool) -> Result<Pass, String> {
+    tauri::async_runtime::spawn_blocking(move || pass_after(start, &tle, require_lead_in))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -408,7 +416,7 @@ mod tests {
     #[test]
     fn matches_thoes2_m() {
         let start = DateTime::parse_from_rfc3339("2026-11-04T15:30:00Z").unwrap().timestamp();
-        let pass = pass_after(start, &None).unwrap();
+        let pass = pass_after(start, &None, true).unwrap();
         assert_eq!(pass.norad_id, 58016);
         let rows: Vec<Vec<f64>> = MATLAB
             .lines()
@@ -445,6 +453,25 @@ mod tests {
         let mut bad = TLE.map(String::from);
         bad[0].replace_range(68..69, "0"); // checksum digit
         assert!(theos2_where(0, Some(bad)).is_err());
+        let mut other = TLE.map(String::from);
+        // Replace 58016 with 58007, keeping both checksums valid.
+        for line in &mut other {
+            line.replace_range(2..7, "58007");
+        }
+        assert!(theos2_where(0, Some(other))
+            .unwrap_err()
+            .contains("NORAD 58007"));
+    }
+
+    #[test]
+    fn flying_requires_the_whole_lead_in() {
+        let aos = 1_793_806_553;
+        let first = aos - SLEW_S - MARGIN_S;
+        let just_in_time = pass_after(first - 1, &None, true).unwrap();
+        assert_eq!(just_in_time.samples[0].t, first);
+        assert_eq!(pass_after(first, &None, false).unwrap().aos, aos);
+        let later = pass_after(first, &None, true).unwrap();
+        assert!(later.aos > aos && later.samples[0].t > first);
     }
 
     #[test]
