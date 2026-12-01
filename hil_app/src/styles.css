@@ -344,6 +344,54 @@ label.inline {
   text-align: center;
 }
 
+.plot-rw > summary {
+  gap: 8px;
+}
+
+.plot-rw-body {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+}
+
+.plot-rw-body select {
+  min-height: 40px;
+  padding: 4px 8px;
+}
+
+.plot-rw-buttons {
+  grid-column: 1 / -1;
+}
+
+.plot-rw-buttons button {
+  flex: 1;
+}
+
+.plot-rw-reason {
+  padding: 0 12px 10px;
+}
+
+.plot-rw-reason:empty {
+  display: none;
+}
+
+#plot-rw-summary.fault {
+  color: var(--warn);
+}
+
+@media (min-width: 900px) {
+  .plot-rw-body {
+    grid-template-columns: 120px repeat(3, 90px) minmax(0, 1fr);
+    align-items: end;
+  }
+
+  .plot-rw-buttons {
+    grid-column: auto;
+  }
+}
+
 @media (min-width: 900px) {
   .panel.plot:not([hidden]) {
     grid-template-columns: 280px minmax(0, 1fr);
@@ -352,6 +400,14 @@ label.inline {
 
   .plot-main {
     order: 0;
+    height: calc(100dvh - var(--footer) - 76px);
+  }
+
+  /* the plot takes what the RW control leaves, open or folded */
+  #plot-panes {
+    flex: 1;
+    height: auto;
+    min-height: 300px;
   }
 
   .plot-side {
@@ -500,6 +556,8 @@ fieldset:disabled {
 meter { width: 100%; height: 28px; }
 input[type="range"] { padding: 0; min-height: 32px; accent-color: var(--accent); }
 output { font-variant-numeric: tabular-nums; }
+.pd-gain { display: flex; flex-direction: column; gap: 4px; }
+.pd-gain input[type="number"].override { border-color: var(--warn); outline: 1px solid var(--warn); }
 .pending { color: var(--warn); }
 
 label {
@@ -576,6 +634,35 @@ button.record {
   padding: 4px 10px;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+header > .chips {
+  flex-wrap: wrap;
+}
+
+.record-group {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+input.record-name {
+  width: 170px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 4px 8px;
+}
+
+/* phone: the name and the button take their own full-width line */
+@media (max-width: 599px) {
+  .record-group {
+    flex: 1 0 100%;
+  }
+
+  input.record-name {
+    flex: 1;
+    width: auto;
+  }
 }
 
 button.record.on {

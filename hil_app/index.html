@@ -19,7 +19,10 @@
         <span class="chip" id="node-rw"><i class="dot"></i>RW</span>
         <span class="chip" id="node-amb"><i class="dot"></i>AMB</span>
         <span id="engaged" class="muted grow right"></span>
-        <button id="record" class="record" aria-pressed="false">● Record</button>
+        <div class="record-group">
+          <input id="record-name" class="record-name" type="text" placeholder="hil_date_time" aria-label="Recording file name" maxlength="80" autocomplete="off" spellcheck="false" title="File name for the next recording; empty uses the date and time. A name that exists gets _1, _2, ..." />
+          <button id="record" class="record" aria-pressed="false">● Record</button>
+        </div>
       </div>
     </header>
 
@@ -319,6 +322,27 @@
           <div id="plot-signals"></div>
         </aside>
         <div class="card plot-main">
+          <!-- the same goal as the Fly tab's Reaction wheels card: controller and setpoint are shared -->
+          <details class="fold plot-rw" id="plot-rw">
+            <summary><span class="grow">RW control</span><span class="muted small" id="plot-rw-summary">—</span></summary>
+            <div class="plot-rw-body">
+              <label>Controller
+                <select id="plot-rw-ctrl" aria-label="RW controller">
+                  <option value="pd">PD</option><option value="lqr">LQR</option><option value="mpc">MPC</option>
+                  <option value="exmpc">exMPC</option><option value="sdre">SDRE</option><option value="nmpc">NMPC</option>
+                </select>
+              </label>
+              <label>Roll ° <input id="plot-sp-roll" type="number" value="0" min="-180" max="180" step="0.5" /></label>
+              <label>Pitch ° <input id="plot-sp-pitch" type="number" value="0" min="-180" max="180" step="0.5" /></label>
+              <label>Yaw ° <input id="plot-sp-yaw" type="number" value="0" min="-180" max="180" step="1" /></label>
+              <div class="row plot-rw-buttons">
+                <button id="plot-rw-hover">Hover</button>
+                <button id="plot-rw-move" class="primary">Apply Move</button>
+                <button id="plot-rw-stop" class="danger">RW Stop</button>
+              </div>
+            </div>
+            <div class="muted small plot-rw-reason" id="plot-rw-reason"></div>
+          </details>
           <div class="row center wrap plot-tools">
             <button id="plot-pause" class="compact">❚❚ Pause</button>
             <label class="inline">Window
@@ -337,7 +361,7 @@
           </div>
           <div id="plot-empty" class="muted plot-empty" hidden>Pick signals on the left to plot them</div>
           <div id="plot-panes"></div>
-          <div class="muted small">Drag or scroll to zoom. Double-click returns to Live. Each unit has its own pane. Display data, about 30 Hz.</div>
+          <div class="muted small">Drag or scroll to zoom. Double-click returns to Live. Each unit has its own pane. Roll, pitch and yaw show their setpoint dashed in the same colour while Hover or Move runs. Display data, about 30 Hz.</div>
         </div>
       </section>
 
@@ -346,7 +370,7 @@
         <div class="card">
           <h2>PD gains</h2>
           <div id="pd-sliders" class="grid3"></div>
-          <div class="muted small">Slider range −15 to 15. The controller accepts positive wn and zeta only; Apply validates the selection.</div>
+          <div id="pd-range-note" class="muted small">Sliders cover 0.05 to 3. Type in the box to go beyond; any value above 0 is accepted, and an override is outlined.</div>
           <button id="set-gains" class="primary wide">Set gains</button>
           <div class="muted small" id="gains-in-use">Confirmed: waiting for settings</div>
         </div>

@@ -1,7 +1,7 @@
 // The Record button: attitude, motor power and body torque to a CSV, written
 // by the Rust side (src-tauri/src/nodes/record.rs) so it keeps the full rate.
 import { invoke } from "@tauri-apps/api/core";
-import { $, say } from "./dom";
+import { $, remember, say } from "./dom";
 
 type RecordInfo = { recording: boolean; path: string; rows: number; error: string };
 
@@ -22,6 +22,7 @@ function show(on: boolean, rows = 0) {
   button.textContent = on ? `■ ${two(Math.floor(seconds / 60))}:${two(seconds % 60)} · ${rows} rows` : "● Record";
   button.classList.toggle("on", on);
   button.setAttribute("aria-pressed", String(on));
+  $<HTMLInputElement>("record-name").disabled = on; // the name is fixed once the file is open
 }
 
 function finished(info: RecordInfo) {
@@ -52,7 +53,8 @@ async function toggle() {
     if (poll !== undefined) {
       finished(await invoke<RecordInfo>("record_stop"));
     } else {
-      const info = await invoke<RecordInfo>("record_start", { stamp: fileStamp() });
+      const name = $<HTMLInputElement>("record-name").value.trim();
+      const info = await invoke<RecordInfo>("record_start", { stamp: fileStamp(), name: name || null });
       startedAt = performance.now();
       poll = window.setInterval(refresh, POLL_MS);
       show(true);
@@ -67,4 +69,8 @@ async function toggle() {
 
 export function setupRecord() {
   $("record").onclick = toggle;
+  const name = $<HTMLInputElement>("record-name");
+  name.value = remember("record-name") ?? "";
+  name.oninput = () => remember("record-name", name.value);
+  name.onkeydown = (e) => { if (e.key === "Enter" && poll === undefined) toggle(); };
 }

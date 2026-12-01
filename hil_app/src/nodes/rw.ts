@@ -1,7 +1,7 @@
 // The reaction wheel card of the Fly tab: controller, Hover, MoveTo, RW Stop
 // and the status (src-tauri/src/rw.rs). Manual is in tune.ts.
 import { invoke } from "@tauri-apps/api/core";
-import { $, deg, fmt, num, rad, say } from "../core/dom";
+import { $, deg, fmt, num, rad, remember, say } from "../core/dom";
 import { Goal } from "../core/goal";
 import { live, type RwStatus } from "../core/live";
 import { isConnected } from "../link";
@@ -76,6 +76,49 @@ export function showRw() {
   $("rw-torque").textContent = s.torque.map((t) => fmt(t === null ? null : t * 1000, 2, true)).join("  ");
   $("rw-reason").textContent = s.reason || "—";
   $("rw-reason").classList.toggle("fault", s.state === "STOP" && !FAULT_FREE.includes(s.reason));
+  showPlotRw(s);
+}
+
+/** The Plot tab's RW control: one line that stays readable when folded */
+function showPlotRw(s: RwStatus) {
+  const fault = s.state === "STOP" && !FAULT_FREE.includes(s.reason);
+  const goal = live.rwGoal && s.state === "MOVETO" ? ` → ${live.rwGoal.map((v) => fmt(v, 1, true)).join(" / ")}°` : "";
+  const ctrl = s.state === "STOP" || s.state === "MANUAL" ? "" : ` ${s.controller}`;
+  $("plot-rw-summary").textContent = `${s.state}${ctrl}${goal}${s.holding ? " · holding" : ""}${fault ? " · fault" : ""}`;
+  $("plot-rw-summary").classList.toggle("fault", fault);
+  $("plot-rw-reason").textContent = fault ? `Reason: ${s.reason}` : "";
+}
+
+/** The Plot tab's controls edit the Fly card's inputs, so both start the same goal */
+function setupPlotRw() {
+  const pairs: [string, string][] = [["plot-sp-roll", "sp-roll"], ["plot-sp-pitch", "sp-pitch"], ["plot-sp-yaw", "sp-yaw"]];
+  for (const [mini, main] of pairs) {
+    $<HTMLInputElement>(mini).addEventListener("input", () => { $<HTMLInputElement>(main).value = $<HTMLInputElement>(mini).value; });
+    $<HTMLInputElement>(main).addEventListener("input", () => { $<HTMLInputElement>(mini).value = $<HTMLInputElement>(main).value; });
+  }
+  const select = $<HTMLSelectElement>("plot-rw-ctrl");
+  const syncSelect = () => { select.value = controller(); };
+  select.onchange = () => {
+    const radio = document.querySelector<HTMLInputElement>(`input[name="rw-ctrl"][value="${select.value}"]`)!;
+    radio.checked = true;
+    radio.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  document.querySelectorAll<HTMLInputElement>('input[name="rw-ctrl"]').forEach((r) => r.addEventListener("change", syncSelect));
+  /** values set from code (saved settings) fire no event: copy them when the panel is used */
+  const pull = () => {
+    syncSelect();
+    for (const [mini, main] of pairs) if (document.activeElement !== $(mini)) $<HTMLInputElement>(mini).value = $<HTMLInputElement>(main).value;
+  };
+  pull();
+  const fold = $<HTMLDetailsElement>("plot-rw");
+  fold.open = remember("plot-rw-open") === "1";
+  fold.addEventListener("toggle", () => { remember("plot-rw-open", fold.open ? "1" : "0"); if (fold.open) pull(); });
+  $("plot-rw-hover").onclick = () => { pull(); rwExecute("hover").catch(() => {}); };
+  $("plot-rw-move").onclick = () => rwExecute("moveto").catch(() => {});
+  $("plot-rw-stop").onclick = rwStop;
+  for (const [mini] of pairs) {
+    $<HTMLInputElement>(mini).addEventListener("keydown", (e) => { if (e.key === "Enter") rwExecute("moveto").catch(() => {}); });
+  }
 }
 
 export function setupRw() {
@@ -88,6 +131,7 @@ export function setupRw() {
   $("moveto").onclick = () => rwExecute("moveto").catch(() => {});
   $("rw-stop").onclick = rwStop;
   setupPass();
+  setupPlotRw();
   $("set-failures").onclick = async () => {
     const button = $<HTMLButtonElement>("set-failures");
     button.disabled = true;
