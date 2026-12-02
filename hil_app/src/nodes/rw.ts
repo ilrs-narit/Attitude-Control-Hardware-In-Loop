@@ -5,6 +5,7 @@ import { $, deg, fmt, num, rad, remember, say } from "../core/dom";
 import { Goal } from "../core/goal";
 import { live, type RwStatus } from "../core/live";
 import { isConnected } from "../link";
+import { setupMatlabFly, stopMatlabFly } from "./matlab-fly";
 import { setupPass, stopPass } from "./pass";
 
 const FAULT_FREE = ["", "Stop command", "goal stream closed"];
@@ -22,6 +23,7 @@ export function controller(): string {
 /** Starts an RW goal; Manual comes from tune.ts with its torques */
 export async function rwExecute(mode: "hover" | "moveto" | "manual", torques = [0, 0, 0, 0]) {
   await stopPass(); // the pass's last goal lands before this one
+  await stopMatlabFly(); // and the MATLAB flight's
   if ($<HTMLButtonElement>("set-failures").disabled) throw new Error("Wheel Fail is still applying");
   const sp = [num("sp-roll"), num("sp-pitch"), num("sp-yaw")];
   if (mode === "moveto" && !sp.every(Number.isFinite)) return say("MoveTo: fill in roll, pitch, yaw");
@@ -41,6 +43,7 @@ export async function rwExecute(mode: "hover" | "moveto" | "manual", torques = [
 
 export async function rwStop() {
   stopPass(undefined, true);
+  stopMatlabFly(undefined, true);
   live.rwRequested = "STOP";
   document.querySelectorAll<HTMLInputElement>('input[name="rw-state"]').forEach((r) => (r.checked = r.value === "STOP"));
   try {
@@ -131,11 +134,13 @@ export function setupRw() {
   $("moveto").onclick = () => rwExecute("moveto").catch(() => {});
   $("rw-stop").onclick = rwStop;
   setupPass();
+  setupMatlabFly();
   setupPlotRw();
   $("set-failures").onclick = async () => {
     const button = $<HTMLButtonElement>("set-failures");
     button.disabled = true;
-    const late = stopPass();
+    const passLate = stopPass(), flightLate = stopMatlabFly();
+    const late = passLate || flightLate ? Promise.all([passLate, flightLate]) : undefined;
     try {
       const failed = [1, 2, 3, 4].map((k) => $<HTMLInputElement>(`fail-${k}`).checked);
       if (late) await late;

@@ -369,6 +369,41 @@ label.inline {
   flex: 1;
 }
 
+.plot-fly {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+}
+
+.plot-fly select {
+  min-height: 40px;
+  padding: 4px 8px;
+}
+
+#plot-fly-now {
+  flex-basis: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+#plot-fly-now:empty {
+  display: none;
+}
+
+.globe-tools select {
+  color: #e6e8eb;
+  background: rgb(255 255 255 / 0.12);
+  border: 1px solid rgb(255 255 255 / 0.25);
+  border-radius: 6px;
+  padding: 2px 4px;
+}
+
+.globe-tools select option {
+  color: initial;
+}
+
 .plot-rw-reason {
   padding: 0 12px 10px;
 }

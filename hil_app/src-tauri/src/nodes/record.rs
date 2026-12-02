@@ -1,8 +1,11 @@
-//! The Record button: a CSV of attitude, motor power and body torque.
+//! The Record button: a CSV of attitude, motor power, body torque and the
+//! RW setpoint.
 //!
 //! One row per Attitude message (200 Hz, not thinned like the page streams)
 //! with the newest wheel telemetry and RW status. A value older than
-//! MAX_AGE, or one the node could not read, is NaN.
+//! MAX_AGE, or one the node could not read, is NaN. The setpoint is the last
+//! Hover or MoveTo this app sent that the node took (the RW status has no
+//! setpoint), written while the status is HOVER or MOVETO, NaN otherwise.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -31,7 +34,8 @@ const HEADER: &str = "t_rig_s,seq,roll_deg,pitch_deg,yaw_deg,x_rate_dps,y_rate_d
 q_w,q_x,q_y,q_z,rw_state,rw_controller,\
 motor1_power_W,motor2_power_W,motor3_power_W,motor4_power_W,\
 body_torque_cmd_x_Nm,body_torque_cmd_y_Nm,body_torque_cmd_z_Nm,\
-body_torque_meas_x_Nm,body_torque_meas_y_Nm,body_torque_meas_z_Nm";
+body_torque_meas_x_Nm,body_torque_meas_y_Nm,body_torque_meas_z_Nm,\
+setpoint_roll_deg,setpoint_pitch_deg,setpoint_yaw_deg";
 
 type Newest<M> = Arc<Mutex<Option<(Instant, M)>>>;
 
@@ -87,7 +91,12 @@ fn csv(values: impl IntoIterator<Item = f64>) -> String {
         .join(",")
 }
 
-fn row(a: &Attitude, tele: Option<&RwTele>, rw: Option<&RwStatus>) -> String {
+fn row(
+    a: &Attitude,
+    tele: Option<&RwTele>,
+    rw: Option<&RwStatus>,
+    setpoint: Option<[f64; 3]>,
+) -> String {
     let header = a.header.as_ref();
     let t = header
         .and_then(|h| h.stamp.as_ref())
@@ -135,12 +144,17 @@ fn row(a: &Attitude, tele: Option<&RwTele>, rw: Option<&RwStatus>) -> String {
                 measured.unwrap_or([f64::NAN; 3]),
             )
         });
+    let tracking = matches!(state, "HOVER" | "MOVETO");
+    let setpoint = setpoint
+        .filter(|_| tracking)
+        .map_or([f64::NAN; 3], |s| s.map(deg));
     format!(
-        "{t:.6},{},{attitude},{state},{controller},{},{},{}",
+        "{t:.6},{},{attitude},{state},{controller},{},{},{},{}",
         header.map_or(0, |h| h.seq),
         csv(power),
         csv(command),
         csv(measured),
+        csv(setpoint),
     )
 }
 
@@ -156,6 +170,7 @@ async fn write_rows(
     mut attitude: Streaming<Attitude>,
     tele: Newest<RwTele>,
     rw: Newest<RwStatus>,
+    setpoint: Arc<Mutex<Option<[f64; 3]>>>,
     file: &mut BufWriter<File>,
     shared: &Shared,
 ) -> Result<(), String> {
@@ -171,7 +186,8 @@ async fn write_rows(
         let line = {
             let tele = tele.lock().unwrap();
             let rw = rw.lock().unwrap();
-            row(&a, fresh(&tele, now), fresh(&rw, now))
+            let setpoint = *setpoint.lock().unwrap();
+            row(&a, fresh(&tele, now), fresh(&rw, now), setpoint)
         };
         writeln!(file, "{line}").map_err(|e| e.to_string())?;
         let rows = shared.rows.fetch_add(1, Ordering::AcqRel) + 1;
@@ -287,11 +303,12 @@ pub async fn record_start(
 
     let shared = Arc::new(Shared::default());
     let flag = shared.clone();
+    let setpoint = rig.rw_setpoint.clone();
     let task = async_runtime::spawn(async move {
         let tele: Newest<RwTele> = Arc::default();
         let rw: Newest<RwStatus> = Arc::default();
         let readers = [keep(wheels, tele.clone()), keep(status, rw.clone())];
-        let mut result = write_rows(attitude, tele, rw, &mut file, &flag).await;
+        let mut result = write_rows(attitude, tele, rw, setpoint, &mut file, &flag).await;
         for reader in readers {
             reader.abort();
         }
@@ -365,7 +382,7 @@ mod tests {
             measured_torque: vec![0.1, 0.2, 0.3],
             ..Default::default()
         };
-        let line = row(&a, Some(&tele), Some(&rw));
+        let line = row(&a, Some(&tele), Some(&rw), Some([0.1, -0.2, 0.0]));
         let cells: Vec<_> = line.split(',').collect();
         let names: Vec<_> = HEADER.split(',').collect();
         assert_eq!(cells.len(), names.len());
@@ -376,11 +393,51 @@ mod tests {
         assert_eq!(cell("motor4_power_W"), "40");
         assert_eq!(cell("body_torque_cmd_z_Nm"), "-0.01");
         assert_eq!(cell("body_torque_meas_y_Nm"), "0.2");
+        assert_eq!(cell("setpoint_roll_deg"), 0.1f64.to_degrees().to_string());
+        assert_eq!(
+            cell("setpoint_pitch_deg"),
+            (-0.2f64).to_degrees().to_string()
+        );
+        assert_eq!(cell("setpoint_yaw_deg"), "0");
+    }
+
+    #[test]
+    fn the_setpoint_is_written_only_while_hover_or_moveto_runs() {
+        let names: Vec<_> = HEADER.split(',').collect();
+        let roll = names
+            .iter()
+            .position(|n| *n == "setpoint_roll_deg")
+            .unwrap();
+        let status = |state: RwState| RwStatus {
+            state: state as i32,
+            ..Default::default()
+        };
+        let cell = |rw: Option<&RwStatus>, setpoint| {
+            row(&Attitude::default(), None, rw, setpoint)
+                .split(',')
+                .nth(roll)
+                .unwrap()
+                .to_owned()
+        };
+        let moving = status(RwState::RwMoveto);
+        assert_eq!(
+            cell(Some(&moving), Some([std::f64::consts::FRAC_PI_2, 0.0, 0.0])),
+            "90"
+        );
+        assert_eq!(cell(Some(&moving), None), "NaN");
+        for idle in [RwState::RwStop, RwState::RwManual] {
+            assert_eq!(
+                cell(Some(&status(idle)), Some([0.1, 0.0, 0.0])),
+                "NaN",
+                "{idle:?}"
+            );
+        }
+        assert_eq!(cell(None, Some([0.1, 0.0, 0.0])), "NaN", "no fresh status");
     }
 
     #[test]
     fn missing_streams_are_nan_and_stamps_cannot_leave_the_folder() {
-        let line = row(&Attitude::default(), None, None);
+        let line = row(&Attitude::default(), None, None, None);
         assert_eq!(line.split(',').count(), HEADER.split(',').count());
         assert!(line.contains("NaN"));
         assert!(valid_stamp("2026-11-24_090102"));
