@@ -97,8 +97,16 @@ and city lights where the sun is now, clouds, the atmosphere; THEOS-2 from
 SGP4 each second with its path from half an orbit back to one ahead, the TT&C
 station with its 0° and 50° ground circles, the line of sight while THEOS-2 is
 above the station's horizon, and the next pass's countdown. It uses the same
-TLE as the pass card. **Follow THEOS-2** keeps the camera on it; drag to look
-round, pinch or scroll to zoom. Textures: NASA Blue Marble / Black Marble
+TLE as the pass card. **MATLAB path** toggles the dated reference from
+`AOCS_package/HIL_export/theos2_orbit.csv`. The solid purple line shows the
+reference orbit segment and the dashed line shows its ground track. Use
+**View TT&C** to look at the station and the surrounding pass. **Follow THEOS-2**
+keeps the camera on the live satellite. Drag to look round, pinch or scroll to zoom.
+**Simulate attitude** compares the predicted THEOS-2 attitude at the current
+UTC second with the HIL rig target at the **Scale** set in Fly. The two models
+show the pointing axis and the roll, pitch, and yaw readouts. This preview
+runs in the Orbit tab and sends no motion commands.
+Textures: NASA Blue Marble / Black Marble
 (public domain) from three.js's examples, in `src/assets/earth`; it draws only
 while the tab is open. `cargo test aocs` checks the port against the
 script's CSV in `AOCS_package/HIL_export` (worst 0.002°).

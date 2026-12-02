@@ -1,7 +1,7 @@
 // Run with the dev server up. Only the Tauri IPC boundary is simulated; no rig access.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -103,8 +103,9 @@ try {
         }
         if (command === 'theos2_pass' && args.requireLeadIn === false) {
           if (t.orbitPassFails) throw 'No qualifying pass';
+          if (t.attitudePass && args.start <= t.attitudePass.aos) return t.attitudePass;
           const aos = args.start + (args.tle ? 120 : 300);
-          const pass = {aos,los:aos+60,tle_epoch:aos-86400};
+          const pass = {aos,los:aos+60,tle_epoch:aos-86400,samples:[]};
           if (t.holdOrbitPass && args.tle) return new Promise(resolve => t.releaseOrbitPass = () => resolve(pass));
           return pass;
         }
@@ -488,9 +489,29 @@ try {
   assert.match(await evaluate("document.getElementById('amb-lqi-saved').textContent"), /invalid/);
   // Exercise the WebGL view and verify that each result belongs to the current TLE.
   const orbitLookups = async () => (await calls("theos2_pass")).filter(c => c.args.requireLeadIn === false);
+  const referenceCsv = await readFile(new URL("../../AOCS_package/HIL_export/theos2_orbit.csv", import.meta.url), "utf8");
+  const referenceSamples = referenceCsv.trim().split("\n").length - 1;
+  await evaluate(`(() => {
+    const gl = WebGL2RenderingContext.prototype;
+    const draw = gl.drawArrays;
+    __test.referenceDraws = 0;
+    gl.drawArrays = function (mode, first, count) {
+      if (mode === this.LINE_STRIP && count === ${referenceSamples}) __test.referenceDraws++;
+      draw.call(this, mode, first, count);
+    };
+  })()`);
   await fill("pass-tle", ""); await click("nav-orbit");
   await waitFor("document.getElementById('globe-pass').textContent.includes('AOS')");
   await waitFor("document.getElementById('globe-where').textContent.startsWith('11.00°N')");
+  await click("globe-gs-view");
+  await waitFor("document.getElementById('globe-reference-date').textContent !== ''");
+  const referenceDate = await evaluate("(({textContent, title}) => ({textContent, title}))(document.getElementById('globe-reference-date'))");
+  assert.equal(referenceDate.textContent, `· ${referenceCsv.split("\n")[1].slice(0, 10)} UTC`, referenceDate.title);
+  assert.equal(await evaluate("document.getElementById('globe-reference').disabled"), false);
+  await waitFor("__test.referenceDraws >= 2");
+  await click("globe-reference"); await evaluate("__test.referenceDraws = 0"); await pause();
+  assert.equal(await evaluate("__test.referenceDraws"), 0, "the toggle hides both MATLAB lines");
+  await click("globe-reference"); await waitFor("__test.referenceDraws >= 2");
   const track = (await calls("theos2_track")).find(c => c.args.step === 20).args;
   assert.ok(Number.isInteger(track.start) && Number.isInteger(track.end));
   assert.ok(track.end - track.start > 8000, "the line covers half an orbit back and one ahead");
@@ -510,6 +531,35 @@ try {
   await waitFor("document.getElementById('globe-tle').textContent.startsWith('Invalid TLE')");
   assert.equal(await evaluate("document.getElementById('globe-where').textContent"), "—");
   assert.equal((await orbitLookups()).length, lookups, "invalid input must not use the built-in orbit");
+
+  const motionCalls = () => evaluate("__test.calls.filter(c => ['rw_execute','rw_stop','stop_all','amb_execute','mass_move'].includes(c.command)).length");
+  const beforePreview = await motionCalls();
+  await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`(() => {
+    __test.orbitPassFails = false;
+    __test.now = 1793806553000;
+    const t = __test.now / 1000;
+    __test.attitudePass = { aos: t, los: t, tle_epoch: t-86400, samples: [
+      { t, mode: 'track', roll: 12, pitch: -8 },
+      { t: t+1, mode: 'slew', roll: -4, pitch: 16 },
+    ] };
+  })()`);
+  await fill("pass-scale", 0.5); await fill("pass-tle", ""); await click("globe-simulate");
+  await waitFor("document.getElementById('orbit-attitude-status').textContent.startsWith('Tracking')");
+  assert.equal(await evaluate("document.getElementById('orbit-attitude-view').hidden"), false);
+  assert.match(await evaluate("document.getElementById('orbit-satellite-angles').textContent"), /Roll \+12\.0° · Pitch -8\.0°/);
+  assert.match(await evaluate("document.getElementById('orbit-rig-angles').textContent"), /Roll \+6\.0° · Pitch -4\.0°/);
+  await tick(1);
+  await waitFor("document.getElementById('orbit-attitude-status').textContent.startsWith('Slew')");
+  await waitFor("document.getElementById('globe-pass').textContent.includes('AOS')");
+  await fill("pass-scale", 0.75);
+  await waitFor("document.getElementById('orbit-rig-angles').textContent.includes('Roll -3.0° · Pitch +12.0°')");
+  assert.equal(await motionCalls(), beforePreview, "preview must issue no motion commands");
+  assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), "Orbit preview must fit a phone");
+  assert.ok(await evaluate("document.getElementById('orbit-rig-angles').getBoundingClientRect().bottom < document.querySelector('footer').getBoundingClientRect().top"), "rig angles must be visible above the dock");
+  await click("globe-simulate");
+  assert.equal(await evaluate("document.getElementById('orbit-attitude').hidden"), true);
+  await evaluate("delete __test.now");
   await click("nav-fly"); await pause();
   if (process.env.HIL_UI_SCREENSHOT) {
     const {data} = await call("Page.captureScreenshot", {format:"png"});

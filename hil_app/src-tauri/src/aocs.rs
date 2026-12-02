@@ -207,19 +207,23 @@ impl Orbit {
     }
 }
 
-/// The first pass above MIN_ELEVATION_DEG that starts after `start` (unix
-/// s), from MARGIN_S of nadir before the slew in to MARGIN_S after the slew
-/// out, one sample a second.
+/// The first pass above MIN_ELEVATION_DEG, one sample a second. Fly needs a
+/// future lead-in. Orbit also includes a pass whose tracking or recovery is underway.
 fn pass_after(start: i64, tle: &Tle, require_lead_in: bool) -> Result<Pass, String> {
     let orbit = Orbit::new(tle)?;
     let above = |t: i64| Ok::<_, String>(orbit.look(t)?.elevation >= MIN_ELEVATION_DEG);
-    // a pass already on at the start is skipped: it has no slew in
-    let mut was = above(start)?;
-    let lead_in = if require_lead_in { SLEW_S + MARGIN_S } else { 0 };
+    let padding = SLEW_S + MARGIN_S;
+    let mut scan = start.saturating_add(if require_lead_in { padding } else { -padding });
+    let mut was = above(scan)?;
+    // Recover the original AOS if the lookback lands inside a pass.
+    while !require_lead_in && was {
+        scan -= 1;
+        was = above(scan)?;
+    }
     let mut aos = None;
-    for t in start + 1..start + SEARCH_S {
+    for t in scan + 1..start + SEARCH_S {
         let now = above(t)?;
-        if now && !was && t - start > lead_in {
+        if now && !was {
             aos = Some(t);
             break;
         }
@@ -233,8 +237,8 @@ fn pass_after(start: i64, tle: &Tle, require_lead_in: bool) -> Result<Pass, Stri
         los += 1;
     }
 
-    let first = aos - SLEW_S - MARGIN_S;
-    let mut samples = (first..=los + SLEW_S + MARGIN_S)
+    let first = aos - padding;
+    let mut samples = (first..=los + padding)
         .map(|t| {
             let look = orbit.look(t)?;
             let tracking = (aos..=los).contains(&t);
@@ -472,6 +476,20 @@ mod tests {
         assert_eq!(pass_after(first, &None, false).unwrap().aos, aos);
         let later = pass_after(first, &None, true).unwrap();
         assert!(later.aos > aos && later.samples[0].t > first);
+    }
+
+    #[test]
+    fn orbit_recovers_the_pass_in_progress_and_its_slew_out() {
+        let aos = 1_793_806_553;
+        let active = pass_after(aos, &None, false).unwrap();
+        assert_eq!(active.aos, aos);
+        let recovery = pass_after(active.los + 1, &None, false).unwrap();
+        assert_eq!(recovery.aos, aos);
+        let i = (recovery.los + 1 - recovery.samples[0].t) as usize;
+        assert_eq!(recovery.samples[i].mode, Mode::Slew);
+        let end = recovery.samples.last().unwrap().t;
+        assert_eq!(pass_after(end, &None, false).unwrap().aos, aos);
+        assert!(pass_after(end + 1, &None, false).unwrap().aos > aos);
     }
 
     #[test]

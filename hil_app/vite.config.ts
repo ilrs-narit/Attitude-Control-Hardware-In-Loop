@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig, searchForWorkspaceRoot } from "vite";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
@@ -14,6 +14,7 @@ export default defineConfig(() => ({
   server: {
     port: 1420,
     strictPort: true,
+    fs: { allow: [searchForWorkspaceRoot(process.cwd()), "../AOCS_package/HIL_export"] },
     host: host || false,
     hmr: host
       ? {

@@ -25,7 +25,7 @@ type Sample = {
   t: number; mode: "nadir" | "slew" | "track"; roll: number; pitch: number; off_nadir: number;
   elevation: number; range_km: number; lat: number; lon: number; alt_km: number;
 };
-type Pass = { aos: number; los: number; samples: Sample[]; tle_epoch: number; norad_id: number };
+export type Pass = { aos: number; los: number; samples: Sample[]; tle_epoch: number; norad_id: number };
 type Where = { elevation: number; range_km: number; lat: number; lon: number; alt_km: number };
 
 let timer = 0;

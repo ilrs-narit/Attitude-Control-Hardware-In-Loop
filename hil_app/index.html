@@ -301,14 +301,30 @@
             <span><span class="swatch gs"></span><span id="globe-look">TT&amp;C: —</span></span>
             <span id="globe-pass">Next pass: —</span>
             <span id="globe-tle" class="muted"></span>
+            <label class="globe-reference">
+              <input id="globe-reference" type="checkbox" checked disabled aria-describedby="globe-reference-date" />
+              <span><span class="swatch reference" aria-hidden="true"></span>MATLAB path <span id="globe-reference-date" class="muted" role="status"></span></span>
+            </label>
           </div>
           <div class="globe-tools">
             <label><input id="globe-follow" type="checkbox" checked /> Follow THEOS-2</label>
             <button id="globe-gs-view" class="compact">View TT&amp;C</button>
+            <button id="globe-simulate" class="compact" type="button" aria-controls="orbit-attitude" aria-expanded="false">Simulate attitude</button>
           </div>
           <span id="globe-sat" class="globe-label" hidden>THEOS-2</span>
           <span id="globe-gs" class="globe-label gs" hidden>TT&amp;C</span>
         </div>
+        <section id="orbit-attitude" class="card orbit-attitude" aria-label="Attitude simulation" hidden>
+          <div class="row center">
+            <strong>Attitude simulation</strong>
+            <span id="orbit-attitude-status" class="muted small" role="status"></span>
+          </div>
+          <canvas id="orbit-attitude-view" aria-hidden="true"></canvas>
+          <div class="orbit-attitude-readouts">
+            <div><strong>THEOS-2</strong><p id="orbit-satellite-angles">—</p></div>
+            <div><strong>HIL rig target</strong><p id="orbit-rig-angles">—</p></div>
+          </div>
+        </section>
       </section>
 
       <!-- Plot: one big plot of the signals picked, like PlotJuggler -->

@@ -15,7 +15,8 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { invoke } from "@tauri-apps/api/core";
 import { $, fmt } from "../core/dom";
-import { tle } from "../nodes/pass";
+import { tle, type Pass } from "../nodes/pass";
+import { setupAttitudePreview, showAttitudePreview } from "./attitude-preview";
 import dayUrl from "../assets/earth/day.jpg";
 import nightUrl from "../assets/earth/night.jpg";
 import oceanUrl from "../assets/earth/ocean.jpg";
@@ -32,7 +33,7 @@ const REFRESH_MS = 60_000;
 const D = Math.PI / 180;
 
 type Where = { elevation: number; range_km: number; lat: number; lon: number; alt_km: number };
-type Pass = { aos: number; los: number; tle_epoch: number };
+const endOfPass = (pass: Pass) => pass.samples[pass.samples.length - 1]?.t ?? pass.los;
 
 /** lat, lon in degrees, r in Earth radii; three.js's sphere puts lon 0 at +x, north at +y */
 const at = (lat: number, lon: number, r = 1) =>
@@ -157,6 +158,7 @@ type OrbitData = {
   trackRetryAt: number;
   passRetryAt: number;
   pass?: Pass;
+  recovery?: Pass;
   passError?: string;
 };
 let orbit: OrbitData | undefined;
@@ -237,6 +239,48 @@ function build(): Scene {
   return { renderer, camera, controls, scene, sun, sat, past, ahead, ground, sight };
 }
 
+async function loadReference(scene: THREE.Scene) {
+  const toggle = $<HTMLInputElement>("globe-reference");
+  const date = $("globe-reference-date");
+  try {
+    const { default: csv } = await import("../../../AOCS_package/HIL_export/theos2_orbit.csv?raw");
+    const [header, ...rows] = csv.trim().split(/\r?\n/);
+    const columns = header.split(",");
+    const [time, lat, lon, alt] = ["time_utc", "lat_deg", "lon_deg", "alt_m"].map((name) => columns.indexOf(name));
+    if (rows.length < 2 || [time, lat, lon, alt].includes(-1)) throw new Error("Invalid orbit CSV header");
+
+    const path: THREE.Vector3[] = [];
+    const ground: THREE.Vector3[] = [];
+    for (const row of rows) {
+      const fields = row.split(",");
+      const point = [fields[lat], fields[lon], fields[alt]].map((value) => Number(value?.trim() || NaN));
+      if (!point.every(Number.isFinite)) throw new Error("Invalid orbit CSV point");
+      const [latitude, longitude, altitudeM] = point;
+      path.push(at(latitude, longitude, 1 + altitudeM / (1000 * RE_KM)));
+      ground.push(at(latitude, longitude, 1.003));
+    }
+
+    const day = new Date(rows[0].split(",")[time]).toISOString().slice(0, 10);
+    const color = 0xe9a8ff;
+    const reference = new THREE.Group();
+    reference.add(
+      new THREE.Line(new THREE.BufferGeometry().setFromPoints(path), new THREE.LineBasicMaterial({ color })),
+      new THREE.Line(new THREE.BufferGeometry().setFromPoints(ground), new THREE.LineDashedMaterial({
+        color, dashSize: 0.018, gapSize: 0.009,
+      })).computeLineDistances(),
+    );
+    reference.visible = toggle.checked;
+    scene.add(reference);
+    toggle.onchange = () => { reference.visible = toggle.checked; };
+    toggle.disabled = false;
+    date.textContent = `· ${day} UTC`;
+  } catch (e) {
+    toggle.checked = false;
+    date.textContent = "unavailable";
+    date.title = String(e);
+  }
+}
+
 function refresh(scene: Scene, t: number): OrbitData {
   const input = $<HTMLTextAreaElement>("pass-tle").value.trim();
   const lines = [scene.past, scene.ahead, scene.ground];
@@ -276,8 +320,10 @@ function refresh(scene: Scene, t: number): OrbitData {
     });
   }
   if ((!data.pass || t > data.pass.los) && elapsed >= data.passRetryAt) {
+    if (data.pass && t <= endOfPass(data.pass)) data.recovery = data.pass;
+    const start = data.pass ? Math.max(t, endOfPass(data.pass) + 1) : t;
     data.passRetryAt = Infinity;
-    void invoke<Pass>("theos2_pass", { start: t, tle: data.tle, requireLeadIn: false }).then((pass) => {
+    void invoke<Pass>("theos2_pass", { start, tle: data.tle, requireLeadIn: false }).then((pass) => {
       data.pass = pass;
       data.passError = undefined;
       data.passRetryAt = 0;
@@ -352,6 +398,8 @@ function draw() {
     : `Pass now, LOS in ${hms(pass.los - t)}`;
   $("globe-tle").textContent = data.tle === undefined ? "Invalid TLE: paste lines 1 and 2"
     : data.positionError ?? (pass ? `TLE ${fmt((ms / 1000 - pass.tle_epoch) / 86400, 1)} days old` : "");
+  const attitudePass = data.recovery && t <= endOfPass(data.recovery) ? data.recovery : pass;
+  showAttitudePreview(ms / 1000, attitudePass, data.tle === undefined ? "Invalid TLE" : attitudePass ? undefined : data.passError);
   s.controls.update();
   s.renderer.render(s.scene, s.camera);
 }
@@ -364,6 +412,7 @@ export function showGlobe(on: boolean) {
   if (!s) {
     try {
       s = build();
+      void loadReference(s.scene);
     } catch (e) {
       $("globe-time").textContent = `No 3D on this device: ${e}`;
       return;
@@ -373,6 +422,7 @@ export function showGlobe(on: boolean) {
 }
 
 export function setupGlobe() {
+  setupAttitudePreview();
   $<HTMLInputElement>("globe-follow").onchange = (e) => (snap = (e.target as HTMLInputElement).checked);
   $("globe-gs-view").onclick = () => {
     if (!s) return;
