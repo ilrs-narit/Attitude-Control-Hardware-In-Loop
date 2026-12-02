@@ -106,6 +106,10 @@ keeps the camera on the live satellite. Drag to look round, pinch or scroll to z
 UTC second with the HIL rig target at the **Scale** set in Fly. The two models
 show the pointing axis and the roll, pitch, and yaw readouts. This preview
 runs in the Orbit tab and sends no motion commands.
+**Replay MATLAB pass** starts at the first slew of the bundled reference and
+plays it at 12× speed. The globe marker, UTC clock, station view, and position
+readout follow the same reference times as the two models. **Show UTC attitude**
+returns to the live prediction.
 Textures: NASA Blue Marble / Black Marble
 (public domain) from three.js's examples, in `src/assets/earth`; it draws only
 while the tab is open. `cargo test aocs` checks the port against the

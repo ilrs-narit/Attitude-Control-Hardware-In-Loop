@@ -310,6 +310,7 @@
             <label><input id="globe-follow" type="checkbox" checked /> Follow THEOS-2</label>
             <button id="globe-gs-view" class="compact">View TT&amp;C</button>
             <button id="globe-simulate" class="compact" type="button" aria-controls="orbit-attitude" aria-expanded="false">Simulate attitude</button>
+            <button id="globe-replay" class="compact" type="button" aria-controls="orbit-attitude">Replay MATLAB pass</button>
           </div>
           <span id="globe-sat" class="globe-label" hidden>THEOS-2</span>
           <span id="globe-gs" class="globe-label gs" hidden>TT&amp;C</span>
@@ -319,6 +320,7 @@
             <strong>Attitude simulation</strong>
             <span id="orbit-attitude-status" class="muted small" role="status"></span>
           </div>
+          <div id="orbit-attitude-position" class="small muted">—</div>
           <canvas id="orbit-attitude-view" aria-hidden="true"></canvas>
           <div class="orbit-attitude-readouts">
             <div><strong>THEOS-2</strong><p id="orbit-satellite-angles">—</p></div>

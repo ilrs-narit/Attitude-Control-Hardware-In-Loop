@@ -1047,6 +1047,10 @@ nav button[aria-selected="true"] {
   flex-wrap: wrap;
 }
 
+#orbit-attitude-position {
+  font-variant-numeric: tabular-nums;
+}
+
 #orbit-attitude-view {
   display: block;
   width: 100%;
@@ -1066,6 +1070,10 @@ nav button[aria-selected="true"] {
 }
 
 @media (max-width: 520px) {
+  #orbit-attitude-position {
+    min-height: 2lh;
+  }
+
   .orbit-attitude-readouts p {
     min-height: 3lh;
   }

@@ -546,6 +546,7 @@ try {
   })()`);
   await fill("pass-scale", 0.5); await fill("pass-tle", ""); await click("globe-simulate");
   await waitFor("document.getElementById('orbit-attitude-status').textContent.startsWith('Tracking')");
+  await waitFor("document.getElementById('orbit-attitude-position').textContent.includes('11.00°N 101.00°E')");
   assert.equal(await evaluate("document.getElementById('orbit-attitude-view').hidden"), false);
   assert.match(await evaluate("document.getElementById('orbit-satellite-angles').textContent"), /Roll \+12\.0° · Pitch -8\.0°/);
   assert.match(await evaluate("document.getElementById('orbit-rig-angles').textContent"), /Roll \+6\.0° · Pitch -4\.0°/);
@@ -559,6 +560,37 @@ try {
   assert.ok(await evaluate("document.getElementById('orbit-rig-angles').getBoundingClientRect().bottom < document.querySelector('footer').getBoundingClientRect().top"), "rig angles must be visible above the dock");
   await click("globe-simulate");
   assert.equal(await evaluate("document.getElementById('orbit-attitude').hidden"), true);
+
+  await fill("pass-tle", "not a TLE");
+  await evaluate(`(() => {
+    const clock = performance.now.bind(performance);
+    __test.replayNow = clock();
+    performance.now = () => __test.replayNow ?? clock();
+  })()`);
+  await click("globe-replay");
+  await waitFor("document.getElementById('orbit-attitude-status').textContent === 'Slew · MATLAB replay ×12'");
+  assert.equal(await evaluate("document.getElementById('globe-time').textContent"), "MATLAB replay · 2026-11-04 15:34:53Z");
+  assert.equal(await evaluate("document.getElementById('orbit-attitude-position').textContent"), "2026-11-04 15:34:53Z · 6.08°N 99.16°E · 627 km");
+  assert.equal(await evaluate("document.getElementById('globe-pass').hidden"), true);
+  await waitFor("!document.getElementById('globe-sat').hidden");
+  const initialMarker = await evaluate("document.getElementById('globe-sat').style.transform");
+  await evaluate("__test.replayNow += 2000");
+  await waitFor("document.getElementById('orbit-satellite-angles').textContent.includes('Roll -7.7° · Pitch +12.2°')");
+  assert.equal(await evaluate("document.getElementById('globe-where').textContent"), "7.55°N 98.86°E · 627 km");
+  assert.equal(await evaluate("document.getElementById('orbit-attitude-position').textContent"), "2026-11-04 15:35:17Z · 7.55°N 98.86°E · 627 km");
+  assert.match(await evaluate("document.getElementById('globe-look').textContent"), /el \+39\.4° · 929 km/);
+  assert.notEqual(await evaluate("document.getElementById('globe-sat').style.transform"), initialMarker);
+  assert.match(await evaluate("document.getElementById('orbit-rig-angles').textContent"), /Roll -5\.8° · Pitch \+9\.2°/);
+  await evaluate("__test.replayNow += 20000");
+  await waitFor("document.getElementById('orbit-attitude-status').textContent === 'MATLAB replay complete'");
+  await click("globe-replay");
+  await waitFor("document.getElementById('orbit-attitude-status').textContent === 'Slew · MATLAB replay ×12'");
+  await click("globe-simulate");
+  await waitFor("document.getElementById('orbit-attitude-status').textContent === 'Invalid TLE'");
+  assert.equal(await evaluate("document.getElementById('globe-time').textContent"), "2026-11-04 15:35:54Z");
+  assert.equal(await evaluate("document.getElementById('globe-pass').hidden"), false);
+  assert.equal(await motionCalls(), beforePreview, "MATLAB playback must issue no motion commands");
+  await evaluate("delete __test.replayNow");
   await evaluate("delete __test.now");
   await click("nav-fly"); await pause();
   if (process.env.HIL_UI_SCREENSHOT) {

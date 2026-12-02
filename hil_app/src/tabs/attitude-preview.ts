@@ -80,15 +80,40 @@ function build(canvas: HTMLCanvasElement) {
 let preview: ReturnType<typeof build> | undefined;
 const phase = { nadir: "Nadir", slew: "Slew", track: "Tracking" };
 const angles = (roll: number, pitch: number) => `Roll ${fmt(roll, 1, true)}° · Pitch ${fmt(pitch, 1, true)}° · Yaw 0°`;
+const REPLAY_SPEED = 12;
+type AttitudeSample = Pick<Pass["samples"][number], "t" | "mode" | "roll" | "pitch">;
+type Replay = { kind: "loading" | "failed" } | { kind: "playing"; samples: AttitudeSample[]; startedAt: number };
+let replay: Replay | undefined;
 
-export function setupAttitudePreview() {
+async function referenceSlew(): Promise<AttitudeSample[]> {
+  const { default: csv } = await import("../../../AOCS_package/HIL_export/theos2_attitude_cmd.csv?raw");
+  const [header, ...rows] = csv.trim().split(/\r?\n/);
+  const columns = header.split(",");
+  const [time, mode, roll, pitch] = ["time_utc", "mode", "roll_deg", "pitch_deg"].map((name) => columns.indexOf(name));
+  const epoch = Date.parse(rows[0]?.split(",")[time] ?? "") / 1000;
+  const modes = ["nadir", "slew", "track"] as const;
+  const samples = rows.map((row, i) => {
+    const fields = row.split(",");
+    const t = Date.parse(fields[time]) / 1000;
+    const [phase, r, p] = [mode, roll, pitch].map((k) => Number(fields[k]?.trim() || NaN));
+    if (t !== epoch + i || !modes[phase] || !Number.isFinite(r) || !Number.isFinite(p)) throw new Error("Invalid MATLAB attitude sample");
+    return { t, mode: modes[phase], roll: r, pitch: p };
+  });
+  const first = samples.findIndex((sample) => sample.mode === "slew");
+  if (first === -1) throw new Error("No slew in MATLAB pass");
+  let last = samples.length - 1;
+  while (last > first && samples[last].mode === "nadir") last--;
+  return samples.slice(first, last + 2);
+}
+
+export function setupAttitudePreview(orbitReady: () => Promise<void> | undefined) {
   const panel = $("orbit-attitude");
   const button = $("globe-simulate");
-  button.onclick = () => {
-    panel.hidden = !panel.hidden;
-    button.setAttribute("aria-expanded", String(!panel.hidden));
-    button.textContent = panel.hidden ? "Simulate attitude" : "Hide attitude";
-    if (panel.hidden) return;
+  const show = (on: boolean) => {
+    panel.hidden = !on;
+    button.setAttribute("aria-expanded", String(on));
+    button.textContent = !on ? "Simulate attitude" : replay ? "Show UTC attitude" : "Hide attitude";
+    if (!on) return;
     const canvas = $<HTMLCanvasElement>("orbit-attitude-view");
     try {
       preview ??= build(canvas);
@@ -99,25 +124,58 @@ export function setupAttitudePreview() {
     }
     panel.scrollIntoView({ block: "nearest" });
   };
+  button.onclick = () => {
+    const on = Boolean(panel.hidden) || replay !== undefined;
+    replay = undefined;
+    show(on);
+  };
+  $("globe-replay").onclick = async () => {
+    const loading = { kind: "loading" } as const;
+    replay = loading;
+    show(true);
+    try {
+      const [samples] = await Promise.all([referenceSlew(), orbitReady()]);
+      if (replay === loading) replay = { kind: "playing", samples, startedAt: performance.now() };
+    } catch {
+      if (replay === loading) replay = { kind: "failed" };
+    }
+  };
 }
 
 export function showAttitudePreview(now: number, pass: Pass | undefined, error: string | undefined) {
   if ($("orbit-attitude").hidden) return;
+  let samples: AttitudeSample[] | undefined = pass?.samples;
+  let finished = false;
+  if (replay) {
+    samples = undefined;
+    if (replay.kind === "playing") {
+      samples = replay.samples;
+      const first = samples[0].t;
+      const last = samples[samples.length - 1].t;
+      now = Math.min(first + (performance.now() - replay.startedAt) * REPLAY_SPEED / 1000, last);
+      finished = now === last;
+    }
+  }
   const t = Math.floor(now);
-  const i = t - (pass?.samples[0]?.t ?? t);
-  const a = pass?.samples[i];
-  const b = pass?.samples[i + 1];
+  const i = t - (samples?.[0]?.t ?? t);
+  const a = samples?.[i];
+  const b = samples?.[i + 1];
   const f = now - t;
-  const roll = pass ? (a?.roll ?? 0) + (a && b ? (b.roll - a.roll) * f : 0) : NaN;
-  const pitch = pass ? (a?.pitch ?? 0) + (a && b ? (b.pitch - a.pitch) * f : 0) : NaN;
+  const roll = samples ? (a?.roll ?? 0) + (a && b ? (b.roll - a.roll) * f : 0) : NaN;
+  const pitch = samples ? (a?.pitch ?? 0) + (a && b ? (b.pitch - a.pitch) * f : 0) : NaN;
   const scale = num("pass-scale");
   const rigScale = scale > 0 && scale <= 1 ? scale : NaN;
   const status = $("orbit-attitude-status");
-  const current = error ?? (pass ? `${a ? phase[a.mode] : "Nadir · waiting for pass"} · UTC prediction` : "Calculating pass…");
+  const current = replay ? (
+    replay.kind === "failed" ? "MATLAB replay unavailable"
+    : replay.kind === "loading" ? "Loading MATLAB replay…"
+    : finished ? "MATLAB replay complete" : `${phase[a?.mode ?? "nadir"]} · MATLAB replay ×${REPLAY_SPEED}`
+  ) : error ?? (pass ? `${a ? phase[a.mode] : "Nadir · waiting for pass"} · UTC prediction` : "Calculating pass…");
   const text = preview ? current : `3D preview unavailable · ${current}`;
   if (status.textContent !== text) status.textContent = text;
-  $("orbit-satellite-angles").textContent = pass ? angles(roll, pitch) : "—";
-  $("orbit-rig-angles").textContent = !pass ? "—" : Number.isFinite(rigScale)
+  $("orbit-satellite-angles").textContent = samples ? angles(roll, pitch) : "—";
+  $("orbit-rig-angles").textContent = !samples ? "—" : Number.isFinite(rigScale)
     ? `${angles(roll * rigScale, pitch * rigScale)} · ×${scale}` : "Set a valid Scale in Fly";
   preview?.draw(roll, pitch, rigScale);
+  return replay?.kind === "playing" ? now : undefined;
 }
