@@ -590,6 +590,67 @@ try {
   assert.equal(await evaluate("document.getElementById('globe-time').textContent"), "2026-11-04 15:35:54Z");
   assert.equal(await evaluate("document.getElementById('globe-pass').hidden"), false);
   assert.equal(await motionCalls(), beforePreview, "MATLAB playback must issue no motion commands");
+
+  // Orbit replay speed: a new speed goes on from the second shown, Pause holds it.
+  const status = "document.getElementById('orbit-attitude-status').textContent";
+  const globeTime = "document.getElementById('globe-time').textContent";
+  const choose = (id, value) => evaluate(`(() => { const s = document.getElementById(${JSON.stringify(id)}); s.value = ${JSON.stringify(String(value))}; s.dispatchEvent(new Event('change')); })()`);
+  await click("globe-replay");
+  await waitFor(`${status} === 'Slew · MATLAB replay ×12'`);
+  await choose("globe-replay-speed", 2);
+  await waitFor(`${status} === 'Slew · MATLAB replay ×2'`);
+  await evaluate("__test.replayNow += 2000");
+  await waitFor(`${globeTime} === 'MATLAB replay · 2026-11-04 15:34:57Z'`);
+  await click("globe-replay-pause");
+  await waitFor(`${status} === 'Slew · MATLAB replay ×2 · paused'`);
+  await evaluate("__test.replayNow += 5000"); await pause();
+  assert.equal(await evaluate(globeTime), "MATLAB replay · 2026-11-04 15:34:57Z", "a paused replay holds its second");
+  await click("globe-replay-pause");
+  await waitFor(`${status} === 'Slew · MATLAB replay ×2'`);
+  await choose("globe-replay-speed", 12);
+  await click("globe-simulate");
+  assert.equal(await motionCalls(), beforePreview, "replay speed and pause must issue no motion commands");
+
+  // Plot: fly the MATLAB pass now (not at its UTC); the Orbit tab follows the flight.
+  const lastGoal = "__test.calls.filter(c => c.command === 'rw_execute').at(-1).args.goal";
+  await click("connect"); await waitFor("document.getElementById('link-dot').classList.contains('ok')");
+  await click("nav-plot");
+  await evaluate("document.getElementById('plot-rw').open = true");
+  await choose("plot-fly-speed", 2);
+  let flown = await moves();
+  await fill("pass-scale", 1); await click("plot-fly"); await pause();
+  assert.equal(await moves(), flown, "a 28.6° peak must not fly");
+  assert.match(await evaluate("document.getElementById('message').textContent"), /past 25°/);
+  await fill("pass-scale", 0.5); await click("plot-fly");
+  await waitFor(`__test.calls.filter(c => c.command === 'rw_execute').length > ${flown}`);
+  const flightStart = (await calls("rw_execute")).at(-1).args;
+  assert.equal(flightStart.passSecond, undefined, "the MATLAB flight is not tied to UTC seconds");
+  assert.equal(flightStart.goal.mode, "moveto");
+  assert.equal(flightStart.goal.controller, await evaluate("document.getElementById('plot-rw-ctrl').value"));
+  assert.ok(Math.abs(flightStart.goal.roll) < 1e-9 && Math.abs(flightStart.goal.pitch) < 1e-9 && flightStart.goal.yaw === 0);
+  assert.equal(await evaluate("document.getElementById('plot-fly').textContent"), "Cancel flight");
+  await evaluate("__test.replayNow += 2000"); // 4 s of the pass at ×2: 15:34:57, scaled ×0.5
+  await waitFor(`Math.abs(${lastGoal}.roll - (-0.27518695652436 * 0.5 * Math.PI / 180)) < 1e-9`);
+  assert.ok(Math.abs(await evaluate(`${lastGoal}.pitch`) - 0.462594802868023 * 0.5 * Math.PI / 180) < 1e-9);
+  assert.match(await evaluate("document.getElementById('plot-fly-now').textContent"), /^Slew · 0:04 \/ 3:30 of the pass · ×2 · roll -0\.1° pitch \+0\.2°$/);
+  await choose("plot-fly-speed", 5);
+  await click("nav-orbit");
+  await waitFor(`${status} === 'Slew · rig flying MATLAB pass ×5'`);
+  assert.equal(await evaluate(globeTime), "MATLAB replay · 2026-11-04 15:34:57Z", "a new flight speed keeps the second");
+  assert.equal(await evaluate("document.getElementById('globe-replay-speed').value"), "5");
+  assert.equal(await evaluate("document.getElementById('globe-replay-speed').disabled"), true, "the flight's speed is set in Plot");
+  assert.equal(await evaluate("document.getElementById('globe-replay').disabled"), true);
+  await click("globe-replay-pause"); await click("globe-simulate"); await pause();
+  assert.equal(await evaluate("document.getElementById('plot-fly').textContent"), "Cancel flight", "Orbit buttons must not end a flight");
+  await click("nav-plot");
+  await click("plot-rw-stop");
+  await waitFor("document.getElementById('plot-fly').textContent === 'Fly MATLAB pass'");
+  flown = await moves();
+  await evaluate("__test.replayNow += 3000"); await pause(); await pause();
+  assert.equal(await moves(), flown, "RW Stop must end the MATLAB flight");
+  await fill("pass-scale", 0.75);
+  await click("nav-orbit");
+  await click("globe-simulate"); await click("globe-simulate");
   await evaluate("delete __test.replayNow");
   await evaluate("delete __test.now");
   await click("nav-fly"); await pause();
@@ -598,7 +659,7 @@ try {
     await writeFile(process.env.HIL_UI_SCREENSHOT, Buffer.from(data,"base64"));
   }
   assert.deepEqual(errors, []);
-  console.log("PASS: selectors and feedback, Q/R and LQI validation, saved weights, storage recovery, xy/z, manual bounds and late-stop, telemetry, layout, THEOS-2 pass, TLE and Orbit");
+  console.log("PASS: selectors and feedback, Q/R and LQI validation, saved weights, storage recovery, xy/z, manual bounds and late-stop, telemetry, layout, THEOS-2 pass, TLE and Orbit, replay speed and MATLAB flight");
 } finally {
   ws?.close(); chrome.kill("SIGTERM");
   await new Promise(resolve => chrome.once("exit", resolve));

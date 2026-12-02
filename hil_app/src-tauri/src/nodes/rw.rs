@@ -165,6 +165,8 @@ pub async fn rw_execute(
 ) -> Result<(), String> {
     let manual = goal.mode == Mode::Manual;
     let goal = RwGoal::try_from(goal)?;
+    // Hover's goal fields are 0, its setpoint is level
+    let setpoint = (!manual).then_some([goal.roll, goal.pitch, goal.yaw]);
     let mut rw = rig.rw().await?;
     let execute = rw.execute(goal);
     let response = if let Some(second) = pass_second {
@@ -181,6 +183,7 @@ pub async fn rw_execute(
         execute.await
     };
     let stream = response.map_err(status_text)?.into_inner();
+    *rig.rw_setpoint.lock().unwrap() = setpoint;
     rig.follow_goal(Slot::Rw, stream, on_event, |s: &RwStatus| {
         (s.state, s.holding)
     });

@@ -6,7 +6,7 @@ pub mod gate;
 mod tls;
 
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -58,6 +58,10 @@ pub struct Rig {
     pub manual_alive: Mutex<Option<Instant>>,
     pub mass_alive: Mutex<Option<Instant>>,
     pub mass_task: Mutex<Option<JoinHandle<()>>>,
+    /// roll, pitch, yaw (rad) of the last Hover or MoveTo the RW node took
+    /// from this app, None after a Manual one: the setpoint the recorder
+    /// writes, the RW status does not carry it
+    pub rw_setpoint: Arc<Mutex<Option<[f64; 3]>>>,
 }
 
 impl Rig {

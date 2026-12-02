@@ -1,5 +1,6 @@
 import * as THREE from "three";
-import { $, fmt, num, rad } from "../core/dom";
+import { $, fmt, num, rad, remember } from "../core/dom";
+import { attitudeAt, matlabPass, pauseReplay, PREVIEW_SPEEDS, replayNow, setReplaySpeed, startReplay, stopReplay } from "../core/replay";
 import type { Pass } from "../nodes/pass";
 
 function box(w: number, d: number, h: number, color: number) {
@@ -80,39 +81,31 @@ function build(canvas: HTMLCanvasElement) {
 let preview: ReturnType<typeof build> | undefined;
 const phase = { nadir: "Nadir", slew: "Slew", track: "Tracking" };
 const angles = (roll: number, pitch: number) => `Roll ${fmt(roll, 1, true)}° · Pitch ${fmt(pitch, 1, true)}° · Yaw 0°`;
-const REPLAY_SPEED = 12;
-type AttitudeSample = Pick<Pass["samples"][number], "t" | "mode" | "roll" | "pitch">;
-type Replay = { kind: "loading" | "failed" } | { kind: "playing"; samples: AttitudeSample[]; startedAt: number };
-let replay: Replay | undefined;
+/** the MATLAB file is loading or did not load; a playing replay is the shared clock */
+let replayLoad: "loading" | "failed" | undefined;
+let showPanel: ((on: boolean) => void) | undefined;
 
-async function referenceSlew(): Promise<AttitudeSample[]> {
-  const { default: csv } = await import("../../../AOCS_package/HIL_export/theos2_attitude_cmd.csv?raw");
-  const [header, ...rows] = csv.trim().split(/\r?\n/);
-  const columns = header.split(",");
-  const [time, mode, roll, pitch] = ["time_utc", "mode", "roll_deg", "pitch_deg"].map((name) => columns.indexOf(name));
-  const epoch = Date.parse(rows[0]?.split(",")[time] ?? "") / 1000;
-  const modes = ["nadir", "slew", "track"] as const;
-  const samples = rows.map((row, i) => {
-    const fields = row.split(",");
-    const t = Date.parse(fields[time]) / 1000;
-    const [phase, r, p] = [mode, roll, pitch].map((k) => Number(fields[k]?.trim() || NaN));
-    if (t !== epoch + i || !modes[phase] || !Number.isFinite(r) || !Number.isFinite(p)) throw new Error("Invalid MATLAB attitude sample");
-    return { t, mode: modes[phase], roll: r, pitch: p };
-  });
-  const first = samples.findIndex((sample) => sample.mode === "slew");
-  if (first === -1) throw new Error("No slew in MATLAB pass");
-  let last = samples.length - 1;
-  while (last > first && samples[last].mode === "nadir") last--;
-  return samples.slice(first, last + 2);
+function previewSpeed() {
+  const speed = Number($<HTMLSelectElement>("globe-replay-speed").value);
+  return PREVIEW_SPEEDS.includes(speed) ? speed : 12;
+}
+
+/** The rig flies the MATLAB pass: the attitude preview opens to show it */
+export function showFlight() {
+  replayLoad = undefined;
+  showPanel?.(true);
 }
 
 export function setupAttitudePreview(orbitReady: () => Promise<void> | undefined) {
   const panel = $("orbit-attitude");
   const button = $("globe-simulate");
+  const speed = $<HTMLSelectElement>("globe-replay-speed");
+  speed.innerHTML = PREVIEW_SPEEDS.map((v) => `<option value="${v}">×${v}</option>`).join("");
+  const saved = Number(remember("globe-replay-speed"));
+  speed.value = String(PREVIEW_SPEEDS.includes(saved) ? saved : 12);
   const show = (on: boolean) => {
     panel.hidden = !on;
     button.setAttribute("aria-expanded", String(on));
-    button.textContent = !on ? "Simulate attitude" : replay ? "Show UTC attitude" : "Hide attitude";
     if (!on) return;
     const canvas = $<HTMLCanvasElement>("orbit-attitude-view");
     try {
@@ -124,58 +117,87 @@ export function setupAttitudePreview(orbitReady: () => Promise<void> | undefined
     }
     panel.scrollIntoView({ block: "nearest" });
   };
+  showPanel = show;
   button.onclick = () => {
-    const on = Boolean(panel.hidden) || replay !== undefined;
-    replay = undefined;
+    const now = replayNow();
+    // a flight goes on: this only shows or hides the panel
+    if (now?.flight) return show(Boolean(panel.hidden));
+    const on = Boolean(panel.hidden) || now !== undefined || replayLoad !== undefined;
+    replayLoad = undefined;
+    stopReplay();
     show(on);
   };
   $("globe-replay").onclick = async () => {
-    const loading = { kind: "loading" } as const;
-    replay = loading;
+    if (replayNow()?.flight) return;
+    replayLoad = "loading";
+    stopReplay();
     show(true);
     try {
-      const [samples] = await Promise.all([referenceSlew(), orbitReady()]);
-      if (replay === loading) replay = { kind: "playing", samples, startedAt: performance.now() };
+      const [samples] = await Promise.all([matlabPass(), orbitReady()]);
+      if (replayLoad !== "loading" || replayNow()?.flight) return;
+      replayLoad = undefined;
+      startReplay(samples, previewSpeed(), false);
     } catch {
-      if (replay === loading) replay = { kind: "failed" };
+      if (replayLoad === "loading") replayLoad = "failed";
     }
+  };
+  speed.onchange = () => {
+    remember("globe-replay-speed", speed.value);
+    if (!replayNow()?.flight) setReplaySpeed(previewSpeed());
+  };
+  $("globe-replay-pause").onclick = () => {
+    const now = replayNow();
+    if (!now || now.flight) return;
+    if (now.finished) startReplay(now.samples, previewSpeed(), false);
+    else pauseReplay(!now.paused);
   };
 }
 
+/** Draws the attitude panel; returns the replay's pass second while one plays, for the globe */
 export function showAttitudePreview(now: number, pass: Pass | undefined, error: string | undefined) {
-  if ($("orbit-attitude").hidden) return;
-  let samples: AttitudeSample[] | undefined = pass?.samples;
-  let finished = false;
-  if (replay) {
-    samples = undefined;
-    if (replay.kind === "playing") {
-      samples = replay.samples;
-      const first = samples[0].t;
-      const last = samples[samples.length - 1].t;
-      now = Math.min(first + (performance.now() - replay.startedAt) * REPLAY_SPEED / 1000, last);
-      finished = now === last;
-    }
+  const replay = replayNow();
+  const pause = $<HTMLButtonElement>("globe-replay-pause");
+  const speed = $<HTMLSelectElement>("globe-replay-speed");
+  pause.hidden = !replay || replay.flight;
+  if (replay && !replay.flight) {
+    const label = replay.finished ? "↻ Again" : replay.paused ? "▶ Play" : "❚❚ Pause";
+    if (pause.textContent !== label) pause.textContent = label;
   }
-  const t = Math.floor(now);
-  const i = t - (samples?.[0]?.t ?? t);
-  const a = samples?.[i];
-  const b = samples?.[i + 1];
-  const f = now - t;
-  const roll = samples ? (a?.roll ?? 0) + (a && b ? (b.roll - a.roll) * f : 0) : NaN;
-  const pitch = samples ? (a?.pitch ?? 0) + (a && b ? (b.pitch - a.pitch) * f : 0) : NaN;
+  speed.disabled = !!replay?.flight;
+  $<HTMLButtonElement>("globe-replay").disabled = !!replay?.flight;
+  if (replay?.flight && speed.value !== String(replay.speed)) {
+    speed.value = String(replay.speed); // FLY_SPEEDS are all preview speeds
+  } else if (!replay?.flight && speed.value !== String(previewSpeed())) {
+    speed.value = String(previewSpeed());
+  }
+  const replaying = replay !== undefined || replayLoad !== undefined;
+  const button = $("globe-simulate");
+  const panel = $("orbit-attitude");
+  const text = panel.hidden ? "Simulate attitude" : replay?.flight ? "Hide attitude" : replaying ? "Show UTC attitude" : "Hide attitude";
+  if (button.textContent !== text) button.textContent = text;
+  if (panel.hidden) return replay?.t;
+
+  const samples = replay ? replay.samples : replayLoad ? undefined : pass?.samples;
+  const t = replay ? replay.t : now;
+  const inside = samples && t >= samples[0].t && t <= samples[samples.length - 1].t;
+  const a = samples && inside ? attitudeAt(samples, t) : undefined;
+  const roll = samples ? (a?.roll ?? 0) : NaN;
+  const pitch = samples ? (a?.pitch ?? 0) : NaN;
   const scale = num("pass-scale");
   const rigScale = scale > 0 && scale <= 1 ? scale : NaN;
   const status = $("orbit-attitude-status");
-  const current = replay ? (
-    replay.kind === "failed" ? "MATLAB replay unavailable"
-    : replay.kind === "loading" ? "Loading MATLAB replay…"
-    : finished ? "MATLAB replay complete" : `${phase[a?.mode ?? "nadir"]} · MATLAB replay ×${REPLAY_SPEED}`
-  ) : error ?? (pass ? `${a ? phase[a.mode] : "Nadir · waiting for pass"} · UTC prediction` : "Calculating pass…");
-  const text = preview ? current : `3D preview unavailable · ${current}`;
-  if (status.textContent !== text) status.textContent = text;
+  const source = replay?.flight ? "rig flying MATLAB pass" : "MATLAB replay";
+  const current = replay
+    ? replay.finished ? `${source} complete`
+      : `${phase[a?.mode ?? "nadir"]} · ${source} ×${replay.speed}${replay.paused ? " · paused" : ""}`
+    : replayLoad === "failed" ? "MATLAB replay unavailable"
+    : replayLoad === "loading" ? "Loading MATLAB replay…"
+    : error ?? (pass ? `${a ? phase[a.mode] : "Nadir · waiting for pass"} · UTC prediction` : "Calculating pass…");
+  const shown = preview ? current : `3D preview unavailable · ${current}`;
+  if (status.textContent !== shown) status.textContent = shown;
   $("orbit-satellite-angles").textContent = samples ? angles(roll, pitch) : "—";
   $("orbit-rig-angles").textContent = !samples ? "—" : Number.isFinite(rigScale)
     ? `${angles(roll * rigScale, pitch * rigScale)} · ×${scale}` : "Set a valid Scale in Fly";
   preview?.draw(roll, pitch, rigScale);
-  return replay?.kind === "playing" ? now : undefined;
+  return replay?.t;
 }

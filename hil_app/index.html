@@ -311,6 +311,8 @@
             <button id="globe-gs-view" class="compact">View TT&amp;C</button>
             <button id="globe-simulate" class="compact" type="button" aria-controls="orbit-attitude" aria-expanded="false">Simulate attitude</button>
             <button id="globe-replay" class="compact" type="button" aria-controls="orbit-attitude">Replay MATLAB pass</button>
+            <label>Speed <select id="globe-replay-speed" aria-label="MATLAB replay speed"></select></label>
+            <button id="globe-replay-pause" class="compact" type="button" hidden>❚❚ Pause</button>
           </div>
           <span id="globe-sat" class="globe-label" hidden>THEOS-2</span>
           <span id="globe-gs" class="globe-label gs" hidden>TT&amp;C</span>
@@ -358,6 +360,16 @@
                 <button id="plot-rw-move" class="primary">Apply Move</button>
                 <button id="plot-rw-stop" class="danger">RW Stop</button>
               </div>
+            </div>
+            <!-- the MATLAB pass flown now, not at its UTC: a tracking test; the Orbit tab follows it -->
+            <div class="plot-fly">
+              <strong>Fly MATLAB pass</strong>
+              <label class="inline">Speed
+                <select id="plot-fly-speed" aria-label="MATLAB flight speed"></select>
+              </label>
+              <span class="muted small">Scale <b id="plot-fly-scale">—</b> (Fly tab)</span>
+              <button id="plot-fly" class="primary">Fly MATLAB pass</button>
+              <div id="plot-fly-now" class="small grow" role="status"></div>
             </div>
             <div class="muted small plot-rw-reason" id="plot-rw-reason"></div>
           </details>
