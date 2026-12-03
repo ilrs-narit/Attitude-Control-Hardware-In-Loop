@@ -88,7 +88,7 @@ unticked, or when CelesTrak does not answer in 10 s, the **TLE** field is used
 2026-11-03. The summary shows its age; an old TLE puts the pass seconds off.
 **Scale** multiplies roll and pitch: the node faults at 30° (`MAX_TILT`, not
 measured on the air bearing yet), so a scaled peak past 25° does not start.
-RW Stop, STOP ALL, any other RW goal, Wheel Fail, a fault, a lost goal stream,
+RW Stop, STOP ALL, any other RW goal, a fault, a lost goal stream,
 a missed UTC sample, a rig connection change or the app going to the background
 cancels it, armed or running. **Cancel pass** leaves a running rig on its last
 angle. SDRE and NMPC reset with every

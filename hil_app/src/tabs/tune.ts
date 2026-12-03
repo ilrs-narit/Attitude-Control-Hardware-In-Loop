@@ -73,7 +73,7 @@ async function setWeights(controller: string) {
   if (![...weights.q, ...weights.r].every((v) => Number.isFinite(v) && v > 0)) return say(`${controller}: Q and R must be above zero`);
   const isMpc = controller === "mpc";
   const limits = isMpc ? readMpcLimits() : null;
-  if (isMpc && !limits) return say(`MPC: each wheel needs −${MAX_TORQUE_NM} ≤ min ≤ 0 ≤ max ≤ ${MAX_TORQUE_NM} Nm and min < max`);
+  if (isMpc && !limits) return say(`MPC: each wheel needs −${MAX_TORQUE_NM} ≤ min ≤ 0 ≤ max ≤ ${MAX_TORQUE_NM} Nm (min = max = 0 holds that wheel)`);
   const button = $<HTMLButtonElement>(`set-${controller}`);
   button.disabled = true;
   try {
@@ -178,7 +178,7 @@ function readMpcLimits(): MpcLimits | null {
   const limits: MpcLimits = { u_min: nums("mpc-umin", 4), u_max: nums("mpc-umax", 4) };
   const valid = limits.u_min.every((low, k) => {
     const high = limits.u_max[k];
-    return Number.isFinite(low) && Number.isFinite(high) && low >= -MAX_TORQUE_NM && low <= 0 && high >= 0 && high <= MAX_TORQUE_NM && low < high;
+    return Number.isFinite(low) && Number.isFinite(high) && low >= -MAX_TORQUE_NM && low <= 0 && high >= 0 && high <= MAX_TORQUE_NM;
   });
   return valid ? limits : null;
 }

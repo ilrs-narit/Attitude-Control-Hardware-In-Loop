@@ -131,9 +131,9 @@ def mpc_limits_error(s):
     if len(s.u_min) != 4 or len(s.u_max) != 4:
         return "MPC: expected four minimum and four maximum torques"
     for wheel, (low, high) in enumerate(zip(s.u_min, s.u_max), 1):
-        # written so NaN fails: 0 Nm must stay reachable, and the range must not be empty
-        if not (-MAX_TORQUE_NM <= low <= 0 <= high <= MAX_TORQUE_NM and low < high):
-            return f"MPC wheel {wheel}: need -{MAX_TORQUE_NM} <= min <= 0 <= max <= {MAX_TORQUE_NM} Nm and min < max"
+        # written so NaN fails: 0 Nm must stay reachable; min = max = 0 holds that wheel at 0 Nm
+        if not -MAX_TORQUE_NM <= low <= 0 <= high <= MAX_TORQUE_NM:
+            return f"MPC wheel {wheel}: need -{MAX_TORQUE_NM} <= min <= 0 <= max <= {MAX_TORQUE_NM} Nm"
     return ""
 
 
@@ -406,12 +406,8 @@ class RWControlNode:
             if fault:
                 raise GoalRefused(fault)
             if state != MANUAL:
-                if sum(self.failed) > 1:
-                    raise GoalRefused("attitude control needs at least three working wheels")
-                if controller in (SDRE, NMPC) and any(self.failed):
-                    raise GoalRefused("SDRE and NMPC need all four wheels; clear Wheel Fail first")
                 if controller in (MPC, EXMPC, SDRE, NMPC) and controller not in self.prepared:
-                    raise GoalRefused("Apply this controller's weights before starting (again after Wheel Fail changes)")
+                    raise GoalRefused("Apply this controller's weights before starting")
                 if controller in (SDRE, NMPC):
                     self.prepared[controller].reset()
             self.goal += 1
@@ -504,38 +500,54 @@ class RWControlNode:
             self.set_lqr_weights(weights)
             return
         with self.config_lock:
-            if sum(self.failed) > 1:
-                raise ValueError("attitude control needs at least three working wheels")
-            candidate = ReactionWheelControl(sf=round(1 / CONTROL_PERIOD))
-            candidate.use_wheels(tuple(k + 1 for k, failed in enumerate(self.failed) if not failed))
-            q, r = np.diag(weights[:6]), np.diag(weights[6:])
-            try:
-                if kind == MPC:
-                    candidate.MPC_formulation(q, r, N=10, u_max=list(self.mpc_limits.u_max),
-                                              u_min=list(self.mpc_limits.u_min))
-                elif exmpc_choice == rw_control_pb2.EXMPC_EXACT_N1:
-                    candidate.exMPC_formulation(q, r, N=1)
-                    print("exMPC: N=1 as chosen", flush=True)
-                else:
-                    try:  # a PWA saved by tools/build_exmpc.py, never solved here (Julia, minutes)
-                        candidate.exMPC_formulation(q, r, N=EXMPC_N, solve=False)
-                        print(f"exMPC: N={EXMPC_N} from {candidate.exmpc_file.name}", flush=True)
-                    except FileNotFoundError:
-                        if exmpc_choice == rw_control_pb2.EXMPC_SAVED_N3:
-                            candidate = None
-                        else:
-                            candidate.exMPC_formulation(q, r, N=1)
-                            print(f"exMPC: no saved N={EXMPC_N} solution for these weights, using N=1", flush=True)
-            except Exception as error:
-                raise ValueError(f"controller formulation failed: {error}") from error
-            if candidate is None:
-                raise ValueError(f"no saved N={EXMPC_N} pdaqp solution for these weights; "
-                                 "solve one with tools/build_exmpc.py or choose Auto or N=1")
+            candidate = self._formulate(kind, weights, exmpc_choice, self.failed)
             with self.lock:
                 self.prepared[kind] = candidate
                 self.controller_weights[kind] = tuple(weights)
                 if kind == EXMPC:
                     self.exmpc_choice = exmpc_choice
+
+    def _formulate(self, kind, weights, exmpc_choice, failed):
+        """An MPC or exMPC for the working wheels. Caller holds self.config_lock
+
+        Args:
+            kind: MPC or EXMPC
+            weights (tuple): six Q and four R
+            exmpc_choice: exMPC only, rw_control_pb2.ExmpcChoice
+            failed (tuple): the 4 Wheel Fail flags
+
+        Returns:
+            ReactionWheelControl: formulated, ready for MPC_controller or exMPC_controller
+
+        Raises:
+            ValueError: no formulation for these weights and wheels
+        """
+        candidate = ReactionWheelControl(sf=round(1 / CONTROL_PERIOD))
+        candidate.use_wheels(tuple(k + 1 for k, fail in enumerate(failed) if not fail))
+        q, r = np.diag(weights[:6]), np.diag(weights[6:])
+        try:
+            if kind == MPC:
+                candidate.MPC_formulation(q, r, N=10, u_max=list(self.mpc_limits.u_max),
+                                          u_min=list(self.mpc_limits.u_min))
+            elif exmpc_choice == rw_control_pb2.EXMPC_EXACT_N1:
+                candidate.exMPC_formulation(q, r, N=1)
+                print("exMPC: N=1 as chosen", flush=True)
+            else:
+                try:  # a PWA saved by tools/build_exmpc.py, never solved here (Julia, minutes)
+                    candidate.exMPC_formulation(q, r, N=EXMPC_N, solve=False)
+                    print(f"exMPC: N={EXMPC_N} from {candidate.exmpc_file.name}", flush=True)
+                except FileNotFoundError:
+                    if exmpc_choice == rw_control_pb2.EXMPC_SAVED_N3:
+                        candidate = None
+                    else:
+                        candidate.exMPC_formulation(q, r, N=1)
+                        print(f"exMPC: no saved N={EXMPC_N} solution for these weights, using N=1", flush=True)
+        except Exception as error:
+            raise ValueError(f"controller formulation failed: {error}") from error
+        if candidate is None:
+            raise ValueError(f"no saved N={EXMPC_N} pdaqp solution for these weights; "
+                             "solve one with tools/build_exmpc.py or choose Auto or N=1")
+        return candidate
 
     def set_mpc_limits(self, limits):
         """New online MPC torque limits, kept across Apply and Wheel Fail changes.
@@ -565,8 +577,6 @@ class RWControlNode:
         kept = type(settings)()
         kept.CopyFrom(settings)
         with self.config_lock:
-            if any(self.failed):
-                raise ValueError("SDRE and NMPC need all four wheels; clear Wheel Fail first")
             solver = self.prepared.get(kind)
             if solver is None or not solver.alive:
                 fresh = NonlinearSolver(kind, kept)  # takes seconds, no lock: the running goal goes on
@@ -588,20 +598,41 @@ class RWControlNode:
         self.prepared.clear()
 
     def set_failures(self, failed):
+        """New Wheel Fail flags. The running goal goes on: failed wheels get 0 Nm
+        from the next step (see _step), whatever the controller. PD, LQR and an
+        applied MPC / exMPC are rebuilt for the working wheels from their
+        settings; one that cannot be (two working wheels leave an axis without
+        control) keeps its old model. SDRE and NMPC keep their 4-wheel model
+
+        Args:
+            failed (sequence): 4 flags, True = that wheel gets 0 Nm
+        """
+        failed = tuple(bool(fail) for fail in failed)
         with self.config_lock:
+            with self.lock:
+                gains, lqr_weights = self.pd_gains, self.controller_weights[LQR]
+                applied = {kind: (self.controller_weights[kind], self.exmpc_choice)
+                           for kind in (MPC, EXMPC) if kind in self.prepared}
             candidate = ReactionWheelControl(sf=round(1 / CONTROL_PERIOD))
             candidate.use_wheels(tuple(k + 1 for k, fail in enumerate(failed) if not fail))
-            gains = self.pd_gains
             candidate.PD_gain_setter(gains.wn_x, gains.wn_y, gains.wn_z, gains.zeta_x, gains.zeta_y, gains.zeta_z)
-            weights = self.controller_weights[LQR]
-            gain = None
-            if sum(failed) <= 1:
-                gain, _, _, _ = candidate.LQR_gain_calculation(np.diag(weights[:6]), np.diag(weights[6:]))
+            try:
+                gain, _, _, _ = candidate.LQR_gain_calculation(np.diag(lqr_weights[:6]), np.diag(lqr_weights[6:]))
+                gain = np.asarray(gain, float) if np.all(np.isfinite(gain)) else None
+            except Exception as error:  # control raises its own error types
+                print(f"Wheel Fail: LQR keeps its old gain: {error}", flush=True)
+                gain = None
+            rebuilt = {}
+            for kind, (weights, choice) in applied.items():
+                try:
+                    rebuilt[kind] = self._formulate(kind, weights, choice, failed)
+                except ValueError as error:
+                    print(f"Wheel Fail: {'MPC' if kind == MPC else 'exMPC'} keeps its old model: {error}", flush=True)
             with self.lock:
-                if self.state != STOP:
-                    self._stop("Wheel Fail changed; controller stopped")
-                self.failed, self.control, self.lqr_gain = tuple(failed), candidate, gain
-                self._clear_prepared()
+                self.failed, self.control = failed, candidate
+                if gain is not None:
+                    self.lqr_gain = gain
+                self.prepared.update(rebuilt)
 
     def _weights_message(self, kind):
         """The weights in use; for exMPC also its horizon and saved solution. Caller holds self.lock"""
