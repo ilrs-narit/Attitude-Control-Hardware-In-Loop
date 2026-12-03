@@ -137,22 +137,15 @@ export function setupRw() {
   setupMatlabFly();
   setupPlotRw();
   $("set-failures").onclick = async () => {
+    // the running goal, pass or MATLAB flight goes on: the node zeroes the failed wheels from its next step
     const button = $<HTMLButtonElement>("set-failures");
     button.disabled = true;
-    const passLate = stopPass(), flightLate = stopMatlabFly();
-    const late = passLate || flightLate ? Promise.all([passLate, flightLate]) : undefined;
     try {
       const failed = [1, 2, 3, 4].map((k) => $<HTMLInputElement>(`fail-${k}`).checked);
-      if (late) await late;
       if (!isConnected()) return say("Wheel Fail: connect to the rig first");
       await invoke<boolean[]>("set_wheel_failures", { failed });
-      live.rwRequested = "STOP";
-      document.querySelectorAll<HTMLInputElement>('input[name="rw-state"]').forEach((r) => (r.checked = r.value === "STOP"));
-      say(failed.some(Boolean)
-        ? "Wheel Fail confirmed. Reapply MPC/exMPC weights before restarting. SDRE and NMPC need all four wheels."
-        : "Wheel Fail confirmed. Reapply MPC/exMPC/SDRE/NMPC settings before restarting.");
+      say("Wheel Fail confirmed. RW control goes on with the working wheels.");
     } catch (e) {
-      if (late && isConnected()) await rwStop();
       say(`Wheel Fail refused: ${e}`);
     }
     finally { button.disabled = false; }

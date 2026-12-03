@@ -116,7 +116,7 @@ try {
         if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
         if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; if (t.amb.mode === 'z') Object.assign(t.amb, {z_batch_target_s:args.goal.z?.batch_s ?? 60,z_period_s:args.goal.z?.period_s ?? .25,z_kr:args.goal.z?.kr ?? [.04,.04,.04],z_batch_s:37.5,z_samples:150,z_rank:3,z_condition:2e4,z_tilt_span:[3.2,1.8],z_result:'CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm'}); t.amb.homing=!!args.goal.home_all; t.emit(); return; }
         if (command === 'amb_stop') { t.amb.state='STOP'; t.emit(); return 'AMB stopped'; }
-        if (command === 'set_wheel_failures') { t.failed=args.failed; t.rw.state='STOP'; t.emit(); return t.failed; }
+        if (command === 'set_wheel_failures') { t.failed=args.failed; t.emit(); return t.failed; }
         if (command === 'mass_move' && t.holdMass) return new Promise(resolve => t.releaseMass=resolve);
         if (command === 'stop_all') { t.rw.state=t.amb.state='STOP'; t.emit(); return {ok:true,lines:['stopped']}; }
       }
@@ -154,6 +154,9 @@ try {
   await click("set-failures"); await pause();
   assert.deepEqual((await calls("set_wheel_failures")).at(-1).args.failed, [false,true,false,false]);
   assert.match(await evaluate("document.getElementById('failure-confirmation').textContent"), /M2/);
+  assert.equal(await evaluate("document.querySelector('input[name=rw-state]:checked').value"), "HOVER", "Wheel Fail keeps RW control running");
+  assert.equal(await evaluate("__test.rw.state"), "HOVER");
+  await radio("rw-state", "STOP"); await pause();
   await click("nav-tune");
   await fill("wn-x", -1); await click("set-gains");
   assert.equal((await calls("set_pd_gains")).length, 0);
@@ -201,6 +204,10 @@ try {
   assert.equal((await calls("set_controller_weights")).length, weightCalls + 1);
   const mpcLimits = (await calls("set_mpc_limits")).at(-1).args.limits;
   assert.deepEqual(mpcLimits.u_max, [0.05,0.02,0.05,0.05]); assert.deepEqual(mpcLimits.u_min, [-0.05,-0.05,-0.05,-0.01]);
+  await fill("mpc-umin-2", 0); await fill("mpc-umax-2", 0); await click("set-mpc"); await pause();
+  const zeroWheel = (await calls("set_mpc_limits")).at(-1).args.limits;
+  assert.deepEqual([zeroWheel.u_min[2], zeroWheel.u_max[2]], [0, 0], "min = max = 0 holds a wheel at 0 Nm");
+  await fill("mpc-umin-2", -0.05); await fill("mpc-umax-2", 0.05); await click("set-mpc"); await pause();
   await fill("sdre-tau", 0.06); await click("set-sdre"); await pause();
   assert.equal((await calls("set_sdre_settings")).length, 0);
   await fill("sdre-tau", 0.04); await click("set-sdre"); await pause();
@@ -291,11 +298,12 @@ try {
   await evaluate("__test.holdPassGoal=true"); await click("pass-fly"); await waitFor(armed);
   await tick(2); await waitFor("typeof __test.releasePassGoal === 'function'");
   const failures = (await calls("set_wheel_failures")).length;
-  await click("set-failures"); await pause();
-  assert.equal((await calls("set_wheel_failures")).length, failures, "Wheel Fail must follow the pending MoveTo");
-  await evaluate("__test.holdPassGoal=false; __test.releasePassGoal()");
+  await click("set-failures");
   await waitFor("document.getElementById('message').textContent.includes('Wheel Fail confirmed')");
-  assert.equal(await evaluate("__test.rw.state"), "STOP");
+  assert.equal((await calls("set_wheel_failures")).length, failures + 1, "Wheel Fail must not wait for the pass");
+  assert.ok(await evaluate(armed), "Wheel Fail must not cancel the pass");
+  await evaluate("__test.holdPassGoal=false; __test.releasePassGoal()");
+  await click("rw-stop"); await waitFor(`!(${armed}) && __test.rw.state === 'STOP'`);
 
   await evaluate("__test.holdPassGoal=true; delete __test.releasePassGoal");
   await click("pass-fly"); await waitFor(armed); await tick(2);
