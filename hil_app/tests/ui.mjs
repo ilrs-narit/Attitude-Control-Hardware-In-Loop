@@ -146,8 +146,9 @@ try {
   assert.equal(await evaluate("document.querySelectorAll('#pd-sliders input[type=range]').length"), 6);
   assert.equal(await evaluate("document.querySelectorAll('#rw-weight-cards input[type=number]').length"), 38);
   assert.equal(await evaluate("document.querySelectorAll('#manual-masses input[type=number]').length"), 24);
-  assert.equal(await evaluate("document.getElementById('battery-voltage').textContent"), "14.70 V");
-  assert.equal(await evaluate("document.getElementById('total-power').textContent"), "10.00 W");
+  // the first wheel message lands up to one mock tick (100 ms) after connect, later on a slow runner
+  await waitFor("document.getElementById('battery-voltage').textContent === '14.70 V'");
+  await waitFor("document.getElementById('total-power').textContent === '10.00 W'");
   await radio("rw-state", "HOVER"); await pause();
   assert.match(await evaluate("document.getElementById('rw-confirmation').textContent"), /confirmed: HOVER/);
   await evaluate("document.getElementById('fail-2').checked=true");
