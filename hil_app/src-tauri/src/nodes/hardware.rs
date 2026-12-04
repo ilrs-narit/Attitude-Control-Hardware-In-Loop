@@ -266,6 +266,20 @@ pub async fn mass_stop(rig: State<'_, Rig>, motor: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// The yaw of now becomes 0 for every client of the hardware node. The node
+/// refuses while the wheels get torque commands. Returns the sensor yaw, rad,
+/// that is now 0
+#[tauri::command]
+pub async fn zero_yaw(rig: State<'_, Rig>) -> Result<f64, String> {
+    use crate::pb::hardware::ZeroYawCommand;
+    let mut hw = rig.hw().await?;
+    let reply = tokio::time::timeout(COMMAND_TIMEOUT, hw.zero_yaw(ZeroYawCommand {}))
+        .await
+        .map_err(|_| "zero yaw timed out")?
+        .map_err(status_text)?;
+    Ok(reply.into_inner().offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

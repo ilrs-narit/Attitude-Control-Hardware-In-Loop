@@ -25,37 +25,41 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n(hil_interface/grpc_gen/amb_control.proto\x12\x12hil.amb_control.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"G\n\nAMBWeights\x12\t\n\x01q\x18\x01 \x03(\x01\x12\t\n\x01r\x18\x02 \x03(\x01\x12\x0e\n\x06\x64u_max\x18\x03 \x01(\x01\x12\x13\n\x0b\x64_track_tol\x18\x04 \x01(\x01\"b\n\x0c\x41MBZSettings\x12\n\n\x02kr\x18\x01 \x03(\x01\x12\x0f\n\x07\x62\x61tch_s\x18\x02 \x01(\x01\x12\x10\n\x08period_s\x18\x03 \x01(\x01\x12\x0e\n\x06\x64u_max\x18\x04 \x01(\x01\x12\x13\n\x0b\x64_track_tol\x18\x05 \x01(\x01\"\x9c\x02\n\x07\x41MBGoal\x12\x0c\n\x04roll\x18\x01 \x01(\x01\x12\r\n\x05pitch\x18\x02 \x01(\x01\x12\x35\n\ncontroller\x18\x03 \x01(\x0e\x32!.hil.amb_control.v1.AMBController\x12\x14\n\x0cpost_balance\x18\x04 \x01(\x08\x12/\n\x07weights\x18\x05 \x01(\x0b\x32\x1e.hil.amb_control.v1.AMBWeights\x12)\n\x04mode\x18\x06 \x01(\x0e\x32\x1b.hil.amb_control.v1.AMBMode\x12\x0b\n\x03\x61\x63\x63\x18\x07 \x01(\r\x12+\n\x01z\x18\t \x01(\x0b\x32 .hil.amb_control.v1.AMBZSettingsJ\x04\x08\x08\x10\tR\x0blqi_weights\"\x86\x05\n\tAMBStatus\x12*\n\x06header\x18\x01 \x01(\x0b\x32\x1a.hil.amb_control.v1.Header\x12+\n\x05state\x18\x02 \x01(\x0e\x32\x1c.hil.amb_control.v1.AMBState\x12\x0e\n\x06reason\x18\x03 \x01(\t\x12\x0c\n\x04goal\x18\x04 \x01(\x04\x12\r\n\x05\x63ycle\x18\x05 \x01(\x04\x12\x10\n\x08tracking\x18\x06 \x01(\x08\x12\x10\n\x08roll_est\x18\x07 \x01(\x01\x12\x11\n\tpitch_est\x18\x08 \x01(\x01\x12\x0f\n\x07targets\x18\t \x03(\x01\x12\x11\n\tcentering\x18\n \x01(\x08\x12\x0c\n\x04\x62usy\x18\x0b \x03(\r\x12\x35\n\ncontroller\x18\x0c \x01(\x0e\x32!.hil.amb_control.v1.AMBController\x12\x0f\n\x07zeroing\x18\r \x01(\x08\x12\x0e\n\x06homing\x18\x0e \x01(\x08\x12)\n\x04mode\x18\x0f \x01(\x0e\x32\x1b.hil.amb_control.v1.AMBMode\x12\x0f\n\x07\x63om_est\x18\x10 \x03(\x01\x12\x16\n\x0e\x63om_identified\x18\x11 \x01(\x08\x12\x0b\n\x03\x61\x63\x63\x18\x12 \x01(\r\x12\x13\n\x0b\x63om_nominal\x18\x13 \x03(\x01\x12\x11\n\tz_batch_s\x18\x14 \x01(\x01\x12\x11\n\tz_samples\x18\x15 \x01(\r\x12\x0e\n\x06z_rank\x18\x16 \x01(\r\x12\x13\n\x0bz_condition\x18\x17 \x01(\x01\x12\x13\n\x0bz_tilt_span\x18\x18 \x03(\x01\x12\x0e\n\x06z_note\x18\x19 \x01(\t\x12\x10\n\x08z_result\x18\x1a \x01(\t\x12\x18\n\x10z_batch_target_s\x18\x1b \x01(\x01\x12\x12\n\nz_period_s\x18\x1c \x01(\x01\x12\x0c\n\x04z_kr\x18\x1d \x03(\x01\"\x10\n\x0e\x41MBStopRequest\"\x10\n\x0e\x41MBZeroRequest\"\x10\n\x0e\x41MBHomeRequest\"\x12\n\x10\x41MBStatusRequest*)\n\x08\x41MBState\x12\x0c\n\x08\x41MB_STOP\x10\x00\x12\x0f\n\x0b\x41MB_BALANCE\x10\x01*)\n\rAMBController\x12\x0b\n\x07\x41MB_MPC\x10\x00\x12\x0b\n\x07\x41MB_LQI\x10\x01* \n\x07\x41MBMode\x12\n\n\x06\x41MB_XY\x10\x00\x12\t\n\x05\x41MB_Z\x10\x01\x32\xa4\x03\n\x11\x41MBControlService\x12X\n\x0fSubscribeStatus\x12$.hil.amb_control.v1.AMBStatusRequest\x1a\x1d.hil.amb_control.v1.AMBStatus0\x01\x12N\n\x07HomeAll\x12\".hil.amb_control.v1.AMBHomeRequest\x1a\x1d.hil.amb_control.v1.AMBStatus0\x01\x12Q\n\nZeroMasses\x12\".hil.amb_control.v1.AMBZeroRequest\x1a\x1d.hil.amb_control.v1.AMBStatus0\x01\x12G\n\x07\x45xecute\x12\x1b.hil.amb_control.v1.AMBGoal\x1a\x1d.hil.amb_control.v1.AMBStatus0\x01\x12I\n\x04Stop\x12\".hil.amb_control.v1.AMBStopRequest\x1a\x1d.hil.amb_control.v1.AMBStatusb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n(hil_interface/grpc_gen/amb_control.proto\x12\x12hil.amb_control.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"@\n\x06Header\x12)\n\x05stamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"G\n\nAMBWeights\x12\t\n\x01q\x18\x01 \x03(\x01\x12\t\n\x01r\x18\x02 \x03(\x01\x12\x0e\n\x06\x64u_max\x18\x03 \x01(\x01\x12\x13\n\x0b\x64_track_tol\x18\x04 \x01(\x01\"b\n\x0c\x41MBZSettings\x12\n\n\x02kr\x18\x01 \x03(\x01\x12\x0f\n\x07\x62\x61tch_s\x18\x02 \x01(\x01\x12\x10\n\x08period_s\x18\x03 \x01(\x01\x12\x0e\n\x06\x64u_max\x18\x04 \x01(\x01\x12\x13\n\x0b\x64_track_tol\x18\x05 \x01(\x01\"\xf8\x03\n\x0bRlsSettings\x12\x11\n\trail_axes\x18\x01 \x03(\x01\x12\x15\n\rwheel_inertia\x18\x02 \x03(\x01\x12\x13\n\x0b\x64\x65sired_com\x18\x03 \x03(\x01\x12\x15\n\x08window_s\x18\x04 \x01(\x01H\x00\x88\x01\x01\x12\x12\n\x05min_s\x18\x05 \x01(\x01H\x01\x88\x01\x01\x12\x12\n\x05max_s\x18\x06 \x01(\x01H\x02\x88\x01\x01\x12\x15\n\x08stable_s\x18\x07 \x01(\x01H\x03\x88\x01\x01\x12\x1b\n\x0eregression_std\x18\x08 \x01(\x01H\x04\x88\x01\x01\x12\x1a\n\rmax_condition\x18\t \x01(\x01H\x05\x88\x01\x01\x12\x1f\n\x12max_prediction_nis\x18\n \x01(\x01H\x06\x88\x01\x01\x12\x11\n\x04gain\x18\x0b \x01(\x01H\x07\x88\x01\x01\x12\x15\n\x08max_step\x18\x0c \x01(\x01H\x08\x88\x01\x01\x12\x15\n\x08settle_s\x18\r \x01(\x01H\t\x88\x01\x01\x12\x1a\n\rcom_tolerance\x18\x0e \x01(\x01H\n\x88\x01\x01\x42\x0b\n\t_window_sB\x08\n\x06_min_sB\x08\n\x06_max_sB\x0b\n\t_stable_sB\x11\n\x0f_regression_stdB\x10\n\x0e_max_conditionB\x15\n\x13_max_prediction_nisB\x07\n\x05_gainB\x0b\n\t_max_stepB\x0b\n\t_settle_sB\x10\n\x0e_com_tolerance\"\x80\x01\n\tRlsStatus\x12\r\n\x05phase\x18\x01 \x01(\t\x12\x0e\n\x06\x64\x65tail\x18\x02 \x01(\t\x12\x0c\n\x04rank\x18\x03 \x01(\r\x12\x0f\n\x07windows\x18\x04 \x01(\r\x12\x13\n\x0b\x61\x64justments\x18\x05 \x01(\r\x12\x0f\n\x07\x63om_std\x18\x06 \x03(\x01\x12\x0f\n\x07inertia\x18\x07 \x03(\x01\"\xca\x02\n\x07\x41MBGoal\x12\x0c\n\x04roll\x18\x01 \x01(\x01\x12\r\n\x05pitch\x18\x02 \x01(\x01\x12\x35\n\ncontroller\x18\x03 \x01(\x0e\x32!.hil.amb_control.v1.AMBController\x12\x14\n\x0cpost_balance\x18\x04 \x01(\x08\x12/\n\x07weights\x18\x05 \x01(\x0b\x32\x1e.hil.amb_control.v1.AMBWeights\x12)\n\x04mode\x18\x06 \x01(\x0e\x32\x1b.hil.amb_control.v1.AMBMode\x12\x0b\n\x03\x61\x63\x63\x18\x07 \x01(\r\x12+\n\x01z\x18\t \x01(\x0b\x32 .hil.amb_control.v1.AMBZSettings\x12,\n\x03rls\x18\n \x01(\x0b\x32\x1f.hil.amb_control.v1.RlsSettingsJ\x04\x08\x08\x10\tR\x0blqi_weights\"\xb2\x05\n\tAMBStatus\x12*\n\x06header\x18\x01 \x01(\x0b\x32\x1a.hil.amb_control.v1.Header\x12+\n\x05state\x18\x02 \x01(\x0e\x32\x1c.hil.amb_control.v1.AMBState\x12\x0e\n\x06reason\x18\x03 \x01(\t\x12\x0c\n\x04goal\x18\x04 \x01(\x04\x12\r\n\x05\x63ycle\x18\x05 \x01(\x04\x12\x10\n\x08tracking\x18\x06 \x01(\x08\x12\x10\n\x08roll_est\x18\x07 \x01(\x01\x12\x11\n\tpitch_est\x18\x08 \x01(\x01\x12\x0f\n\x07targets\x18\t \x03(\x01\x12\x11\n\tcentering\x18\n \x01(\x08\x12\x0c\n\x04\x62usy\x18\x0b \x03(\r\x12\x35\n\ncontroller\x18\x0c \x01(\x0e\x32!.hil.amb_control.v1.AMBController\x12\x0f\n\x07zeroing\x18\r \x01(\x08\x12\x0e\n\x06homing\x18\x0e \x01(\x08\x12)\n\x04mode\x18\x0f \x01(\x0e\x32\x1b.hil.amb_control.v1.AMBMode\x12\x0f\n\x07\x63om_est\x18\x10 \x03(\x01\x12\x16\n\x0e\x63om_identified\x18\x11 \x01(\x08\x12\x0b\n\x03\x61\x63\x63\x18\x12 \x01(\r\x12\x13\n\x0b\x63om_nominal\x18\x13 \x03(\x01\x12\x11\n\tz_batch_s\x18\x14 \x01(\x01\x12\x11\n\tz_samples\x18\x15 \x01(\r\x12\x0e\n\x06z_rank\x18\x16 \x01(\r\x12\x13\n\x0bz_condition\x18\x17 \x01(\x01\x12\x13\n\x0bz_tilt_span\x18\x18 \x03(\x01\x12\x0e\n\x06z_note\x18\x19 \x01(\t\x12\x10\n\x08z_result\x18\x1a \x01(\t\x12\x18\n\x10z_batch_target_s\x18\x1b \x01(\x01\x12\x12\n\nz_period_s\x18\x1c \x01(\x01\x12\x0c\n\x04z_kr\x18\x1d \x03(\x01\x12*\n\x03rls\x18\x1e \x01(\x0b\x32\x1d.hil.amb_control.v1.RlsStatus\"\x10\n\x0e\x41MBStopRequest\"\x10\n\x0e\x41MBZeroRequest\"\x10\n\x0e\x41MBHomeRequest\"\x12\n\x10\x41MBStatusRequest*)\n\x08\x41MBState\x12\x0c\n\x08\x41MB_STOP\x10\x00\x12\x0f\n\x0b\x41MB_BALANCE\x10\x01*)\n\rAMBController\x12\x0b\n\x07\x41MB_MPC\x10\x00\x12\x0b\n\x07\x41MB_LQI\x10\x01*-\n\x07\x41MBMode\x12\n\n\x06\x41MB_XY\x10\x00\x12\t\n\x05\x41MB_Z\x10\x01\x12\x0b\n\x07\x41MB_RLS\x10\x02\x32\xa4\x03\n\x11\x41MBControlService\x12X\n\x0fSubscribeStatus\x12$.hil.amb_control.v1.AMBStatusRequest\x1a\x1d.hil.amb_control.v1.AMBStatus0\x01\x12N\n\x07HomeAll\x12\".hil.amb_control.v1.AMBHomeRequest\x1a\x1d.hil.amb_control.v1.AMBStatus0\x01\x12Q\n\nZeroMasses\x12\".hil.amb_control.v1.AMBZeroRequest\x1a\x1d.hil.amb_control.v1.AMBStatus0\x01\x12G\n\x07\x45xecute\x12\x1b.hil.amb_control.v1.AMBGoal\x1a\x1d.hil.amb_control.v1.AMBStatus0\x01\x12I\n\x04Stop\x12\".hil.amb_control.v1.AMBStopRequest\x1a\x1d.hil.amb_control.v1.AMBStatusb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'hil_interface.grpc_gen.amb_control_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_AMBSTATE']._serialized_start=1346
-  _globals['_AMBSTATE']._serialized_end=1387
-  _globals['_AMBCONTROLLER']._serialized_start=1389
-  _globals['_AMBCONTROLLER']._serialized_end=1430
-  _globals['_AMBMODE']._serialized_start=1432
-  _globals['_AMBMODE']._serialized_end=1464
+  _globals['_AMBSTATE']._serialized_start=2074
+  _globals['_AMBSTATE']._serialized_end=2115
+  _globals['_AMBCONTROLLER']._serialized_start=2117
+  _globals['_AMBCONTROLLER']._serialized_end=2158
+  _globals['_AMBMODE']._serialized_start=2160
+  _globals['_AMBMODE']._serialized_end=2205
   _globals['_HEADER']._serialized_start=97
   _globals['_HEADER']._serialized_end=161
   _globals['_AMBWEIGHTS']._serialized_start=163
   _globals['_AMBWEIGHTS']._serialized_end=234
   _globals['_AMBZSETTINGS']._serialized_start=236
   _globals['_AMBZSETTINGS']._serialized_end=334
-  _globals['_AMBGOAL']._serialized_start=337
-  _globals['_AMBGOAL']._serialized_end=621
-  _globals['_AMBSTATUS']._serialized_start=624
-  _globals['_AMBSTATUS']._serialized_end=1270
-  _globals['_AMBSTOPREQUEST']._serialized_start=1272
-  _globals['_AMBSTOPREQUEST']._serialized_end=1288
-  _globals['_AMBZEROREQUEST']._serialized_start=1290
-  _globals['_AMBZEROREQUEST']._serialized_end=1306
-  _globals['_AMBHOMEREQUEST']._serialized_start=1308
-  _globals['_AMBHOMEREQUEST']._serialized_end=1324
-  _globals['_AMBSTATUSREQUEST']._serialized_start=1326
-  _globals['_AMBSTATUSREQUEST']._serialized_end=1344
-  _globals['_AMBCONTROLSERVICE']._serialized_start=1467
-  _globals['_AMBCONTROLSERVICE']._serialized_end=1887
+  _globals['_RLSSETTINGS']._serialized_start=337
+  _globals['_RLSSETTINGS']._serialized_end=841
+  _globals['_RLSSTATUS']._serialized_start=844
+  _globals['_RLSSTATUS']._serialized_end=972
+  _globals['_AMBGOAL']._serialized_start=975
+  _globals['_AMBGOAL']._serialized_end=1305
+  _globals['_AMBSTATUS']._serialized_start=1308
+  _globals['_AMBSTATUS']._serialized_end=1998
+  _globals['_AMBSTOPREQUEST']._serialized_start=2000
+  _globals['_AMBSTOPREQUEST']._serialized_end=2016
+  _globals['_AMBZEROREQUEST']._serialized_start=2018
+  _globals['_AMBZEROREQUEST']._serialized_end=2034
+  _globals['_AMBHOMEREQUEST']._serialized_start=2036
+  _globals['_AMBHOMEREQUEST']._serialized_end=2052
+  _globals['_AMBSTATUSREQUEST']._serialized_start=2054
+  _globals['_AMBSTATUSREQUEST']._serialized_end=2072
+  _globals['_AMBCONTROLSERVICE']._serialized_start=2208
+  _globals['_AMBCONTROLSERVICE']._serialized_end=2628
 # @@protoc_insertion_point(module_scope)

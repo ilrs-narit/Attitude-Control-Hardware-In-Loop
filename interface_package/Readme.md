@@ -239,6 +239,25 @@ python tests/test_hardware.py --mass-stop             # all 4 servos stop at onc
 python tests/test_hardware.py --mass-stop 2           # servo 2 stops
 ```
 
+### Zero yaw (ZeroYaw)
+
+`ZeroYaw` makes the heading of now yaw 0 in the attitude stream (yaw and its
+quaternion; the z rate does not change), for every client, so Hover and the
+other controllers hold this heading. It is the "Zero yaw" button under the
+attitude readouts in the app.
+
+```python
+reply = stub.ZeroYaw(hardware_pb2.ZeroYawCommand(), timeout=2.0)
+print(reply.offset)   # rad, the sensor yaw that is now 0, within +-pi
+```
+
+- Refused with `FAILED_PRECONDITION` while the wheels get torque commands (one
+  in the last 0.5 s, `ZERO_YAW_QUIET`): a running controller would turn the rig
+  to the new 0. Stop RW control first.
+- A second call replaces the offset. It is kept in the node only, a restart
+  starts from the sensor's yaw again (HWT101, or the VN-100 start heading with
+  `--no-rs485`).
+
 ### Reaction wheel torque (SetRWTorque)
 
 `SetRWTorque` is a unary call that sets the torque of all 4 reaction wheels at once:

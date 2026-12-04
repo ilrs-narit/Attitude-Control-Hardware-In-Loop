@@ -149,6 +149,16 @@ class RWTorqueReply(_message.Message):
     stamp: _timestamp_pb2.Timestamp
     def __init__(self, stamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
+class ZeroYawCommand(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ZeroYawReply(_message.Message):
+    __slots__ = ("offset",)
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    offset: float
+    def __init__(self, offset: _Optional[float] = ...) -> None: ...
+
 class MassCommandReply(_message.Message):
     __slots__ = ("stamp",)
     STAMP_FIELD_NUMBER: _ClassVar[int]

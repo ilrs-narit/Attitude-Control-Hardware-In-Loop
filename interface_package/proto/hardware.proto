@@ -85,6 +85,13 @@ message RWTorqueReply {
     google.protobuf.Timestamp stamp = 1;   // when the VESC thread sent the torques
 }
 
+// Makes the yaw of now 0 for every client, until the node restarts
+message ZeroYawCommand {}
+
+message ZeroYawReply {
+    double offset = 1;   // rad, the sensor yaw now published as 0, within +-pi
+}
+
 message MassCommandReply {
     google.protobuf.Timestamp stamp = 1;   // when the command went on the bus
 }
@@ -118,5 +125,11 @@ service HardwareService {
     // most 0.2 s (TORQUE_WATCHDOG): then 0 Nm, send again faster than that to keep
     // it. 0 A when the node stops. Any torque over 0.05 Nm refuses the whole command
     rpc SetRWTorque(RWTorqueCommand) returns (RWTorqueReply);
+
+    // the yaw of now becomes 0 in the attitude stream (and its quaternion), the
+    // z rate does not change. Refused with FAILED_PRECONDITION while the wheels
+    // get torque commands (a torque command in the last 0.5 s): a running
+    // controller would turn the rig to the new 0. Lost when the node restarts
+    rpc ZeroYaw(ZeroYawCommand) returns (ZeroYawReply);
 }
         

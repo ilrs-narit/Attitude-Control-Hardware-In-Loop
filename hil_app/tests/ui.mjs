@@ -114,6 +114,7 @@ try {
         if (command === 'theos2_fetch_tle') { if (t.fetchFails) throw 'CelesTrak did not answer in 10 s'; return ['1 58016U 23155A   26307.97273824  .00000416  00000-0  59540-4 0  9994','2 58016  97.9066  16.9530 0001280  99.7167 260.4190 14.81633102166120']; }
         if (command === 'theos2_where') return {elevation:-40,range_km:9000,lat:-50,lon:20,alt_km:630};
         if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
+        if (command === 'zero_yaw') { if (t.rw.state !== 'STOP') throw 'the wheels get torque commands: stop RW control before zeroing yaw'; return Math.PI / 4; }
         if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; if (t.amb.mode === 'z') Object.assign(t.amb, {z_batch_target_s:args.goal.z?.batch_s ?? 60,z_period_s:args.goal.z?.period_s ?? .25,z_kr:args.goal.z?.kr ?? [.04,.04,.04],z_batch_s:37.5,z_samples:150,z_rank:3,z_condition:2e4,z_tilt_span:[3.2,1.8],z_result:'CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm'}); t.amb.homing=!!args.goal.home_all; t.emit(); return; }
         if (command === 'amb_stop') { t.amb.state='STOP'; t.emit(); return 'AMB stopped'; }
         if (command === 'set_wheel_failures') { t.failed=args.failed; t.emit(); return t.failed; }
@@ -157,7 +158,12 @@ try {
   assert.match(await evaluate("document.getElementById('failure-confirmation').textContent"), /M2/);
   assert.equal(await evaluate("document.querySelector('input[name=rw-state]:checked').value"), "HOVER", "Wheel Fail keeps RW control running");
   assert.equal(await evaluate("__test.rw.state"), "HOVER");
+  await waitFor("document.getElementById('zero-yaw').disabled");
   await radio("rw-state", "STOP"); await pause();
+  await waitFor("!document.getElementById('zero-yaw').disabled");
+  await click("zero-yaw"); await pause();
+  assert.equal((await calls("zero_yaw")).length, 1);
+  assert.match(await evaluate("document.getElementById('message').textContent"), /Yaw zeroed: heading \+45\.0° is now 0/);
   await click("nav-tune");
   await fill("wn-x", -1); await click("set-gains");
   assert.equal((await calls("set_pd_gains")).length, 0);
@@ -343,6 +349,44 @@ try {
   assert.match(await evaluate("document.getElementById('amb-z-observability').textContent"), /^rank 3 · condition 2\.0e\+4 \(needs < 1e6\) · tilt span 3\.20° \/ 1\.80°$/);
   assert.equal(await evaluate("document.getElementById('amb-z-note').textContent"), "collecting");
   assert.match(await evaluate("document.getElementById('amb-z-result').textContent"), /^CoM .* masses moved/);
+  await radio("amb-run", "STOP");
+  await radio("amb-mode", "rls");
+  assert.equal(await evaluate("document.getElementById('amb-rls-settings').hidden"), false);
+  const railDefaults = await evaluate("[1,2,3,4].map(k => document.getElementById('amb-rls-rail-' + k).value)");
+  assert.deepEqual(railDefaults.map(v => v.split(" ").map(Math.sign)),
+    [[1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, -1]]);
+  for (const value of railDefaults) assert.ok(Math.abs(Math.hypot(...value.split(" ").map(Number)) - 1) < 1e-6);
+  const rlsCalls = (await calls("amb_execute")).length;
+  await fill("amb-rls-rail-1", "");
+  await click("balance");
+  assert.equal((await calls("amb_execute")).length, rlsCalls, "RLS requires rail calibration");
+  for (const [index, axis] of ["1 0 0", "0 1 0", "0 0 1", "-1 0 0"].entries()) {
+    await fill(`amb-rls-rail-${index + 1}`, axis);
+  }
+  await fill("amb-rls-com", "0 0 -1");
+  await fill("amb-rls-max_step", "1.5");
+  await click("balance"); await pause();
+  const rlsGoal = (await calls("amb_execute")).at(-1).args.goal;
+  assert.equal(rlsGoal.mode, "rls");
+  assert.deepEqual(rlsGoal.rls, {
+    rail_axes: [1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1, 0],
+    wheel_inertia: [], desired_com: [0, 0, -.001], max_step: .0015,
+  });
+  await evaluate("Object.assign(__test.amb, {rls:{phase:'estimating',detail:'collecting',rank:7,windows:5,adjustments:0,com_std:[.0001,.0001,.0001],inertia:[3,3,4,0,0,0]}}); __test.emit()");
+  await pause();
+  assert.match(await evaluate("document.getElementById('amb-rls-status').textContent"), /estimating.*rank 7\/9/);
+  await evaluate("Object.assign(__test.amb, {com_est:[.00123,.00234,-.00345],com_identified:false}); __test.emit()");
+  await click("nav-graphs");
+  // the CoM chart samples every 0.25 s and redraws on the next frame: poll, slow CI runners lag
+  const comLegendJs = "[...document.querySelectorAll('#chart-com .u-value')].map(cell => cell.textContent).slice(-3).join(' ')";
+  const comLegend = async () => (await evaluate(comLegendJs)).split(" ");
+  await waitFor(`${comLegendJs} === "1.23 2.34 -3.45"`);
+  assert.deepEqual(await comLegend(), ["1.23", "2.34", "-3.45"]);
+  await evaluate("__test.amb.rls.phase = 'moving'; __test.emit()");
+  await waitFor(`${comLegendJs} === "— — —"`);
+  assert.deepEqual(await comLegend(), ["—", "—", "—"]);
+  await click("nav-fly");
+  await evaluate("delete __test.amb.rls");
   await radio("amb-run", "STOP");
   await radio("amb-mode", "xy");
   await fill("amb-du-max", 3.5); await fill("amb-track-tol", 0.5);

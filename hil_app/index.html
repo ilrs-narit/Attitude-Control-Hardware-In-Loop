@@ -38,6 +38,7 @@
             <div>Yaw <b id="yaw">—</b><small id="z_rate"></small><small class="goal" id="goal-yaw"></small></div>
           </div>
           <div class="muted small">deg, rates deg/s, the goal in magenta</div>
+          <button id="zero-yaw" type="button" title="Make the heading of now yaw 0 for the controllers; RW control must be stopped">Zero yaw</button>
         </div>
         <div class="card">
           <h2>Power supply</h2>
@@ -124,6 +125,7 @@
           <div class="row seg wrap" role="radiogroup" aria-label="Mass balancing mode">
             <label><input type="radio" name="amb-mode" value="xy" checked /> xy</label>
             <label><input type="radio" name="amb-mode" value="z" /> z · Least Square</label>
+            <label><input type="radio" name="amb-mode" value="rls" /> RLS</label>
           </div>
           <div class="row seg" role="radiogroup" aria-label="Mass balancing requested state">
             <label><input type="radio" name="amb-run" value="STOP" checked /> Stop</label>
@@ -202,6 +204,33 @@
             <div id="amb-lqi-saved" class="muted small" role="status">Not saved on this device</div>
           </fieldset>
           </details>
+          <fieldset id="amb-rls-settings" hidden disabled>
+            <legend>RLS calibration</legend>
+            <p>Nominal LQI rail axes converted to IMU XYZ (X and Z reversed). Verify that increasing each encoder moves its mass up and inward. Start wheel excitation separately from RW control.</p>
+            <label>Rail 1 axis (XYZ) <input id="amb-rls-rail-1" value="0.35355339 -0.35355339 -0.86602540" /></label>
+            <label>Rail 2 axis (XYZ) <input id="amb-rls-rail-2" value="0.35355339 0.35355339 -0.86602540" /></label>
+            <label>Rail 3 axis (XYZ) <input id="amb-rls-rail-3" value="-0.35355339 0.35355339 -0.86602540" /></label>
+            <label>Rail 4 axis (XYZ) <input id="amb-rls-rail-4" value="-0.35355339 -0.35355339 -0.86602540" /></label>
+            <label>Wheel inertia, motors 1–4 (kg·m²) <input id="amb-rls-inertia" placeholder="Blank uses 0.003123618 per wheel" /></label>
+            <label>Target CoM from bearing pivot (mm XYZ) <input id="amb-rls-com" value="0 0 0" /></label>
+            <details>
+              <summary>Tuning</summary>
+              <p>Blank fields use controller defaults.</p>
+              <label>Integration window (s) <input id="amb-rls-window_s" type="number" step="any" placeholder="0.5" data-rls-setting="window_s" data-scale="1" /></label>
+              <label>Minimum identification time (s) <input id="amb-rls-min_s" type="number" step="any" placeholder="10" data-rls-setting="min_s" data-scale="1" /></label>
+              <label>Identification timeout (s) <input id="amb-rls-max_s" type="number" step="any" placeholder="60" data-rls-setting="max_s" data-scale="1" /></label>
+              <label>Convergence hold (s) <input id="amb-rls-stable_s" type="number" step="any" placeholder="3" data-rls-setting="stable_s" data-scale="1" /></label>
+              <label>Regression noise σ (N·m·s) <input id="amb-rls-regression_std" type="number" step="any" placeholder="0.005" data-rls-setting="regression_std" data-scale="1" /></label>
+              <label>Maximum condition number <input id="amb-rls-max_condition" type="number" step="any" placeholder="10000" data-rls-setting="max_condition" data-scale="1" /></label>
+              <label>Maximum normalized residual <input id="amb-rls-max_prediction_nis" type="number" step="any" placeholder="16.3" data-rls-setting="max_prediction_nis" data-scale="1" /></label>
+              <label>Correction gain <input id="amb-rls-gain" type="number" step="any" placeholder="0.1" data-rls-setting="gain" data-scale="1" /></label>
+              <label>Maximum move per rail (mm) <input id="amb-rls-max_step" type="number" step="any" placeholder="2" data-rls-setting="max_step" data-scale="0.001" /></label>
+              <label>Encoder settling time (s) <input id="amb-rls-settle_s" type="number" step="any" placeholder="2" data-rls-setting="settle_s" data-scale="1" /></label>
+              <label>Completion tolerance (µm) <input id="amb-rls-com_tolerance" type="number" step="any" placeholder="100" data-rls-setting="com_tolerance" data-scale="0.000001" /></label>
+            </details>
+            <button id="save-amb-rls" type="button" class="wide">Save RLS settings</button>
+            <div id="amb-rls-saved" class="muted small" role="status">Not saved on this device</div>
+          </fieldset>
           <details class="fold"><summary>Z least squares settings</summary>
           <fieldset id="amb-z-settings">
             <legend>Z least squares · Kr / batch / sample</legend>
@@ -239,6 +268,8 @@
             <dt>Reason</dt><dd id="amb-reason">—</dd>
             <dt>Stream</dt><dd id="amb-stream">—</dd>
             <dt>Mode</dt><dd id="amb-mode-confirmed">—</dd>
+            <dt id="amb-rls-status-label" hidden>RLS progress</dt><dd id="amb-rls-status" hidden>—</dd>
+            <dt id="amb-rls-estimate-label" hidden>RLS estimates</dt><dd id="amb-rls-estimate" hidden>—</dd>
             <dt>Confirmed Acc</dt><dd id="amb-acc-confirmed">—</dd>
             <dt>Estimated COM m</dt><dd id="amb-com">—</dd>
             <dt>COM source</dt><dd id="amb-com-source">—</dd>
@@ -274,7 +305,7 @@
         <div class="card"><h2>Body torque, mNm <span class="muted">solid: measured Km·I · dashed: commanded</span></h2><div class="chart" id="chart-torque"></div></div>
         <div class="card"><h2>Mass position, mm <span class="muted">dashed: AMB target</span></h2><div class="chart" id="chart-masses"></div></div>
         <div class="card"><h2>Motor power, W</h2><div class="chart" id="chart-power"></div></div>
-        <div class="card"><h2>Centre of mass, mm <span class="muted">solid: from the mass positions and the geometry · dashed: Z least-squares estimate · last 5 min</span></h2><div class="chart" id="chart-com"></div></div>
+        <div class="card"><h2>Centre of mass, mm <span class="muted">solid: nominal geometry · dashed: Z or RLS estimate · RLS gaps while masses move or settle · last 5 min</span></h2><div class="chart" id="chart-com"></div></div>
         <div class="card"><h2>Z least squares: batch collected, s <span class="muted">one sample per sample period; at the batch length (60 s default) it estimates the CoM and may move the masses; back to 0 while a mass moves or samples stop · Z mode only</span></h2><div class="chart" id="chart-z-batch"></div></div>
         <div class="card"><h2>Z least squares: tilt span over the batch, deg <span class="muted">roll and pitch max − min; the swing must make the batch rank 3 with condition under 1e6</span></h2><div class="chart" id="chart-z-tilt"></div></div>
         <div class="card">

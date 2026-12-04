@@ -47,9 +47,43 @@ function zSettings() {
   return { kr, batch_s, period_s, du_max, d_track_tol };
 }
 
-const FIELDSETS = { mpc: "amb-weights", lqi: "amb-lqi-weights", z: "amb-z-settings" };
+function rlsSettings() {
+  const vector = (id: string) => {
+    const value = $<HTMLInputElement>(id).value.trim();
+    return value ? value.split(/[\s,]+/).map(Number) : [];
+  };
+  const rails = [1, 2, 3, 4].map((k) => vector(`amb-rls-rail-${k}`));
+  if (rails.some((axis) => axis.length !== 3 || !(Math.abs(Math.hypot(...axis) - 1) <= 1e-6))) {
+    throw new Error("RLS requires a body-frame XYZ unit vector for each rail");
+  }
+  const wheel_inertia = vector("amb-rls-inertia");
+  if (wheel_inertia.length && (wheel_inertia.length !== 4 ||
+      !wheel_inertia.every((v) => Number.isFinite(v) && v > 0))) {
+    throw new Error("Wheel inertia requires four positive values in motor order");
+  }
+  const com = vector("amb-rls-com");
+  if (com.length !== 3 || !com.every(Number.isFinite)) {
+    throw new Error("Target CoM requires three finite values in millimetres");
+  }
+  const tuning: Record<string, number> = {};
+  $<HTMLFieldSetElement>("amb-rls-settings").querySelectorAll<HTMLInputElement>("[data-rls-setting]").forEach((field) => {
+    if (field.validity.badInput) throw new Error("Enter a number for each RLS override");
+    if (!field.value.trim()) return;
+    const value = field.valueAsNumber * Number(field.dataset.scale);
+    if (!Number.isFinite(value) || value <= 0) throw new Error("RLS overrides must be positive and finite");
+    tuning[field.dataset.rlsSetting!] = value;
+  });
+  if ((tuning.max_s ?? 60) <= (tuning.min_s ?? 10)) throw new Error("RLS timeout must exceed minimum identification time");
+  if ((tuning.gain ?? 0.1) > 1 || (tuning.max_step ?? 0.002) > 0.002) {
+    throw new Error("RLS correction gain is limited to 1 and maximum movement to 2 mm per rail");
+  }
+  return { rail_axes: [0, 1, 2].flatMap((axis) => rails.map((rail) => rail[axis])),
+    wheel_inertia, desired_com: com.map((v) => v / 1000), ...tuning };
+}
 
-function savedWeights(kind: "mpc" | "lqi" | "z", read: () => unknown) {
+const FIELDSETS = { mpc: "amb-weights", lqi: "amb-lqi-weights", z: "amb-z-settings", rls: "amb-rls-settings" };
+
+function savedWeights(kind: keyof typeof FIELDSETS, read: () => unknown) {
   const fieldset = $(FIELDSETS[kind]);
   const fields = Array.from(fieldset.querySelectorAll<HTMLInputElement>("input"));
   const status = $(`amb-${kind}-saved`);
@@ -87,21 +121,22 @@ function savedWeights(kind: "mpc" | "lqi" | "z", read: () => unknown) {
 
 async function balance() {
   const mode = document.querySelector<HTMLInputElement>('input[name="amb-mode"]:checked')!.value;
-  const sp = mode === "z" ? [0, 0] : [num("amb-roll"), num("amb-pitch")];
+  const sp = mode === "xy" ? [num("amb-roll"), num("amb-pitch")] : [0, 0];
   if (!sp.every((v) => Number.isFinite(v) && Math.abs(v) <= 5)) return say("Balance: roll and pitch within ±5°");
   const acc = num("amb-acc");
   if (!Number.isInteger(acc) || acc < 1 || acc > 255) return say("Balance: Acc must be an integer 1–255");
   const ctrl = controller();
-  const postBalance = ctrl === "mpc" && $<HTMLInputElement>("amb-post").checked;
+  const postBalance = mode === "xy" && ctrl === "mpc" && $<HTMLInputElement>("amb-post").checked;
   try {
     const weights = mode !== "xy" || postBalance ? undefined : ctrl === "lqi" ? lqiWeights() : mpcWeights();
     const z = mode === "z" ? zSettings() : undefined;
+    const rls = mode === "rls" ? rlsSettings() : undefined;
     await prepareAutomatic();
     live.ambRequested = "BALANCE";
     document.querySelectorAll<HTMLInputElement>('input[name="amb-run"]').forEach((r) => (r.checked = r.value === "BALANCE"));
-    await ambGoal.start({ goal: { roll: rad(sp[0]), pitch: rad(sp[1]), controller: ctrl, post_balance: postBalance, weights, z, mode, acc } });
-    live.ambGoal = mode === "z" ? null : sp as [number, number];
-    say(`AMB Balance sent, ${ctrl.toUpperCase()}`);
+    await ambGoal.start({ goal: { roll: rad(sp[0]), pitch: rad(sp[1]), controller: ctrl, post_balance: postBalance, weights, z, rls, mode, acc } });
+    live.ambGoal = mode === "xy" ? sp as [number, number] : null;
+    say(`AMB Balance sent, ${(mode === "xy" ? ctrl : mode).toUpperCase()}`);
   } catch (e) {
     say(`AMB Balance refused: ${e}`);
   }
@@ -141,6 +176,19 @@ export function showAmb() {
   $("amb-acc-confirmed").textContent = s.acc ? String(s.acc) : "—";
   $("amb-com").textContent = s.com_est?.map((v) => fmt(v, 6, true)).join("  ") || "—";
   $("amb-com-source").textContent = s.com_identified ? "Least Square estimate" : "Nominal geometry; Z waits for an observable 60 s batch";
+  const rls = s.rls;
+  for (const id of ["amb-rls-status", "amb-rls-status-label", "amb-rls-estimate", "amb-rls-estimate-label"]) {
+    $(id).hidden = !rls;
+  }
+  if (rls) {
+    $("amb-com-source").textContent = s.com_identified ? "RLS convergence checks passed"
+      : rls.windows ? "RLS estimate, collecting evidence" : "Waiting for observations";
+    $("amb-rls-status").textContent = `${rls.phase} · rank ${rls.rank}/9 · ${rls.windows} windows · ${rls.adjustments} moves · ${rls.detail}`;
+    const sigma = rls.com_std.map((v) => fmt(v === null ? null : v * 1000, 3)).join(" / ");
+    $("amb-rls-estimate").textContent = rls.inertia.length
+      ? `CoM σ XYZ (mm): ${sigma} · Jxx/Jyy/Jzz/Jxy/Jxz/Jyz (kg·m²): ${rls.inertia.map((v) => fmt(v, 4)).join(" / ")}`
+      : "Waiting for observations";
+  }
   const z = s.mode === "z" && s.state !== "STOP";
   const span = s.z_tilt_span?.length === 2 ? ` · tilt span ${fmt(s.z_tilt_span[0], 2)}° / ${fmt(s.z_tilt_span[1], 2)}°` : "";
   $("amb-z-batch").textContent = z
@@ -156,19 +204,25 @@ export function showAmb() {
   $("amb-state").dataset.state = s.state;
   $("amb-step").textContent = s.homing ? "homing all four motors" : s.zeroing ? "moving masses to 0 0 0 0" : s.centering ? "centering at 0.20 m" : `${s.controller} ${s.cycle}`;
   $("amb-tracking").textContent = s.tracking ? "yes" : "no, holding targets";
+  if (rls) {
+    $("amb-step").textContent = `RLS · ${rls.adjustments} moves`;
+    $("amb-tracking").textContent = rls.phase;
+  }
   $("amb-tracking").classList.toggle("warn", !s.tracking);
   const est = [s.roll_est, s.pitch_est].map((v) => fmt(v === null ? null : deg(v), 2, true));
   $("amb-estimate").textContent = est.join("  ");
   $("amb-targets").textContent = s.targets.map((t) => fmt(t, 3)).join("  ") || "—";
   $("amb-busy").textContent = s.busy.map((k) => `M${k}`).join(" ") || "—";
   $("amb-reason").textContent = s.reason || "—";
-  $("amb-reason").classList.toggle("fault", s.state === "STOP" && !FAULT_FREE.includes(s.reason));
+  $("amb-reason").classList.toggle("fault", s.state === "STOP" &&
+    !(rls?.phase === "complete" && s.reason === rls.detail) && !FAULT_FREE.includes(s.reason));
 }
 
 export function setupAmb() {
   savedWeights("mpc", mpcWeights);
   savedWeights("lqi", lqiWeights);
   savedWeights("z", zSettings);
+  savedWeights("rls", rlsSettings);
   $("balance").onclick = balance;
   $("amb-stop").onclick = ambStop;
   $("amb-home").onclick = homeAll;
@@ -184,13 +238,16 @@ export function setupAmb() {
   };
   const post = $<HTMLInputElement>("amb-post");
   const updateWeights = () => {
-    const z = document.querySelector<HTMLInputElement>('input[name="amb-mode"]:checked')!.value === "z";
-    post.disabled = z || controller() === "lqi";
-    $<HTMLFieldSetElement>("amb-weights").disabled = z || post.disabled || post.checked;
-    $<HTMLFieldSetElement>("amb-lqi-weights").disabled = z || controller() !== "lqi";
-    $<HTMLFieldSetElement>("amb-z-settings").disabled = !z;
-    for (const id of ["amb-roll", "amb-pitch", "amb-use"]) $<HTMLInputElement>(id).disabled = z;
-    document.querySelectorAll<HTMLInputElement>('input[name="amb-ctrl"]').forEach((r) => (r.disabled = z));
+    const mode = document.querySelector<HTMLInputElement>('input[name="amb-mode"]:checked')!.value;
+    const xy = mode === "xy";
+    post.disabled = !xy || controller() === "lqi";
+    $<HTMLFieldSetElement>("amb-weights").disabled = post.disabled || post.checked;
+    $<HTMLFieldSetElement>("amb-lqi-weights").disabled = !xy || controller() !== "lqi";
+    $<HTMLFieldSetElement>("amb-z-settings").disabled = mode !== "z";
+    const rls = $<HTMLFieldSetElement>("amb-rls-settings");
+    rls.hidden = rls.disabled = mode !== "rls";
+    for (const id of ["amb-roll", "amb-pitch", "amb-use"]) $<HTMLInputElement>(id).disabled = !xy;
+    document.querySelectorAll<HTMLInputElement>('input[name="amb-ctrl"]').forEach((r) => (r.disabled = !xy));
   };
   document.querySelectorAll<HTMLInputElement>('input[name="amb-ctrl"]').forEach((r) =>
     r.addEventListener("change", updateWeights),

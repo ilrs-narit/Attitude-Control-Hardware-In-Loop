@@ -95,6 +95,7 @@ pub fn run() {
             hardware::mass_move,
             hardware::mass_stop,
             hardware::mass_alive,
+            hardware::zero_yaw,
             rw::watch_rw,
             rw::rw_settings,
             rw::set_controller_weights,
