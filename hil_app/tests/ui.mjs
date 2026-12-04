@@ -370,12 +370,15 @@ try {
   await pause();
   assert.match(await evaluate("document.getElementById('amb-rls-status').textContent"), /estimating.*rank 7\/9/);
   await evaluate("Object.assign(__test.amb, {com_est:[.00123,.00234,-.00345],com_identified:false}); __test.emit()");
-  await click("nav-graphs"); await pause(); await pause();
-  const comLegend = () => evaluate("[...document.querySelectorAll('#chart-com .u-value')].map(cell => cell.textContent)");
-  assert.deepEqual((await comLegend()).slice(-3), ["1.23", "2.34", "-3.45"]);
+  await click("nav-graphs");
+  // the CoM chart samples every 0.25 s and redraws on the next frame: poll, slow CI runners lag
+  const comLegendJs = "[...document.querySelectorAll('#chart-com .u-value')].map(cell => cell.textContent).slice(-3).join(' ')";
+  const comLegend = async () => (await evaluate(comLegendJs)).split(" ");
+  await waitFor(`${comLegendJs} === "1.23 2.34 -3.45"`);
+  assert.deepEqual(await comLegend(), ["1.23", "2.34", "-3.45"]);
   await evaluate("__test.amb.rls.phase = 'moving'; __test.emit()");
-  await pause(); await pause();
-  assert.deepEqual((await comLegend()).slice(-3), ["—", "—", "—"]);
+  await waitFor(`${comLegendJs} === "— — —"`);
+  assert.deepEqual(await comLegend(), ["—", "—", "—"]);
   await click("nav-fly");
   await evaluate("delete __test.amb.rls");
   await radio("amb-run", "STOP");
