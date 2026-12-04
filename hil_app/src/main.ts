@@ -9,6 +9,7 @@ import { setupLink } from "./link";
 import { live, type Attitude, type Masses, type Wheels, type RwStatus, type AmbStatus } from "./core/live";
 import { ambGoal, setupAmb, showAmb } from "./nodes/amb";
 import { rwGoal, rwStop, setupRw, showRw } from "./nodes/rw";
+import { stopMatlabFly } from "./nodes/matlab-fly";
 import { stopPass } from "./nodes/pass";
 import { dropManual, manualHeld, setupTune, readSettings } from "./tabs/tune";
 import { forgetMasses, massesMoving, setupMasses, showMasses } from "./nodes/masses";
@@ -36,6 +37,7 @@ document.querySelectorAll<HTMLElement>("[role=tab]").forEach((b) => (b.onclick =
 
 async function stopAll() {
   stopPass(undefined, true);
+  stopMatlabFly(undefined, true);
   forgetMasses();
   live.rwRequested = live.ambRequested = "STOP";
   document.querySelectorAll<HTMLInputElement>('input[name="rw-state"], input[name="amb-run"]').forEach((r) => (r.checked = r.value === "STOP"));
@@ -57,7 +59,8 @@ $("stop").onclick = stopAll;
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) return;
   const late = stopPass("THEOS-2 pass cancelled: the app went to the background", true);
-  if (late || rwGoal.running || ambGoal.running || manualHeld() || massesMoving() ||
+  const flightLate = stopMatlabFly("MATLAB flight cancelled: the app went to the background", true);
+  if (late || flightLate || rwGoal.running || ambGoal.running || manualHeld() || massesMoving() ||
       (live.rw && live.rw.state !== "STOP") || (live.amb && live.amb.state !== "STOP")) stopAll();
 });
 
@@ -78,7 +81,9 @@ function onConnected() {
 }
 
 function onDisconnected() {
-  const late = stopPass("THEOS-2 pass cancelled: the rig connection changed");
+  const passLate = stopPass("THEOS-2 pass cancelled: the rig connection changed");
+  const flightLate = stopMatlabFly("MATLAB flight cancelled: the rig connection changed");
+  const late = passLate || flightLate ? Promise.all([passLate, flightLate]).then(() => {}) : undefined;
   rwGoal.forget();
   ambGoal.forget();
   live.attitude = live.wheels = live.masses = null;

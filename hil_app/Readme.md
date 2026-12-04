@@ -88,7 +88,7 @@ unticked, or when CelesTrak does not answer in 10 s, the **TLE** field is used
 2026-11-03. The summary shows its age; an old TLE puts the pass seconds off.
 **Scale** multiplies roll and pitch: the node faults at 30° (`MAX_TILT`, not
 measured on the air bearing yet), so a scaled peak past 25° does not start.
-RW Stop, STOP ALL, any other RW goal, Wheel Fail, a fault, a lost goal stream,
+RW Stop, STOP ALL, any other RW goal, a fault, a lost goal stream,
 a missed UTC sample, a rig connection change or the app going to the background
 cancels it, armed or running. **Cancel pass** leaves a running rig on its last
 angle. SDRE and NMPC reset with every
@@ -97,8 +97,20 @@ and city lights where the sun is now, clouds, the atmosphere; THEOS-2 from
 SGP4 each second with its path from half an orbit back to one ahead, the TT&C
 station with its 0° and 50° ground circles, the line of sight while THEOS-2 is
 above the station's horizon, and the next pass's countdown. It uses the same
-TLE as the pass card. **Follow THEOS-2** keeps the camera on it; drag to look
-round, pinch or scroll to zoom. Textures: NASA Blue Marble / Black Marble
+TLE as the pass card. **MATLAB path** toggles the dated reference from
+`AOCS_package/HIL_export/theos2_orbit.csv`. The solid purple line shows the
+reference orbit segment and the dashed line shows its ground track. Use
+**View TT&C** to look at the station and the surrounding pass. **Follow THEOS-2**
+keeps the camera on the live satellite. Drag to look round, pinch or scroll to zoom.
+**Simulate attitude** compares the predicted THEOS-2 attitude at the current
+UTC second with the HIL rig target at the **Scale** set in Fly. The two models
+show the pointing axis and the roll, pitch, and yaw readouts. This preview
+runs in the Orbit tab and sends no motion commands.
+**Replay MATLAB pass** starts at the first slew of the bundled reference and
+plays it at 12× speed. The globe marker, UTC clock, station view, and position
+readout follow the same reference times as the two models. **Show UTC attitude**
+returns to the live prediction.
+Textures: NASA Blue Marble / Black Marble
 (public domain) from three.js's examples, in `src/assets/earth`; it draws only
 while the tab is open. `cargo test aocs` checks the port against the
 script's CSV in `AOCS_package/HIL_export` (worst 0.002°).

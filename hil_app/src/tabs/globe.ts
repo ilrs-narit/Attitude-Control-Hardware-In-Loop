@@ -15,7 +15,8 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { invoke } from "@tauri-apps/api/core";
 import { $, fmt } from "../core/dom";
-import { tle } from "../nodes/pass";
+import { tle, type Pass } from "../nodes/pass";
+import { setupAttitudePreview, showAttitudePreview } from "./attitude-preview";
 import dayUrl from "../assets/earth/day.jpg";
 import nightUrl from "../assets/earth/night.jpg";
 import oceanUrl from "../assets/earth/ocean.jpg";
@@ -32,7 +33,8 @@ const REFRESH_MS = 60_000;
 const D = Math.PI / 180;
 
 type Where = { elevation: number; range_km: number; lat: number; lon: number; alt_km: number };
-type Pass = { aos: number; los: number; tle_epoch: number };
+type Position = { t: number; points: Where[] };
+const endOfPass = (pass: Pass) => pass.samples[pass.samples.length - 1]?.t ?? pass.los;
 
 /** lat, lon in degrees, r in Earth radii; three.js's sphere puts lon 0 at +x, north at +y */
 const at = (lat: number, lon: number, r = 1) =>
@@ -139,6 +141,7 @@ type Scene = {
   scene: THREE.Scene;
   sun: THREE.Vector3;
   sat: THREE.Sprite;
+  liveTracks: THREE.Group;
   past: THREE.Line;
   ahead: THREE.Line;
   ground: THREE.Line;
@@ -151,15 +154,19 @@ let frame = 0;
 type OrbitData = {
   input: string;
   tle: ReturnType<typeof tle>;
-  position?: { t: number; points: Where[] };
+  position?: Position;
   positionError?: string;
   positionRequested?: number;
   trackRetryAt: number;
   passRetryAt: number;
   pass?: Pass;
+  recovery?: Pass;
   passError?: string;
 };
 let orbit: OrbitData | undefined;
+let referenceOrbit: { epoch: number; points: Where[] } | undefined;
+let referenceReady: Promise<void> | undefined;
+let showingReplay = false;
 let lastSat: THREE.Vector3 | null = null;
 let snap = true; // Follow turned on: put the camera over THEOS-2 first
 
@@ -218,12 +225,12 @@ function build(): Scene {
   const line = (color: number, opacity: number) => {
     const l = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
     l.frustumCulled = false;
-    scene.add(l);
     return l;
   };
   const past = line(0x7dd3fc, 0.25), ahead = line(0x38bdf8, 0.9), ground = line(0x38bdf8, 0.3), sight = line(0x22c55e, 0.9);
+  const liveTracks = new THREE.Group().add(past, ahead, ground);
   const sat = dot("#38bdf8", 34);
-  scene.add(sat);
+  scene.add(liveTracks, sight, sat);
 
   new ResizeObserver(() => {
     const { clientWidth: w, clientHeight: h } = host;
@@ -234,7 +241,56 @@ function build(): Scene {
     camera.fov = w >= h ? 40 : (2 * Math.atan(Math.tan(20 * D) / camera.aspect)) / D;
     camera.updateProjectionMatrix();
   }).observe(host);
-  return { renderer, camera, controls, scene, sun, sat, past, ahead, ground, sight };
+  return { renderer, camera, controls, scene, sun, sat, liveTracks, past, ahead, ground, sight };
+}
+
+async function loadReference(scene: THREE.Scene) {
+  const toggle = $<HTMLInputElement>("globe-reference");
+  const date = $("globe-reference-date");
+  try {
+    const { default: csv } = await import("../../../AOCS_package/HIL_export/theos2_orbit.csv?raw");
+    const [header, ...rows] = csv.trim().split(/\r?\n/);
+    const columns = header.split(",");
+    const [time, lat, lon, alt, el, range] = ["time_utc", "lat_deg", "lon_deg", "alt_m", "gs_el_deg", "gs_range_km"]
+      .map((name) => columns.indexOf(name));
+    const epoch = Date.parse(rows[0]?.split(",")[time] ?? "") / 1000;
+    if (rows.length < 2 || !Number.isFinite(epoch)) throw new Error("Invalid orbit CSV header");
+
+    const points = rows.map((row, i): Where => {
+      const fields = row.split(",");
+      const values = [lat, lon, alt, el, range].map((k) => Number(fields[k]?.trim() || NaN));
+      if (Date.parse(fields[time]) / 1000 !== epoch + i || !values.every(Number.isFinite)) throw new Error("Invalid orbit CSV point");
+      const [latitude, longitude, altitudeM, elevation, rangeKm] = values;
+      return { lat: latitude, lon: longitude, alt_km: altitudeM / 1000, elevation, range_km: rangeKm };
+    });
+
+    const day = new Date(epoch * 1000).toISOString().slice(0, 10);
+    const color = 0xe9a8ff;
+    const reference = new THREE.Group();
+    reference.add(
+      new THREE.Line(new THREE.BufferGeometry().setFromPoints(points.map(place)), new THREE.LineBasicMaterial({ color })),
+      new THREE.Line(new THREE.BufferGeometry().setFromPoints(points.map((p) => at(p.lat, p.lon, 1.003))), new THREE.LineDashedMaterial({
+        color, dashSize: 0.018, gapSize: 0.009,
+      })).computeLineDistances(),
+    );
+    reference.visible = toggle.checked;
+    scene.add(reference);
+    referenceOrbit = { epoch, points };
+    toggle.onchange = () => { reference.visible = toggle.checked; };
+    toggle.disabled = false;
+    date.textContent = `· ${day} UTC`;
+  } catch (e) {
+    toggle.checked = false;
+    date.textContent = "unavailable";
+    date.title = String(e);
+  }
+}
+
+function replayPosition(t: number): Position | undefined {
+  if (!referenceOrbit) return;
+  const { epoch, points } = referenceOrbit;
+  const i = t - epoch;
+  if (points[i]) return { t, points: [points[i], points[i + 1] ?? points[i]] };
 }
 
 function refresh(scene: Scene, t: number): OrbitData {
@@ -276,8 +332,10 @@ function refresh(scene: Scene, t: number): OrbitData {
     });
   }
   if ((!data.pass || t > data.pass.los) && elapsed >= data.passRetryAt) {
+    if (data.pass && t <= endOfPass(data.pass)) data.recovery = data.pass;
+    const start = data.pass ? Math.max(t, endOfPass(data.pass) + 1) : t;
     data.passRetryAt = Infinity;
-    void invoke<Pass>("theos2_pass", { start: t, tle: data.tle, requireLeadIn: false }).then((pass) => {
+    void invoke<Pass>("theos2_pass", { start, tle: data.tle, requireLeadIn: false }).then((pass) => {
       data.pass = pass;
       data.passError = undefined;
       data.passRetryAt = 0;
@@ -309,19 +367,33 @@ const utc = (t: number) => `${new Date(t * 1000).toISOString().slice(0, 19).repl
 function draw() {
   if (!shown || !s) return;
   frame = requestAnimationFrame(draw);
-  const ms = Date.now();
-  const t = Math.floor(ms / 1000);
-  const data = refresh(s, t);
-  const position = data.position && t >= data.position.t && t <= data.position.t + 1 ? data.position : undefined;
-  s.sun.copy(sunDir(ms));
+  const liveTime = Date.now() / 1000;
+  const liveSecond = Math.floor(liveTime);
+  const data = refresh(s, liveSecond);
+  const pass = data.pass && liveSecond <= data.pass.los ? data.pass : undefined;
+  const attitudePass = data.recovery && liveSecond <= endOfPass(data.recovery) ? data.recovery : pass;
+  const replay = showAttitudePreview(liveTime, attitudePass, data.tle === undefined ? "Invalid TLE" : attitudePass ? undefined : data.passError);
+  const replaying = replay !== undefined;
+  const time = replay ?? liveTime;
+  const t = Math.floor(time);
+  const live = data.position;
+  const position = replaying ? replayPosition(t) : live && t >= live.t && t <= live.t + 1 ? live : undefined;
+  if (showingReplay !== replaying) {
+    snap = true;
+    showingReplay = replaying;
+  }
+  s.liveTracks.visible = !replaying;
+  s.sun.copy(sunDir(time * 1000));
   s.sat.visible = !!position;
   s.sight.visible = false;
   $("globe-sat").hidden = !position;
-  $("globe-time").textContent = utc(t);
+  const clock = utc(t);
+  $("globe-time").textContent = replaying ? `MATLAB replay · ${clock}` : clock;
   const host = $("globe");
+  let location = "—";
   if (position) {
     const [a, b] = position.points;
-    const f = Math.min(ms / 1000 - position.t, 1);
+    const f = Math.min(time - position.t, 1);
     const p = place(a).lerp(place(b), f);
     if ($<HTMLInputElement>("globe-follow").checked) {
       if (snap) s.camera.position.copy(p.clone().normalize().multiplyScalar(s.camera.position.length()));
@@ -339,19 +411,21 @@ function draw() {
       (s.sight.material as THREE.LineBasicMaterial).color.set(w.elevation >= MIN_EL_DEG ? 0x22c55e : 0xe5e7eb);
     }
     label("globe-sat", p, s.camera, host);
-    $("globe-where").textContent = `${fmt(Math.abs(w.lat), 2)}°${w.lat >= 0 ? "N" : "S"} ${fmt(Math.abs(w.lon), 2)}°${w.lon >= 0 ? "E" : "W"} · ${fmt(w.alt_km, 0)} km`;
+    location = `${fmt(Math.abs(w.lat), 2)}°${w.lat >= 0 ? "N" : "S"} ${fmt(Math.abs(w.lon), 2)}°${w.lon >= 0 ? "E" : "W"} · ${fmt(w.alt_km, 0)} km`;
     $("globe-look").textContent = `TT&C: el ${fmt(w.elevation, 1, true)}° · ${fmt(w.range_km, 0)} km${w.elevation >= MIN_EL_DEG ? " · in pass" : visible ? " · in view" : ""}`;
   } else {
-    $("globe-where").textContent = "—";
     $("globe-look").textContent = "TT&C: —";
   }
+  $("globe-where").textContent = location;
+  if (!$("orbit-attitude").hidden) $("orbit-attitude-position").textContent = position ? `${clock} · ${location}` : "Position unavailable";
   label("globe-gs", at(GS.lat, GS.lon, 1.003), s.camera, host);
-  const pass = data.pass && t <= data.pass.los ? data.pass : undefined;
+  $("globe-pass").hidden = replaying;
+  $("globe-tle").hidden = replaying;
   $("globe-pass").textContent = !pass ? `Next pass: ${data.passError ?? "—"}`
-    : t < pass.aos ? `Next pass ≥${MIN_EL_DEG}°: AOS ${utc(pass.aos)}, in ${hms(pass.aos - t)}`
-    : `Pass now, LOS in ${hms(pass.los - t)}`;
+    : liveSecond < pass.aos ? `Next pass ≥${MIN_EL_DEG}°: AOS ${utc(pass.aos)}, in ${hms(pass.aos - liveSecond)}`
+    : `Pass now, LOS in ${hms(pass.los - liveSecond)}`;
   $("globe-tle").textContent = data.tle === undefined ? "Invalid TLE: paste lines 1 and 2"
-    : data.positionError ?? (pass ? `TLE ${fmt((ms / 1000 - pass.tle_epoch) / 86400, 1)} days old` : "");
+    : data.positionError ?? (pass ? `TLE ${fmt((liveTime - pass.tle_epoch) / 86400, 1)} days old` : "");
   s.controls.update();
   s.renderer.render(s.scene, s.camera);
 }
@@ -364,6 +438,7 @@ export function showGlobe(on: boolean) {
   if (!s) {
     try {
       s = build();
+      referenceReady = loadReference(s.scene);
     } catch (e) {
       $("globe-time").textContent = `No 3D on this device: ${e}`;
       return;
@@ -373,6 +448,7 @@ export function showGlobe(on: boolean) {
 }
 
 export function setupGlobe() {
+  setupAttitudePreview(() => referenceReady);
   $<HTMLInputElement>("globe-follow").onchange = (e) => (snap = (e.target as HTMLInputElement).checked);
   $("globe-gs-view").onclick = () => {
     if (!s) return;

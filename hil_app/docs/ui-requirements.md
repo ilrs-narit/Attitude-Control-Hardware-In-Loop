@@ -13,7 +13,7 @@ stream is shown as unavailable rather than assumed to be Stop.
 | 1.3 LQR | Q6 and independent R4 | RPC round trip and existing attitude tests |
 | 1.4 MPC | Q6/R4; existing constrained online QP, horizon 10 at 200 Hz | Selected-controller RPC and torque bounds |
 | 1.5 exMPC | Q6/R4; exact precomputed affine laws for the one-step box QP | 100 seeded comparisons against the online QP, including saturation |
-| 1.6 Wheel Fail | Four checkboxes, Apply, confirmed flags; failed wheel gets zero in every controller and Manual | Real RPC on fake hardware; insufficient controllability refuses attitude goals |
+| 1.6 Wheel Fail | Four checkboxes, Apply, confirmed flags; failed wheel gets zero in every controller and Manual | Real RPC on fake hardware; a running goal goes on through a Wheel Fail change |
 | 1.7 Setpoint | Roll / pitch / yaw in degrees, converted to radians | Browser IPC flow and Rust goal conversion |
 | 2.2 Torque | Three-axis graph and one numeric indicator per axis, mNm | Existing plots plus browser rendering |
 | 3.1, 3.2, 4.1 AMB | xy / z selector and Start / Stop, confirmed state and mode | Real AMB status and mode RPC; browser flow |
@@ -39,9 +39,12 @@ stream is shown as unavailable rather than assumed to be Stop.
 - Manual moves stop AMB first. The page renews a Rust heartbeat; Rust renews the
   hardware lease. Missing heartbeat, stale position data, app backgrounding or
   disconnection stops the move. A late accepted move after Stop is stopped again.
-- Wheel Fail changes stop the running controller and invalidate previously
-  prepared MPC/exMPC models. Apply their weights again before starting them.
-  Fewer than three enabled pyramid wheels cannot hold all three attitude axes.
+- Wheel Fail changes do not stop the running controller, pass or MATLAB
+  flight; failed wheels get 0 Nm from the next step in every controller. PD,
+  LQR and applied MPC/exMPC are rebuilt for the working wheels; SDRE and NMPC
+  keep their 4-wheel model. Fewer than three working pyramid wheels cannot hold
+  all three axes: control still runs, but LQR/MPC/exMPC keep their old model.
+- MPC constraints allow min = max = 0 Nm on a wheel, holding it at 0 Nm.
 - Z mode uses 60 s batches of the gravity-torque least-squares model from
   `AutoMassBalancing/LeastSquare.m`. It integrates the rigid-body equation,
   including gyroscopic torque, rather than pairing a rate derivative with the

@@ -1,7 +1,7 @@
 // Run with the dev server up. Only the Tauri IPC boundary is simulated; no rig access.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -103,8 +103,9 @@ try {
         }
         if (command === 'theos2_pass' && args.requireLeadIn === false) {
           if (t.orbitPassFails) throw 'No qualifying pass';
+          if (t.attitudePass && args.start <= t.attitudePass.aos) return t.attitudePass;
           const aos = args.start + (args.tle ? 120 : 300);
-          const pass = {aos,los:aos+60,tle_epoch:aos-86400};
+          const pass = {aos,los:aos+60,tle_epoch:aos-86400,samples:[]};
           if (t.holdOrbitPass && args.tle) return new Promise(resolve => t.releaseOrbitPass = () => resolve(pass));
           return pass;
         }
@@ -115,7 +116,7 @@ try {
         if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
         if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; if (t.amb.mode === 'z') Object.assign(t.amb, {z_batch_target_s:args.goal.z?.batch_s ?? 60,z_period_s:args.goal.z?.period_s ?? .25,z_kr:args.goal.z?.kr ?? [.04,.04,.04],z_batch_s:37.5,z_samples:150,z_rank:3,z_condition:2e4,z_tilt_span:[3.2,1.8],z_result:'CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm'}); t.amb.homing=!!args.goal.home_all; t.emit(); return; }
         if (command === 'amb_stop') { t.amb.state='STOP'; t.emit(); return 'AMB stopped'; }
-        if (command === 'set_wheel_failures') { t.failed=args.failed; t.rw.state='STOP'; t.emit(); return t.failed; }
+        if (command === 'set_wheel_failures') { t.failed=args.failed; t.emit(); return t.failed; }
         if (command === 'mass_move' && t.holdMass) return new Promise(resolve => t.releaseMass=resolve);
         if (command === 'stop_all') { t.rw.state=t.amb.state='STOP'; t.emit(); return {ok:true,lines:['stopped']}; }
       }
@@ -145,14 +146,18 @@ try {
   assert.equal(await evaluate("document.querySelectorAll('#pd-sliders input[type=range]').length"), 6);
   assert.equal(await evaluate("document.querySelectorAll('#rw-weight-cards input[type=number]').length"), 38);
   assert.equal(await evaluate("document.querySelectorAll('#manual-masses input[type=number]').length"), 24);
-  assert.equal(await evaluate("document.getElementById('battery-voltage').textContent"), "14.70 V");
-  assert.equal(await evaluate("document.getElementById('total-power').textContent"), "10.00 W");
+  // the first wheel message lands up to one mock tick (100 ms) after connect, later on a slow runner
+  await waitFor("document.getElementById('battery-voltage').textContent === '14.70 V'");
+  await waitFor("document.getElementById('total-power').textContent === '10.00 W'");
   await radio("rw-state", "HOVER"); await pause();
   assert.match(await evaluate("document.getElementById('rw-confirmation').textContent"), /confirmed: HOVER/);
   await evaluate("document.getElementById('fail-2').checked=true");
   await click("set-failures"); await pause();
   assert.deepEqual((await calls("set_wheel_failures")).at(-1).args.failed, [false,true,false,false]);
   assert.match(await evaluate("document.getElementById('failure-confirmation').textContent"), /M2/);
+  assert.equal(await evaluate("document.querySelector('input[name=rw-state]:checked').value"), "HOVER", "Wheel Fail keeps RW control running");
+  assert.equal(await evaluate("__test.rw.state"), "HOVER");
+  await radio("rw-state", "STOP"); await pause();
   await click("nav-tune");
   await fill("wn-x", -1); await click("set-gains");
   assert.equal((await calls("set_pd_gains")).length, 0);
@@ -200,6 +205,10 @@ try {
   assert.equal((await calls("set_controller_weights")).length, weightCalls + 1);
   const mpcLimits = (await calls("set_mpc_limits")).at(-1).args.limits;
   assert.deepEqual(mpcLimits.u_max, [0.05,0.02,0.05,0.05]); assert.deepEqual(mpcLimits.u_min, [-0.05,-0.05,-0.05,-0.01]);
+  await fill("mpc-umin-2", 0); await fill("mpc-umax-2", 0); await click("set-mpc"); await pause();
+  const zeroWheel = (await calls("set_mpc_limits")).at(-1).args.limits;
+  assert.deepEqual([zeroWheel.u_min[2], zeroWheel.u_max[2]], [0, 0], "min = max = 0 holds a wheel at 0 Nm");
+  await fill("mpc-umin-2", -0.05); await fill("mpc-umax-2", 0.05); await click("set-mpc"); await pause();
   await fill("sdre-tau", 0.06); await click("set-sdre"); await pause();
   assert.equal((await calls("set_sdre_settings")).length, 0);
   await fill("sdre-tau", 0.04); await click("set-sdre"); await pause();
@@ -290,11 +299,12 @@ try {
   await evaluate("__test.holdPassGoal=true"); await click("pass-fly"); await waitFor(armed);
   await tick(2); await waitFor("typeof __test.releasePassGoal === 'function'");
   const failures = (await calls("set_wheel_failures")).length;
-  await click("set-failures"); await pause();
-  assert.equal((await calls("set_wheel_failures")).length, failures, "Wheel Fail must follow the pending MoveTo");
-  await evaluate("__test.holdPassGoal=false; __test.releasePassGoal()");
+  await click("set-failures");
   await waitFor("document.getElementById('message').textContent.includes('Wheel Fail confirmed')");
-  assert.equal(await evaluate("__test.rw.state"), "STOP");
+  assert.equal((await calls("set_wheel_failures")).length, failures + 1, "Wheel Fail must not wait for the pass");
+  assert.ok(await evaluate(armed), "Wheel Fail must not cancel the pass");
+  await evaluate("__test.holdPassGoal=false; __test.releasePassGoal()");
+  await click("rw-stop"); await waitFor(`!(${armed}) && __test.rw.state === 'STOP'`);
 
   await evaluate("__test.holdPassGoal=true; delete __test.releasePassGoal");
   await click("pass-fly"); await waitFor(armed); await tick(2);
@@ -523,9 +533,29 @@ try {
   assert.match(await evaluate("document.getElementById('amb-lqi-saved').textContent"), /invalid/);
   // Exercise the WebGL view and verify that each result belongs to the current TLE.
   const orbitLookups = async () => (await calls("theos2_pass")).filter(c => c.args.requireLeadIn === false);
+  const referenceCsv = await readFile(new URL("../../AOCS_package/HIL_export/theos2_orbit.csv", import.meta.url), "utf8");
+  const referenceSamples = referenceCsv.trim().split("\n").length - 1;
+  await evaluate(`(() => {
+    const gl = WebGL2RenderingContext.prototype;
+    const draw = gl.drawArrays;
+    __test.referenceDraws = 0;
+    gl.drawArrays = function (mode, first, count) {
+      if (mode === this.LINE_STRIP && count === ${referenceSamples}) __test.referenceDraws++;
+      draw.call(this, mode, first, count);
+    };
+  })()`);
   await fill("pass-tle", ""); await click("nav-orbit");
   await waitFor("document.getElementById('globe-pass').textContent.includes('AOS')");
   await waitFor("document.getElementById('globe-where').textContent.startsWith('11.00°N')");
+  await click("globe-gs-view");
+  await waitFor("document.getElementById('globe-reference-date').textContent !== ''");
+  const referenceDate = await evaluate("(({textContent, title}) => ({textContent, title}))(document.getElementById('globe-reference-date'))");
+  assert.equal(referenceDate.textContent, `· ${referenceCsv.split("\n")[1].slice(0, 10)} UTC`, referenceDate.title);
+  assert.equal(await evaluate("document.getElementById('globe-reference').disabled"), false);
+  await waitFor("__test.referenceDraws >= 2");
+  await click("globe-reference"); await evaluate("__test.referenceDraws = 0"); await pause();
+  assert.equal(await evaluate("__test.referenceDraws"), 0, "the toggle hides both MATLAB lines");
+  await click("globe-reference"); await waitFor("__test.referenceDraws >= 2");
   const track = (await calls("theos2_track")).find(c => c.args.step === 20).args;
   assert.ok(Number.isInteger(track.start) && Number.isInteger(track.end));
   assert.ok(track.end - track.start > 8000, "the line covers half an orbit back and one ahead");
@@ -545,13 +575,135 @@ try {
   await waitFor("document.getElementById('globe-tle').textContent.startsWith('Invalid TLE')");
   assert.equal(await evaluate("document.getElementById('globe-where').textContent"), "—");
   assert.equal((await orbitLookups()).length, lookups, "invalid input must not use the built-in orbit");
+
+  const motionCalls = () => evaluate("__test.calls.filter(c => ['rw_execute','rw_stop','stop_all','amb_execute','mass_move'].includes(c.command)).length");
+  const beforePreview = await motionCalls();
+  await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`(() => {
+    __test.orbitPassFails = false;
+    __test.now = 1793806553000;
+    const t = __test.now / 1000;
+    __test.attitudePass = { aos: t, los: t, tle_epoch: t-86400, samples: [
+      { t, mode: 'track', roll: 12, pitch: -8 },
+      { t: t+1, mode: 'slew', roll: -4, pitch: 16 },
+    ] };
+  })()`);
+  await fill("pass-scale", 0.5); await fill("pass-tle", ""); await click("globe-simulate");
+  await waitFor("document.getElementById('orbit-attitude-status').textContent.startsWith('Tracking')");
+  await waitFor("document.getElementById('orbit-attitude-position').textContent.includes('11.00°N 101.00°E')");
+  assert.equal(await evaluate("document.getElementById('orbit-attitude-view').hidden"), false);
+  assert.match(await evaluate("document.getElementById('orbit-satellite-angles').textContent"), /Roll \+12\.0° · Pitch -8\.0°/);
+  assert.match(await evaluate("document.getElementById('orbit-rig-angles').textContent"), /Roll \+6\.0° · Pitch -4\.0°/);
+  await tick(1);
+  await waitFor("document.getElementById('orbit-attitude-status').textContent.startsWith('Slew')");
+  await waitFor("document.getElementById('globe-pass').textContent.includes('AOS')");
+  await fill("pass-scale", 0.75);
+  await waitFor("document.getElementById('orbit-rig-angles').textContent.includes('Roll -3.0° · Pitch +12.0°')");
+  assert.equal(await motionCalls(), beforePreview, "preview must issue no motion commands");
+  assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"), "Orbit preview must fit a phone");
+  assert.ok(await evaluate("document.getElementById('orbit-rig-angles').getBoundingClientRect().bottom < document.querySelector('footer').getBoundingClientRect().top"), "rig angles must be visible above the dock");
+  await click("globe-simulate");
+  assert.equal(await evaluate("document.getElementById('orbit-attitude').hidden"), true);
+
+  await fill("pass-tle", "not a TLE");
+  await evaluate(`(() => {
+    const clock = performance.now.bind(performance);
+    __test.replayNow = clock();
+    performance.now = () => __test.replayNow ?? clock();
+  })()`);
+  await click("globe-replay");
+  await waitFor("document.getElementById('orbit-attitude-status').textContent === 'Slew · MATLAB replay ×12'");
+  assert.equal(await evaluate("document.getElementById('globe-time').textContent"), "MATLAB replay · 2026-11-04 15:34:53Z");
+  assert.equal(await evaluate("document.getElementById('orbit-attitude-position').textContent"), "2026-11-04 15:34:53Z · 6.08°N 99.16°E · 627 km");
+  assert.equal(await evaluate("document.getElementById('globe-pass').hidden"), true);
+  await waitFor("!document.getElementById('globe-sat').hidden");
+  const initialMarker = await evaluate("document.getElementById('globe-sat').style.transform");
+  await evaluate("__test.replayNow += 2000");
+  await waitFor("document.getElementById('orbit-satellite-angles').textContent.includes('Roll -7.7° · Pitch +12.2°')");
+  assert.equal(await evaluate("document.getElementById('globe-where').textContent"), "7.55°N 98.86°E · 627 km");
+  assert.equal(await evaluate("document.getElementById('orbit-attitude-position').textContent"), "2026-11-04 15:35:17Z · 7.55°N 98.86°E · 627 km");
+  assert.match(await evaluate("document.getElementById('globe-look').textContent"), /el \+39\.4° · 929 km/);
+  assert.notEqual(await evaluate("document.getElementById('globe-sat').style.transform"), initialMarker);
+  assert.match(await evaluate("document.getElementById('orbit-rig-angles').textContent"), /Roll -5\.8° · Pitch \+9\.2°/);
+  await evaluate("__test.replayNow += 20000");
+  await waitFor("document.getElementById('orbit-attitude-status').textContent === 'MATLAB replay complete'");
+  await click("globe-replay");
+  await waitFor("document.getElementById('orbit-attitude-status').textContent === 'Slew · MATLAB replay ×12'");
+  await click("globe-simulate");
+  await waitFor("document.getElementById('orbit-attitude-status').textContent === 'Invalid TLE'");
+  assert.equal(await evaluate("document.getElementById('globe-time').textContent"), "2026-11-04 15:35:54Z");
+  assert.equal(await evaluate("document.getElementById('globe-pass').hidden"), false);
+  assert.equal(await motionCalls(), beforePreview, "MATLAB playback must issue no motion commands");
+
+  // Orbit replay speed: a new speed goes on from the second shown, Pause holds it.
+  const status = "document.getElementById('orbit-attitude-status').textContent";
+  const globeTime = "document.getElementById('globe-time').textContent";
+  const choose = (id, value) => evaluate(`(() => { const s = document.getElementById(${JSON.stringify(id)}); s.value = ${JSON.stringify(String(value))}; s.dispatchEvent(new Event('change')); })()`);
+  await click("globe-replay");
+  await waitFor(`${status} === 'Slew · MATLAB replay ×12'`);
+  await choose("globe-replay-speed", 2);
+  await waitFor(`${status} === 'Slew · MATLAB replay ×2'`);
+  await evaluate("__test.replayNow += 2000");
+  await waitFor(`${globeTime} === 'MATLAB replay · 2026-11-04 15:34:57Z'`);
+  await click("globe-replay-pause");
+  await waitFor(`${status} === 'Slew · MATLAB replay ×2 · paused'`);
+  await evaluate("__test.replayNow += 5000"); await pause();
+  assert.equal(await evaluate(globeTime), "MATLAB replay · 2026-11-04 15:34:57Z", "a paused replay holds its second");
+  await click("globe-replay-pause");
+  await waitFor(`${status} === 'Slew · MATLAB replay ×2'`);
+  await choose("globe-replay-speed", 12);
+  await click("globe-simulate");
+  assert.equal(await motionCalls(), beforePreview, "replay speed and pause must issue no motion commands");
+
+  // Plot: fly the MATLAB pass now (not at its UTC); the Orbit tab follows the flight.
+  const lastGoal = "__test.calls.filter(c => c.command === 'rw_execute').at(-1).args.goal";
+  await click("connect"); await waitFor("document.getElementById('link-dot').classList.contains('ok')");
+  await click("nav-plot");
+  await evaluate("document.getElementById('plot-rw').open = true");
+  await choose("plot-fly-speed", 2);
+  let flown = await moves();
+  await fill("pass-scale", 1); await click("plot-fly"); await pause();
+  assert.equal(await moves(), flown, "a 28.6° peak must not fly");
+  assert.match(await evaluate("document.getElementById('message').textContent"), /past 25°/);
+  await fill("pass-scale", 0.5); await click("plot-fly");
+  await waitFor(`__test.calls.filter(c => c.command === 'rw_execute').length > ${flown}`);
+  const flightStart = (await calls("rw_execute")).at(-1).args;
+  assert.equal(flightStart.passSecond, undefined, "the MATLAB flight is not tied to UTC seconds");
+  assert.equal(flightStart.goal.mode, "moveto");
+  assert.equal(flightStart.goal.controller, await evaluate("document.getElementById('plot-rw-ctrl').value"));
+  assert.ok(Math.abs(flightStart.goal.roll) < 1e-9 && Math.abs(flightStart.goal.pitch) < 1e-9 && flightStart.goal.yaw === 0);
+  assert.equal(await evaluate("document.getElementById('plot-fly').textContent"), "Cancel flight");
+  await evaluate("__test.replayNow += 2000"); // 4 s of the pass at ×2: 15:34:57, scaled ×0.5
+  await waitFor(`Math.abs(${lastGoal}.roll - (-0.27518695652436 * 0.5 * Math.PI / 180)) < 1e-9`);
+  assert.ok(Math.abs(await evaluate(`${lastGoal}.pitch`) - 0.462594802868023 * 0.5 * Math.PI / 180) < 1e-9);
+  assert.match(await evaluate("document.getElementById('plot-fly-now').textContent"), /^Slew · 0:04 \/ 3:30 of the pass · ×2 · roll -0\.1° pitch \+0\.2°$/);
+  await choose("plot-fly-speed", 5);
+  await click("nav-orbit");
+  await waitFor(`${status} === 'Slew · rig flying MATLAB pass ×5'`);
+  assert.equal(await evaluate(globeTime), "MATLAB replay · 2026-11-04 15:34:57Z", "a new flight speed keeps the second");
+  assert.equal(await evaluate("document.getElementById('globe-replay-speed').value"), "5");
+  assert.equal(await evaluate("document.getElementById('globe-replay-speed').disabled"), true, "the flight's speed is set in Plot");
+  assert.equal(await evaluate("document.getElementById('globe-replay').disabled"), true);
+  await click("globe-replay-pause"); await click("globe-simulate"); await pause();
+  assert.equal(await evaluate("document.getElementById('plot-fly').textContent"), "Cancel flight", "Orbit buttons must not end a flight");
+  await click("nav-plot");
+  await click("plot-rw-stop");
+  await waitFor("document.getElementById('plot-fly').textContent === 'Fly MATLAB pass'");
+  flown = await moves();
+  await evaluate("__test.replayNow += 3000"); await pause(); await pause();
+  assert.equal(await moves(), flown, "RW Stop must end the MATLAB flight");
+  await fill("pass-scale", 0.75);
+  await click("nav-orbit");
+  await click("globe-simulate"); await click("globe-simulate");
+  await evaluate("delete __test.replayNow");
+  await evaluate("delete __test.now");
   await click("nav-fly"); await pause();
   if (process.env.HIL_UI_SCREENSHOT) {
     const {data} = await call("Page.captureScreenshot", {format:"png"});
     await writeFile(process.env.HIL_UI_SCREENSHOT, Buffer.from(data,"base64"));
   }
   assert.deepEqual(errors, []);
-  console.log("PASS: selectors and feedback, Q/R and LQI validation, saved weights, storage recovery, xy/z, manual bounds and late-stop, telemetry, layout, THEOS-2 pass, TLE and Orbit");
+  console.log("PASS: selectors and feedback, Q/R and LQI validation, saved weights, storage recovery, xy/z, manual bounds and late-stop, telemetry, layout, THEOS-2 pass, TLE and Orbit, replay speed and MATLAB flight");
 } finally {
   ws?.close(); chrome.kill("SIGTERM");
   await new Promise(resolve => chrome.once("exit", resolve));

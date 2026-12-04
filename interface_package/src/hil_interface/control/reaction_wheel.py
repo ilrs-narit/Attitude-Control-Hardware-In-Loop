@@ -161,8 +161,8 @@ class ReactionWheelControl:
 
     def use_wheels(self, wheels):
         """Splits the body torque over these wheels only, the others get 0.
-        Any 3 of the 4 pyramid wheels still reach all 3 axes. Only the PD
-        controller uses this split, the LQR and MPC models keep 4 wheels.
+        Any 3 of the 4 pyramid wheels still reach all 3 axes. The PD uses
+        this split; LQR, MPC and exMPC zero the other wheels' columns of B.
 
         Args:
             wheels (tuple): wheel numbers 1-4 to use

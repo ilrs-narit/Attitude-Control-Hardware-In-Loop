@@ -1,4 +1,4 @@
-// The Record button: attitude, motor power and body torque to a CSV, written
+// The Record button: attitude, motor power, body torque and the RW setpoint to a CSV, written
 // by the Rust side (src-tauri/src/nodes/record.rs) so it keeps the full rate.
 import { invoke } from "@tauri-apps/api/core";
 import { $, remember, say } from "./dom";
