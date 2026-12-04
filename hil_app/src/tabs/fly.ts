@@ -1,6 +1,7 @@
 // The attitude card of the Fly tab: horizon and readouts, the goal of the
 // running RW or AMB goal in magenta.
-import { $, deg, fmt } from "../core/dom";
+import { invoke } from "@tauri-apps/api/core";
+import { $, deg, fmt, say } from "../core/dom";
 import { live } from "../core/live";
 
 const horizon = $<HTMLCanvasElement>("horizon");
@@ -25,6 +26,27 @@ export function showAttitude() {
     $(rate).textContent = a && a[rate] !== null ? `${fmt(deg(a[rate]!), 1, true)} /s` : "";
   });
   drawHorizon(a?.roll ?? 0, a?.pitch ?? 0);
+  // the controllers steer to yaw 0: a new 0 under a running goal would turn the rig
+  $<HTMLButtonElement>("zero-yaw").disabled = zeroing || !a || (!!live.rw && live.rw.state !== "STOP");
+}
+
+let zeroing = false;
+
+/** Zero yaw: the heading of now is yaw 0 in the hardware node, for every client */
+export function setupZeroYaw() {
+  $("zero-yaw").onclick = async () => {
+    zeroing = true;
+    showAttitude();
+    try {
+      const offset = await invoke<number>("zero_yaw");
+      say(`Yaw zeroed: heading ${fmt(deg(offset), 1, true)}° is now 0`);
+    } catch (e) {
+      say(`Zero yaw: ${e}`);
+    } finally {
+      zeroing = false;
+      showAttitude();
+    }
+  };
 }
 
 function drawHorizon(roll: number, pitch: number) {

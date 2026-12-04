@@ -3,7 +3,7 @@
 // link.ts (Settings), fly.ts + rw.ts + amb.ts (Fly), graphs.ts, tune.ts.
 import { invoke } from "@tauri-apps/api/core";
 import { $, remember, say } from "./core/dom";
-import { showAttitude } from "./tabs/fly";
+import { setupZeroYaw, showAttitude } from "./tabs/fly";
 import { setupGraphs, showGraphs, showNumbers, showSupply } from "./tabs/graphs";
 import { setupLink } from "./link";
 import { live, type Attitude, type Masses, type Wheels, type RwStatus, type AmbStatus } from "./core/live";
@@ -121,6 +121,7 @@ setInterval(() => {
 
 setupLink(onConnected, onDisconnected);
 setupRw();
+setupZeroYaw();
 setupAmb();
 setupTune();
 setupMasses();

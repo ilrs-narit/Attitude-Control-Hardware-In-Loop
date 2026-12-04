@@ -114,6 +114,7 @@ try {
         if (command === 'theos2_fetch_tle') { if (t.fetchFails) throw 'CelesTrak did not answer in 10 s'; return ['1 58016U 23155A   26307.97273824  .00000416  00000-0  59540-4 0  9994','2 58016  97.9066  16.9530 0001280  99.7167 260.4190 14.81633102166120']; }
         if (command === 'theos2_where') return {elevation:-40,range_km:9000,lat:-50,lon:20,alt_km:630};
         if (command === 'rw_stop') { t.rw.state='STOP'; t.emit(); return 'RW stopped'; }
+        if (command === 'zero_yaw') { if (t.rw.state !== 'STOP') throw 'the wheels get torque commands: stop RW control before zeroing yaw'; return Math.PI / 4; }
         if (command === 'amb_execute') { t.ambGoal=args.onEvent; t.amb.state='BALANCE'; t.amb.mode=args.goal.mode || 'xy'; t.amb.acc=args.goal.acc || 64; if (t.amb.mode === 'z') Object.assign(t.amb, {z_batch_target_s:args.goal.z?.batch_s ?? 60,z_period_s:args.goal.z?.period_s ?? .25,z_kr:args.goal.z?.kr ?? [.04,.04,.04],z_batch_s:37.5,z_samples:150,z_rank:3,z_condition:2e4,z_tilt_span:[3.2,1.8],z_result:'CoM +0.10, -0.20, -3.00 mm: masses moved up to 2.00 mm'}); t.amb.homing=!!args.goal.home_all; t.emit(); return; }
         if (command === 'amb_stop') { t.amb.state='STOP'; t.emit(); return 'AMB stopped'; }
         if (command === 'set_wheel_failures') { t.failed=args.failed; t.emit(); return t.failed; }
@@ -157,7 +158,12 @@ try {
   assert.match(await evaluate("document.getElementById('failure-confirmation').textContent"), /M2/);
   assert.equal(await evaluate("document.querySelector('input[name=rw-state]:checked').value"), "HOVER", "Wheel Fail keeps RW control running");
   assert.equal(await evaluate("__test.rw.state"), "HOVER");
+  await waitFor("document.getElementById('zero-yaw').disabled");
   await radio("rw-state", "STOP"); await pause();
+  await waitFor("!document.getElementById('zero-yaw').disabled");
+  await click("zero-yaw"); await pause();
+  assert.equal((await calls("zero_yaw")).length, 1);
+  assert.match(await evaluate("document.getElementById('message').textContent"), /Yaw zeroed: heading \+45\.0° is now 0/);
   await click("nav-tune");
   await fill("wn-x", -1); await click("set-gains");
   assert.equal((await calls("set_pd_gains")).length, 0);

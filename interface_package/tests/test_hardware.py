@@ -1023,6 +1023,81 @@ class TestRWTorque(ServerTestBase):
         self.assertEqual(self.rw.torques, [(0.01, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)])
 
 
+class TestZeroYaw(ServerTestBase):
+    """ZeroYaw: the yaw of now is 0 in the attitude stream, refused while torque runs"""
+
+    def setUp(self):
+        super().setUp()
+        self.channel = grpc.insecure_channel(self.host)
+        self.addCleanup(self.channel.close)
+        self.stub = hardware_pb2_grpc.HardwareServiceStub(self.channel)
+
+    def zero(self):
+        return self.stub.ZeroYaw(hardware_pb2.ZeroYawCommand(), timeout=2.0)
+
+    def test_yaw_of_now_becomes_0_and_turns_count_from_there(self):
+        reply = self.zero()
+        self.assertAlmostEqual(reply.offset, math.pi / 4)  # HWT101 -45 deg, z up
+        _, msg = subscribe(self.host, 0.1, "attitude")[-1]
+        self.assertAlmostEqual(msg.yaw, 0.0)
+        self.assertAlmostEqual(msg.z_rate, math.pi / 2)  # the rate does not change
+        self.assertAlmostEqual(msg.q_z, math.cos(0.05) * math.cos(0.1) * 0.0 - math.sin(0.05) * math.sin(0.1) * 1.0)
+        self.rs.yaw_deg = -45.0 - 200.0  # 200 deg further is -160 deg from the new 0
+        _, msg = subscribe(self.host, 0.1, "attitude")[-1]
+        self.assertAlmostEqual(msg.yaw, math.radians(-160.0))
+
+    def test_zero_again_replaces_the_offset(self):
+        self.zero()
+        self.rs.yaw_deg = -45.0 - 30.0
+        time.sleep(0.05)
+        self.assertAlmostEqual(self.zero().offset, math.radians(75.0))
+        _, msg = subscribe(self.host, 0.1, "attitude")[-1]
+        self.assertAlmostEqual(msg.yaw, 0.0)
+
+    def test_refused_while_the_wheels_get_torque_commands(self):
+        self.stub.SetRWTorque(hardware_pb2.RWTorqueCommand(), timeout=1.0)  # even 0 Nm: RW control runs
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.zero()
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        _, msg = subscribe(self.host, 0.1, "attitude")[-1]
+        self.assertAlmostEqual(msg.yaw, math.pi / 4)  # unchanged
+        time.sleep(hardware_node.ZERO_YAW_QUIET)
+        self.assertAlmostEqual(self.zero().offset, math.pi / 4)
+
+
+class TestZeroYawNoRS485(TestZeroYaw):
+    """--no-rs485: the offset is on top of the VN-100 start heading"""
+
+    def start_node(self):
+        node = InterfaceNode(rs485=False)
+        self.addCleanup(node.close)
+        return node
+
+    def test_yaw_of_now_becomes_0_and_turns_count_from_there(self):
+        self.vn.angles[2] = 9.9 + 1.0
+        time.sleep(0.05)
+        self.assertAlmostEqual(self.zero().offset, 1.0)
+        _, msg = subscribe(self.host, 0.1, "attitude")[-1]
+        self.assertAlmostEqual(msg.yaw, 0.0)
+        self.vn.angles[2] = 9.9 + 1.0 - 3.5  # 3.5 rad back is 2.78 rad ahead
+        _, msg = subscribe(self.host, 0.1, "attitude")[-1]
+        self.assertAlmostEqual(msg.yaw, math.tau - 3.5)
+
+    def test_zero_again_replaces_the_offset(self):
+        self.zero()
+        self.vn.angles[2] = 9.9 - 0.3
+        time.sleep(0.05)
+        self.assertAlmostEqual(self.zero().offset, -0.3)
+        _, msg = subscribe(self.host, 0.1, "attitude")[-1]
+        self.assertAlmostEqual(msg.yaw, 0.0)
+
+    def test_refused_while_the_wheels_get_torque_commands(self):
+        self.stub.SetRWTorque(hardware_pb2.RWTorqueCommand(), timeout=1.0)
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.zero()
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+
 @unittest.skipUnless(NODE_MODE, "needs the running node, run with --node")
 class TestRunningNode(unittest.TestCase):
     """Runs against the real node: python -m hil_interface.nodes.hardware"""

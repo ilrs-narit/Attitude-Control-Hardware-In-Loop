@@ -79,6 +79,11 @@ class HardwareServiceStub:
                 request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueCommand.SerializeToString,
                 response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueReply.FromString,
                 _registered_method=True)
+        self.ZeroYaw = channel.unary_unary(
+                '/hil.hardware.v1.HardwareService/ZeroYaw',
+                request_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.ZeroYawCommand.SerializeToString,
+                response_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.ZeroYawReply.FromString,
+                _registered_method=True)
 
 
 class HardwareServiceServicer:
@@ -150,6 +155,16 @@ class HardwareServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ZeroYaw(self, request, context):
+        """the yaw of now becomes 0 in the attitude stream (and its quaternion), the
+        z rate does not change. Refused with FAILED_PRECONDITION while the wheels
+        get torque commands (a torque command in the last 0.5 s): a running
+        controller would turn the rig to the new 0. Lost when the node restarts
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_HardwareServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -197,6 +212,11 @@ def add_HardwareServiceServicer_to_server(servicer, server):
                     servicer.SetRWTorque,
                     request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueCommand.FromString,
                     response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueReply.SerializeToString,
+            ),
+            'ZeroYaw': grpc.unary_unary_rpc_method_handler(
+                    servicer.ZeroYaw,
+                    request_deserializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.ZeroYawCommand.FromString,
+                    response_serializer=hil__interface_dot_grpc__gen_dot_hardware__pb2.ZeroYawReply.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -442,6 +462,33 @@ class HardwareService:
             '/hil.hardware.v1.HardwareService/SetRWTorque',
             hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueCommand.SerializeToString,
             hil__interface_dot_grpc__gen_dot_hardware__pb2.RWTorqueReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ZeroYaw(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/hil.hardware.v1.HardwareService/ZeroYaw',
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.ZeroYawCommand.SerializeToString,
+            hil__interface_dot_grpc__gen_dot_hardware__pb2.ZeroYawReply.FromString,
             options,
             channel_credentials,
             insecure,

@@ -47,6 +47,7 @@ DEFAULT_SPEED = MAX_SPEED  # motor rpm when a mass command has no speed, 3000
 MAX_TORQUE_NM = 0.05  # reaction wheel torque limit, about 5.4 A at Km 0.00925
 MASS_WATCHDOG = 0.5  # s between AMB heartbeats
 TORQUE_WATCHDOG = 0.2  # s a non-zero torque is held without a new torque command, then 0 Nm
+ZERO_YAW_QUIET = 0.5  # s without a torque command before ZeroYaw is allowed, RW control sends at 50 Hz
 MOTOR_IDS = (1, 2, 3, 4)  # the 4 servos and the 4 reaction wheels
 
 
@@ -105,6 +106,12 @@ class InterfaceNode:
         # (time.monotonic the VESCs took the last torque command, any wheel not 0),
         # only the VESC thread uses it, see _torque_watchdog
         self.torque_held = (time.monotonic(), False)
+        # time.monotonic of the last torque command, None: none yet, read by ZeroYaw
+        self.last_torque_at = None
+        # rad, the sensor yaw published as 0 (ZeroYaw), on top of vn_yaw_zero
+        # without the bus. sensor_yaw: the newest yaw before it, for ZeroYaw
+        self.yaw_offset = 0.0
+        self.sensor_yaw = self.imu[1] if rs485 else 0.0
 
         # (future, driver method name, args) per command, run by the owner thread
         self.mass_lease = None
@@ -258,6 +265,7 @@ class InterfaceNode:
         for method, args in self._send_commands(self.rw_commands, self.rw):
             if method == "torque_control":
                 self.torque_held = (time.monotonic(), any(args))
+                self.last_torque_at = self.torque_held[0]
         self._torque_watchdog()
         stamp, nonzero = self.torque_held
         # Reads share one budget, rather than four independent 0.5 s waits.
@@ -292,6 +300,21 @@ class InterfaceNode:
         queue_rw_command and wait_command"""
         return self.wait_command(self.queue_rw_command(method, *args), timeout)
 
+    def zero_yaw(self):
+        """Makes the yaw of now 0 in the attitude stream, see ZeroYaw
+
+        Returns:
+            float: rad, the sensor yaw now published as 0
+
+        Raises:
+            RuntimeError: a torque command came in the last ZERO_YAW_QUIET s
+        """
+        last = self.last_torque_at
+        if last is not None and time.monotonic() - last < ZERO_YAW_QUIET:
+            raise RuntimeError("the wheels get torque commands: stop RW control before zeroing yaw")
+        self.yaw_offset = self.sensor_yaw  # one float, the publish timer reads it whole
+        return math.remainder(self.yaw_offset, math.tau)
+
     # ---- publish timer ----
 
     def timer_callback(self):
@@ -315,6 +338,8 @@ class InterfaceNode:
             if imu_age > IMU_TIMEOUT:
                 raise TimeoutError(f"no HWT101 reading for {IMU_TIMEOUT} s, check the RS485 bus")
             stamp_ns = min(stamp_ns, time.time_ns() - round(imu_age * 1e9))
+        self.sensor_yaw = yaw
+        yaw = math.remainder(yaw - self.yaw_offset, math.tau)
         positions, mass_stamp_ns = self.mass
         rw_feedback, rw_stamp_ns = self.rw_tele
         self.seq += 1
@@ -460,6 +485,7 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
         streams                   SubscribeAttitude, SubscribeMassDist, SubscribeRWTele
         mass commands             SetMassPosition, SetMassRelative, MassGoHome, MassStop
         reaction wheel commands   SetRWTorque
+        attitude frame            ZeroYaw
 
     Out of range command values are refused with INVALID_ARGUMENT instead of
     clamped like the drivers do, so the client knows what the hardware does.
@@ -638,6 +664,18 @@ class HardwareServicer(hardware_pb2_grpc.HardwareServiceServicer):
         reply = hardware_pb2.RWTorqueReply()
         reply.stamp.FromNanoseconds(stamp_ns)
         return reply
+
+    # ---- attitude frame ----
+
+    def ZeroYaw(self, request, context):
+        """Unary: the yaw of now becomes 0, FAILED_PRECONDITION while the
+        wheels get torque commands, see InterfaceNode.zero_yaw"""
+        try:
+            offset = self.node.zero_yaw()
+        except RuntimeError as error:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
+        print(f"yaw zeroed: sensor yaw {math.degrees(offset):.2f} deg is now 0")
+        return hardware_pb2.ZeroYawReply(offset=offset)
 
 
 def main():
