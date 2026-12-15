@@ -20,7 +20,8 @@ MAX_WHEEL_RPM, a tilt past MAX_TILT, a torque command the hardware node refused.
 Threads:
     control timer (control_callback)   one controller step (or the Manual torques) and one SetRWTorque, 50 Hz
     2 listener threads                 the newest Attitude and RWTele from the hardware node
-    1 solver thread per SDRE / NMPC    drives its solver process at 10 Hz, the timer holds the newest result
+    1 solver thread per SDRE / NMPC    drives its solver process at 10 Hz, the timer holds the newest result;
+                                       a solve over SOLVER_PERIOD is reported (solver_overrun), not a fault
     gRPC workers                       one per open Execute stream or unary call
 """
 
@@ -45,8 +46,10 @@ CONTROL_PERIOD = 0.02  # s, 50 Hz, the hardware node still publishes at 200 Hz
 # weights (control/exmpc_solutions/), otherwise N = 1, solved exactly at Apply
 EXMPC_N = 3
 SOLVER_PERIOD = 0.1  # s, SDRE and NMPC solve at 10 Hz, the 50 Hz loop holds the newest torque between
-SOLVER_TIMEOUT = 0.35  # s, an SDRE or NMPC torque older than this is a fault (3 missed solves)
-FIRST_SOLVE_TIMEOUT = 1.0  # s for the first SDRE or NMPC torque of a goal, 0 Nm until then
+# s, safety stop only: no converged SDRE or NMPC torque for this long (also the
+# first of a goal, 0 Nm until then) is a fault. A solve longer than SOLVER_PERIOD
+# is no fault: the loop holds the last torque and the status reports the overrun
+SOLVER_SAFETY_TIMEOUT = 2.0
 SOLVER_SETUP_TIMEOUT = 25.0  # s for a solver process to start and do its first solve
 MAX_TORQUE_NM = 0.05  # per wheel, the hardware node refuses more (its MAX_TORQUE_NM)
 MAX_WHEEL_RPM = 7000  # motor rpm, a wheel this fast is a fault
@@ -194,6 +197,9 @@ class NonlinearSolver:
         self.error = self.failure = ""  # failure: the process is gone, a new goal does not clear it
         self.generation = 0
         self.started = time.monotonic()
+        self.solve_time = 0.0  # s, the last solve of this goal, 0 before the first
+        self.solving_since = None  # time.monotonic when the solve in progress started, None when idle
+        self.overruns = 0  # solves of this goal longer than SOLVER_PERIOD
         self.running = True
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -209,6 +215,7 @@ class NonlinearSolver:
             self.job = self.result = None
             self.error = ""
             self.started = time.monotonic()
+            self.solve_time, self.overruns = 0.0, 0
 
     def configure(self, settings):
         """New settings, applied before the next solve"""
@@ -229,6 +236,18 @@ class NonlinearSolver:
         """
         with self.lock:
             return self.result, self.failure or self.error, self.started
+
+    def timing(self):
+        """
+        Returns:
+            tuple: (solve time [s]: the last one, or the one in progress when it
+            already took longer; overrunning now (bool); overruns of this goal)
+        """
+        with self.lock:
+            solve_time = self.solve_time
+            if self.solving_since is not None:
+                solve_time = max(solve_time, time.monotonic() - self.solving_since)
+            return solve_time, solve_time > SOLVER_PERIOD, self.overruns
 
     def close(self):
         """Ends the thread and the process, does not wait for them"""
@@ -279,15 +298,22 @@ class NonlinearSolver:
                 if job is None:
                     continue
                 generation, measured, q_c, w_c, q_d, h = job
-                next_at = time.monotonic() + SOLVER_PERIOD
+                solve_start = time.monotonic()
+                next_at = solve_start + SOLVER_PERIOD
+                with self.lock:
+                    self.solving_since = solve_start
                 reply = self._exchange(("solve", pending, generation != seen, q_c, w_c, q_d, h))
                 seen = generation
                 if reply is None:
                     return
                 with self.lock:
+                    self.solving_since = None
                     if generation != self.generation:
                         continue
-                    if reply[0] == "ok":  # not converged: the last good torque, SOLVER_TIMEOUT stops a lasting failure
+                    self.solve_time = time.monotonic() - solve_start
+                    self.overruns += self.solve_time > SOLVER_PERIOD
+                    # not converged: the last good torque, SOLVER_SAFETY_TIMEOUT stops a lasting failure
+                    if reply[0] == "ok":
                         self.result = (reply[1], measured)
                     elif reply[0] == "error":
                         self.error = reply[1]
@@ -701,6 +727,9 @@ class RWControlNode:
             failed=self.failed,
             measured_torque=self._measured_torque(),
         )
+        if self.controller in (SDRE, NMPC) and self.controller in self.prepared:
+            status.solve_time, status.solver_overrun, status.solver_overruns = \
+                self.prepared[self.controller].timing()
         status.header.stamp.FromNanoseconds(time.time_ns())
         status.header.seq = self.seq
         return status
@@ -771,7 +800,9 @@ class RWControlNode:
             np.ndarray: 4 wheel torques [Nm], 0 until the first solve of the goal
 
         Raises:
-            ValueError: the solver failed or has no fresh torque, the step stops the goal
+            ValueError: the solver failed, or gave no converged torque for
+                SOLVER_SAFETY_TIMEOUT s; the step stops the goal. A late solve only
+                holds the last torque, the status reports it
         """
         solver = self.prepared[self.controller]
         motors = sorted(self.newest["rwtele"][0].motors, key=lambda m: m.motor_id)
@@ -784,11 +815,11 @@ class RWControlNode:
         if error:
             raise ValueError(error)
         if result is None:
-            if now - started > FIRST_SOLVE_TIMEOUT:
-                raise ValueError(f"no solver result in {FIRST_SOLVE_TIMEOUT} s")
+            if now - started > SOLVER_SAFETY_TIMEOUT:
+                raise ValueError(f"safety stop: no solver result in {SOLVER_SAFETY_TIMEOUT} s")
             return np.zeros(4)
-        if now - result[1] > SOLVER_TIMEOUT:
-            raise ValueError(f"no converged solver result for {SOLVER_TIMEOUT} s")
+        if now - result[1] > SOLVER_SAFETY_TIMEOUT:
+            raise ValueError(f"safety stop: no converged solver result for {SOLVER_SAFETY_TIMEOUT} s")
         return result[0].copy()
 
     def _fault(self):

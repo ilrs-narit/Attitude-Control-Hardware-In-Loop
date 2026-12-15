@@ -50,6 +50,11 @@ message RWStatus {
     repeated double wheel_torques = 10;   // Nm, the 4 torques sent to wheels 1-4 in this step (u), 0 in RW_STOP
     repeated bool failed = 11; // confirmed commanded failures, wheel 1-4
     repeated double measured_torque = 12; // Nm on the body x y z from the measured wheel torques (Km x motor current): -map_matrix @ measured; empty without fresh telemetry of all 4
+    // SDRE and NMPC only, 0 / false otherwise. A solve over the 0.1 s solver
+    // period is a warning, not a fault: the wheels keep the last torque
+    double solve_time = 13;       // s, the last solve, or the one in progress once it took longer
+    bool solver_overrun = 14;     // solve_time over the solver period
+    uint32 solver_overruns = 15;  // solves of this goal over the solver period
 }
 
 message RWStopRequest {}

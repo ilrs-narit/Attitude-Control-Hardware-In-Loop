@@ -34,6 +34,8 @@ COLUMNS = (
     "mass1_m", "mass2_m", "mass3_m", "mass4_m",
     "amb_state", "amb_setpoint_roll_deg", "amb_setpoint_pitch_deg",
     "amb_target1_m", "amb_target2_m", "amb_target3_m", "amb_target4_m",
+    # SDRE / NMPC only, NaN otherwise: last solve, 1 while it is over the solver period, overruns of the goal
+    "rw_solve_ms", "rw_solver_overrun", "rw_solver_overruns",
 )
 
 
@@ -76,6 +78,11 @@ def make_row(t_ui, att, tele, masses, rw, rw_goal_deg, amb, amb_setpoint_deg):
         name, status = amb
         targets = tuple(status.targets) if len(status.targets) == 4 else NAN4
         row += [name, *amb_setpoint_deg, *targets]
+    if rw is not None and rw[1] in ("SDRE", "NMPC"):
+        status = rw[2]
+        row += [1000 * status.solve_time, int(status.solver_overrun), status.solver_overruns]
+    else:
+        row += [math.nan] * 3
     return row
 
 
