@@ -71,6 +71,7 @@ RW_PORT = 50052  # nodes.rw_control.GRPC_PORT
 AMB_PORT = 50053  # nodes.amb_control.GRPC_PORT
 DEFAULT_SPEED = 3000  # mass rpm, nodes.hardware.DEFAULT_SPEED
 MAX_TORQUE_NM = 0.05  # per wheel, nodes.rw_control.MAX_TORQUE_NM
+SOLVER_PERIOD = 0.1  # s, nodes.rw_control.SOLVER_PERIOD, an SDRE / NMPC solve longer is an overrun
 MANUAL_TORQUE_NM = 0.05  # default of each wheel in the Manual torque box
 STATUS_STALE = 0.5  # s without a goal status while a goal runs before the window says so
 # deg, the VN-100 roll, pitch with the platform balanced by hand on the rig
@@ -385,8 +386,8 @@ class UINode:
         left.addWidget(manual_box)
 
         rw_status_box, rw_chip, self.rw_status_labels = status_box("RW status", (
-            ("Holding", "holding"), ("Controller", "controller"), ("Goal", "goal"), ("Torque mNm", "torque"), ("Reason", "reason"),
-            ("Stream", "stream")))
+            ("Holding", "holding"), ("Controller", "controller"), ("Goal", "goal"), ("Torque mNm", "torque"),
+            ("Solve ms", "solve"), ("Reason", "reason"), ("Stream", "stream")))
         left.addWidget(rw_status_box)
 
         gains_box = W.QGroupBox("PD gains (#5)")
@@ -1008,7 +1009,26 @@ class UINode:
                                          else rw_control_pb2.RWController.Name(status.controller).removeprefix("RW_"))
             labels["torque"].setText(" ".join(f"{1000 * t:+.2f}" for t in (status.torque_x, status.torque_y,
                                                                           status.torque_z)))
+            self._show_solve(labels["solve"], status)
         return status, running
+
+    @staticmethod
+    def _show_solve(widget, status):
+        """SDRE / NMPC solve time: orange while a solve is over the solver
+        period (a warning, the wheels keep the last torque), "-" for the others"""
+        if status.controller not in (rw_control_pb2.RW_SDRE, rw_control_pb2.RW_NMPC) \
+                or status.state in (rw_control_pb2.RW_STOP, rw_control_pb2.RW_MANUAL):
+            widget.setText("-")
+            widget.setStyleSheet("")
+            return
+        text = f"{1000 * status.solve_time:.0f}"
+        if status.solver_overruns:
+            text += f"  ({status.solver_overruns} over {1000 * SOLVER_PERIOD:.0f})"
+        if status.solver_overrun:
+            text = "OVERRUN " + text
+        widget.setText(text)
+        widget.setStyleSheet(f"color: {ORANGE}; font-weight: 600;" if status.solver_overrun
+                             else f"color: {ORANGE};" if status.solver_overruns else "")
 
     def _plot(self, latest, status, running, amb_status, amb_running):
         """One sample per graph from the newest messages, NaN until the first came"""

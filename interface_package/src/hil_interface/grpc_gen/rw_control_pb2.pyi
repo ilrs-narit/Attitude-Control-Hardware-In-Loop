@@ -76,7 +76,7 @@ class RWGoal(_message.Message):
     def __init__(self, state: _Optional[_Union[RWState, str]] = ..., roll: _Optional[float] = ..., pitch: _Optional[float] = ..., yaw: _Optional[float] = ..., torque_motor1: _Optional[float] = ..., torque_motor2: _Optional[float] = ..., torque_motor3: _Optional[float] = ..., torque_motor4: _Optional[float] = ..., controller: _Optional[_Union[RWController, str]] = ...) -> None: ...
 
 class RWStatus(_message.Message):
-    __slots__ = ("header", "state", "holding", "torque_x", "torque_y", "torque_z", "reason", "goal", "controller", "wheel_torques", "failed", "measured_torque")
+    __slots__ = ("header", "state", "holding", "torque_x", "torque_y", "torque_z", "reason", "goal", "controller", "wheel_torques", "failed", "measured_torque", "solve_time", "solver_overrun", "solver_overruns")
     HEADER_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     HOLDING_FIELD_NUMBER: _ClassVar[int]
@@ -89,6 +89,9 @@ class RWStatus(_message.Message):
     WHEEL_TORQUES_FIELD_NUMBER: _ClassVar[int]
     FAILED_FIELD_NUMBER: _ClassVar[int]
     MEASURED_TORQUE_FIELD_NUMBER: _ClassVar[int]
+    SOLVE_TIME_FIELD_NUMBER: _ClassVar[int]
+    SOLVER_OVERRUN_FIELD_NUMBER: _ClassVar[int]
+    SOLVER_OVERRUNS_FIELD_NUMBER: _ClassVar[int]
     header: Header
     state: RWState
     holding: bool
@@ -101,7 +104,10 @@ class RWStatus(_message.Message):
     wheel_torques: _containers.RepeatedScalarFieldContainer[float]
     failed: _containers.RepeatedScalarFieldContainer[bool]
     measured_torque: _containers.RepeatedScalarFieldContainer[float]
-    def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., state: _Optional[_Union[RWState, str]] = ..., holding: _Optional[bool] = ..., torque_x: _Optional[float] = ..., torque_y: _Optional[float] = ..., torque_z: _Optional[float] = ..., reason: _Optional[str] = ..., goal: _Optional[int] = ..., controller: _Optional[_Union[RWController, str]] = ..., wheel_torques: _Optional[_Iterable[float]] = ..., failed: _Optional[_Iterable[bool]] = ..., measured_torque: _Optional[_Iterable[float]] = ...) -> None: ...
+    solve_time: float
+    solver_overrun: bool
+    solver_overruns: int
+    def __init__(self, header: _Optional[_Union[Header, _Mapping]] = ..., state: _Optional[_Union[RWState, str]] = ..., holding: _Optional[bool] = ..., torque_x: _Optional[float] = ..., torque_y: _Optional[float] = ..., torque_z: _Optional[float] = ..., reason: _Optional[str] = ..., goal: _Optional[int] = ..., controller: _Optional[_Union[RWController, str]] = ..., wheel_torques: _Optional[_Iterable[float]] = ..., failed: _Optional[_Iterable[bool]] = ..., measured_torque: _Optional[_Iterable[float]] = ..., solve_time: _Optional[float] = ..., solver_overrun: _Optional[bool] = ..., solver_overruns: _Optional[int] = ...) -> None: ...
 
 class RWStopRequest(_message.Message):
     __slots__ = ()

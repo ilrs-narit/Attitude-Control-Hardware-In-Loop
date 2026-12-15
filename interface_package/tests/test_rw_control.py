@@ -321,6 +321,119 @@ for status in stub.Execute(rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER))
         self.assertEqual(self.rw.torques, [])
 
 
+class FakeSolver:
+    """Stands in for NonlinearSolver: a set torque, its measurement time and solve timing"""
+
+    def __init__(self):
+        self.wheel_inertia = 3e-3
+        self.u = np.full(4, 0.01)
+        self.measured = time.monotonic()
+        self.timing_value = (0.05, False, 0)
+
+    def reset(self):
+        self.started = time.monotonic()
+
+    def submit(self, *args):
+        pass
+
+    def latest(self):
+        return (self.u, self.measured), "", self.started
+
+    def timing(self):
+        return self.timing_value
+
+
+class TestNonlinearSolverTiming(RWNodeTestBase):
+    """A late SDRE / NMPC solve is a warning in the status, only
+    SOLVER_SAFETY_TIMEOUT without a converged torque stops the goal"""
+
+    def setUp(self):
+        super().setUp()
+        self.solver = FakeSolver()
+        self.node.prepared[rw_control_node.NMPC] = self.solver
+        self.goal = rw_control_pb2.RWGoal(state=rw_control_pb2.RW_HOVER, controller=rw_control_pb2.RW_NMPC)
+
+    def test_late_solve_holds_the_last_torque_and_reports_the_overrun(self):
+        self.solver.timing_value = (0.25, True, 3)
+        self.solver.measured = time.monotonic() - 1.0  # past the old 0.35 s stop, under the 2 s safety stop
+        stream, statuses = self.execute(self.goal, 10)
+        stream.cancel()
+        last = statuses[-1]
+        self.assertEqual(last.state, rw_control_pb2.RW_HOVER)
+        self.assertAlmostEqual(last.solve_time, 0.25)
+        self.assertTrue(last.solver_overrun)
+        self.assertEqual(last.solver_overruns, 3)
+        np.testing.assert_allclose(last.wheel_torques, self.solver.u)
+
+    def test_no_converged_torque_for_2_s_is_a_safety_stop(self):
+        stream, _ = self.execute(self.goal, 5)
+        self.solver.measured = time.monotonic() - rw_control_node.SOLVER_SAFETY_TIMEOUT - 0.1
+        last = list(stream)[-1]
+        self.assertEqual(last.state, rw_control_pb2.RW_STOP)
+        self.assertIn("safety stop", last.reason)
+        self.assertEqual(self.rw.torques[-1], (0.0, 0.0, 0.0, 0.0))
+
+    def test_other_controllers_report_no_solve_time(self):
+        stream, statuses = self.execute(HOVER, 3)
+        stream.cancel()
+        self.assertEqual(statuses[-1].solve_time, 0.0)
+        self.assertFalse(statuses[-1].solver_overrun)
+
+
+class TestNonlinearSolverThread(unittest.TestCase):
+    """The solver thread times every solve, no solver process: _exchange is faked"""
+
+    def make_solver(self, solve_seconds):
+        solver = object.__new__(rw_control_node.NonlinearSolver)
+        solver.kind = rw_control_node.NMPC
+        solver.lock, solver.wake = rw_control_node.threading.Lock(), rw_control_node.threading.Event()
+        solver.job = solver.pending = solver.result = None
+        solver.error = solver.failure = ""
+        solver.generation, solver.started = 0, time.monotonic()
+        solver.solve_time, solver.solving_since, solver.overruns = 0.0, None, 0
+        solver.running = True
+
+        def exchange(request):
+            time.sleep(solve_seconds)
+            return ("ok", np.full(4, 0.02))
+        solver._exchange = exchange
+        solver._end_process = lambda: None
+        solver.thread = rw_control_node.threading.Thread(target=solver._run, daemon=True)
+        solver.thread.start()
+        self.addCleanup(solver.close)
+        return solver
+
+    def solve_once(self, solver):
+        solver.submit(quaternion.one, [0.0] * 3, quaternion.one, np.zeros(4))
+        deadline = time.time() + 2.0
+        while solver.latest()[0] is None:
+            self.assertLess(time.time(), deadline, "no solve")
+            time.sleep(0.01)
+
+    def test_slow_solve_is_an_overrun_and_its_torque_is_kept(self):
+        solver = self.make_solver(rw_control_node.SOLVER_PERIOD + 0.05)
+        solver.submit(quaternion.one, [0.0] * 3, quaternion.one, np.zeros(4))
+        time.sleep(rw_control_node.SOLVER_PERIOD + 0.03)
+        self.assertTrue(solver.timing()[1], "a solve in progress past the period is an overrun already")
+        self.solve_once(solver)
+        solve_time, overrun, overruns = solver.timing()
+        self.assertGreater(solve_time, rw_control_node.SOLVER_PERIOD)
+        self.assertTrue(overrun)
+        self.assertEqual(overruns, 1)
+        np.testing.assert_allclose(solver.latest()[0][0], 0.02)
+
+    def test_fast_solve_is_no_overrun_and_a_new_goal_clears_the_count(self):
+        solver = self.make_solver(0.01)
+        self.solve_once(solver)
+        solve_time, overrun, overruns = solver.timing()
+        self.assertLess(solve_time, rw_control_node.SOLVER_PERIOD)
+        self.assertFalse(overrun)
+        self.assertEqual(overruns, 0)
+        solver.overruns = 4
+        solver.reset()
+        self.assertEqual(solver.timing(), (0.0, False, 0))
+
+
 class TestStartupCancellationAndSourceAge(unittest.TestCase):
     def test_cancellation_during_start_does_not_leave_a_goal_running(self):
         node = mock.Mock()
