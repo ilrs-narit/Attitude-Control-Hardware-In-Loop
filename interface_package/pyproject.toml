@@ -7,6 +7,7 @@ name = "hil-interface"
 version = "0.1.0"
 description = "Python interface for the hardware-in-the-loop rig"
 requires-python = ">=3.12"
+license = { text = "MIT" }
 # dependencies are in requirements.txt: pyvesc comes from GitHub and the
 # VectorNav SDK is not on PyPI, so pip cannot resolve them from here
 

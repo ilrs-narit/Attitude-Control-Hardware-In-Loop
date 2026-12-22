@@ -3,6 +3,7 @@ name = "hil_app"
 version = "0.1.0"
 description = "HIL rig operator app: the nodes' TLS gRPC ports on the LattePanda"
 edition = "2021"
+license = "MIT"
 
 [lib]
 name = "hil_app_lib"
