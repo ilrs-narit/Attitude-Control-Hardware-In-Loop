@@ -6,6 +6,8 @@ pyvesc @ git+https://github.com/LiamBindle/PyVESC.git@d2f2076afe91dafa920a38a437
 # gRPC of every node
 grpcio==1.84.0
 grpcio-tools==1.84.0
+# BlueZ, for nodes/bluetooth.py
+dbus-fast==5.2.0
 numpy==2.5.4
 numpy-quaternion==2024.0.13
 # the controllers in control/

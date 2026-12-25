@@ -14,6 +14,7 @@
 		6796B5BC2C6E513F99F73E02 /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EDF76A053A58413AE510B2C3 /* MetalKit.framework */; };
 		775106E04D8000E5D698B388 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3892C3709F94267FCCEF7C37 /* Metal.framework */; };
 		8DC4C1F70DE5B5540D2801EA /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = AEFDB859C6DFCAF81140D8E9 /* LaunchScreen.storyboard */; };
+		B1E0C0DE00000000000000B1 /* CoreBluetooth.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B1E0C0DE00000000000000F1 /* CoreBluetooth.framework */; };
 		A16B38300B6D44237DBD3D55 /* CoreGraphics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 06E01A04E0E06E335C8A1ABD /* CoreGraphics.framework */; };
 		ABBE3A735E4ADC91457EA6A9 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20C8A55197D4A4F3363F525D /* Security.framework */; };
 		EE1AD08BE111C0BACF399D8C /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4C07AF94A79508092FD8A7CC /* QuartzCore.framework */; };
@@ -23,6 +24,7 @@
 
 /* Begin PBXFileReference section */
 		04D3425A9CE8377B79664CC3 /* amb.rs */ = {isa = PBXFileReference; path = amb.rs; sourceTree = "<group>"; };
+		B1E0C0DE00000000000000F1 /* CoreBluetooth.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreBluetooth.framework; path = System/Library/Frameworks/CoreBluetooth.framework; sourceTree = SDKROOT; };
 		06E01A04E0E06E335C8A1ABD /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
 		1EB4512EE29EA4E4AF44E7F0 /* main.rs */ = {isa = PBXFileReference; path = main.rs; sourceTree = "<group>"; };
 		20C8A55197D4A4F3363F525D /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
@@ -55,6 +57,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				61BDC28DD90B44851A6C12F7 /* libapp.a in Frameworks */,
+				B1E0C0DE00000000000000B1 /* CoreBluetooth.framework in Frameworks */,
 				A16B38300B6D44237DBD3D55 /* CoreGraphics.framework in Frameworks */,
 				775106E04D8000E5D698B388 /* Metal.framework in Frameworks */,
 				6796B5BC2C6E513F99F73E02 /* MetalKit.framework in Frameworks */,
@@ -87,6 +90,7 @@
 		153B423313026A9765F8DF61 /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
+				B1E0C0DE00000000000000F1 /* CoreBluetooth.framework */,
 				06E01A04E0E06E335C8A1ABD /* CoreGraphics.framework */,
 				8EC45B2FD789D56293B7842B /* libapp.a */,
 				3892C3709F94267FCCEF7C37 /* Metal.framework */,

@@ -456,11 +456,13 @@
       <section class="panel settings" id="tab-settings" role="tabpanel" aria-labelledby="nav-settings" hidden>
         <div class="card">
           <h2>Rig link</h2>
-          <label>Rig address <input id="host" value="192.168.68.56" autocomplete="off" /></label>
           <label>Token <input id="token" type="password" autocomplete="off" spellcheck="false" /></label>
           <p class="muted small" id="token-hint">printed by <code>tools/tls_setup.sh</code> on the rig</p>
+          <button id="connect-bluetooth" class="primary">Connect over Bluetooth</button>
+          <p class="muted small">finds the rig by itself, no pairing and no address</p>
+          <label>Rig address <input id="host" value="192.168.68.56" autocomplete="off" /></label>
           <div class="row">
-            <button id="connect" class="primary grow">Connect</button>
+            <button id="connect" class="grow">Connect over WiFi</button>
             <button id="disconnect">Disconnect</button>
           </div>
           <div id="trust" hidden>
@@ -470,7 +472,7 @@
             <div class="row"><button id="trust-connect" class="primary grow">Trust and connect</button></div>
           </div>
           <button id="forget">Forget rig</button>
-          <p class="muted small">Forget rig drops the pinned certificate of this address,
+          <p class="muted small">Forget rig drops the pinned certificate of the rig,
             after <code>tools/tls_setup.sh</code> made new files.</p>
         </div>
       </section>

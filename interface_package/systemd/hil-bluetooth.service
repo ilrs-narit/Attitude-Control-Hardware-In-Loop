@@ -1,0 +1,27 @@
+# Bluetooth node on the rig computer (LattePanda), starts at boot: the operator
+# app finds the rig over Bluetooth LE and reaches the TLS ports (token needed)
+# of the three nodes through it. Needs HIL_TLS_DIR in their units.
+# Install: tools/bluetooth_setup.sh
+[Unit]
+Description=HIL rig Bluetooth node
+Requires=bluetooth.service
+After=bluetooth.service
+PartOf=bluetooth.service
+StartLimitIntervalSec=0
+
+[Service]
+User=lunarteam
+WorkingDirectory=/home/lunarteam/HIL_Interface/interface_package
+Environment=PYTHONPATH=src
+IPAddressDeny=any
+IPAddressAllow=localhost
+# "+": as root. A soft block (airplane mode) survives a reboot
+ExecStartPre=-+/usr/sbin/rfkill unblock bluetooth
+ExecStart=/home/lunarteam/HardwareInLoop/HIL_venv/bin/python -u -m hil_interface.nodes.bluetooth
+KillSignal=SIGINT
+TimeoutStopSec=5
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

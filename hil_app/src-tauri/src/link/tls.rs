@@ -16,6 +16,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -24,9 +25,16 @@ use tonic::service::Interceptor;
 use tonic::transport::{Channel, Endpoint};
 use tower::service_fn;
 
+use super::ble::Ble;
+
 /// common.TLS_PORT_OFFSET of the nodes: 50061 hardware, 50062 RW, 50063 AMB
 pub const TLS_PORT_OFFSET: u16 = 10;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// the host name that means the rig in Bluetooth range
+pub const BLUETOOTH: &str = "bluetooth";
+/// Bytes of one gRPC stream on their way over Bluetooth. The default 64 KB
+/// take seconds there: old telemetry, and pings that come too late.
+const BLUETOOTH_WINDOW: u32 = 4096;
 
 /// SHA-256 of a certificate as `openssl x509 -fingerprint -sha256` prints it
 pub fn fingerprint(der: &[u8]) -> String {
@@ -122,6 +130,10 @@ pub enum OpenError {
     Other(String),
 }
 
+/// A TCP connection or a stream over Bluetooth
+pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+
 /// TLS connections to the nodes of one rig. Cheap to clone.
 #[derive(Clone)]
 pub struct Tls {
@@ -129,9 +141,12 @@ pub struct Tls {
     server_name: ServerName<'static>,
     connector: TlsConnector,
     verifier: Arc<Pinned>,
+    /// None over TCP
+    ble: Option<Ble>,
 }
 
 impl Tls {
+    /// `host`: a name, an address or BLUETOOTH.
     /// `pin`: the fingerprint to accept, None to only read the rig's one
     pub fn new(host: &str, pin: Option<String>) -> Result<Tls, String> {
         let server_name = ServerName::try_from(host.to_owned())
@@ -155,23 +170,46 @@ impl Tls {
             server_name,
             connector: TlsConnector::from(Arc::new(config)),
             verifier,
+            ble: (host == BLUETOOTH).then(Ble::default),
         })
     }
 
-    /// A TLS connection to the node on `port` (its plain port)
-    pub async fn open(&self, port: u16, node: &str) -> Result<TlsStream<TcpStream>, OpenError> {
-        let port = port + TLS_PORT_OFFSET;
+    /// A connection to the TLS port of the node on `port` (its plain port)
+    async fn dial(&self, port: u16, node: &str) -> Result<Box<dyn Stream>, OpenError> {
         let other = |text: String| OpenError::Other(text);
+        let off = |port: u16| {
+            other(format!("{node} does not answer on port {port}: not running, or its TLS port is off (HIL_TLS_DIR)"))
+        };
+        if let Some(ble) = &self.ble {
+            let index = (port - super::HW_PORT) as u8;
+            return match ble.open(index).await {
+                Ok(stream) => Ok(Box::new(stream)),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    Err(off(port + TLS_PORT_OFFSET))
+                }
+                Err(e) => Err(other(e.to_string())),
+            };
+        }
+        let port = port + TLS_PORT_OFFSET;
         let tcp = tokio::time::timeout(OPEN_TIMEOUT, TcpStream::connect((self.host.as_str(), port)))
             .await
-            .map_err(|_| other(format!("no answer from {}:{port}, is the phone on the rig's WiFi?", self.host)))?
+            .map_err(|_| other(format!("no answer from {}:{port}, is this device on the rig's WiFi?", self.host)))?
             .map_err(|e| match e.kind() {
-                io::ErrorKind::ConnectionRefused => other(format!(
-                    "{node} does not answer on port {port}: not running, or its TLS port is off (HIL_TLS_DIR)"
-                )),
+                io::ErrorKind::ConnectionRefused => off(port),
                 _ => other(format!("{}:{port}: {e}", self.host)),
             })?;
         let _ = tcp.set_nodelay(true);
+        Ok(Box::new(tcp))
+    }
+
+    /// A TLS connection to the node on `port` (its plain port)
+    pub async fn open(
+        &self,
+        port: u16,
+        node: &str,
+    ) -> Result<TlsStream<Box<dyn Stream>>, OpenError> {
+        let other = |text: String| OpenError::Other(text);
+        let tcp = self.dial(port, node).await?;
         let handshake = self.connector.connect(self.server_name.clone(), tcp);
         match tokio::time::timeout(OPEN_TIMEOUT, handshake).await {
             Ok(Ok(stream)) => Ok(stream),
@@ -185,6 +223,13 @@ impl Tls {
         }
     }
 
+    /// Ends the Bluetooth connection, which frees the rig for another device
+    pub fn close(&self) {
+        if let Some(ble) = &self.ble {
+            ble.close();
+        }
+    }
+
     /// The fingerprint the rig showed on the last handshake
     pub fn seen(&self) -> Option<String> {
         self.verifier.seen.lock().unwrap().clone()
@@ -194,7 +239,11 @@ impl Tls {
     /// and again after a broken connection.
     pub fn grpc(&self, port: u16, node: &'static str) -> Channel {
         let tls = self.clone();
-        Endpoint::from_static("http://rig").connect_with_connector_lazy(service_fn(move |_| {
+        let mut endpoint = Endpoint::from_static("http://rig");
+        if self.ble.is_some() {
+            endpoint = endpoint.initial_stream_window_size(BLUETOOTH_WINDOW);
+        }
+        endpoint.connect_with_connector_lazy(service_fn(move |_| {
             let tls = tls.clone();
             async move {
                 match tls.open(port, node).await {
@@ -206,8 +255,12 @@ impl Tls {
         }))
     }
 
-    /// The node on `port` answers a TLS handshake
+    /// The node on `port` answers a TLS handshake. Over Bluetooth its port
+    /// being open is enough, a handshake every 2 s would slow the rest down
     pub async fn probe(&self, port: u16) -> bool {
+        if self.ble.is_some() {
+            return self.dial(port, "").await.is_ok();
+        }
         self.open(port, "").await.is_ok()
     }
 }
@@ -297,6 +350,55 @@ mod tests {
         set_pin(&file, "rig", None).unwrap();
         assert_eq!(pin_of(&file, "rig"), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Telemetry over a link as slow as Bluetooth stays fresh and connected.
+    /// Needs `python tests/bluetooth_bridge.py` in interface_package, which
+    /// prints the HIL_BRIDGE to set:
+    /// HIL_BRIDGE=... cargo test over_a_slow_link -- --ignored
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn over_a_slow_link() {
+        use crate::pb::hardware::hardware_service_client::HardwareServiceClient;
+        use crate::pb::hardware::AttitudeSubscribeRequest;
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+        let bridge = std::env::var("HIL_BRIDGE").unwrap();
+        let parts: Vec<&str> = bridge.split(',').collect();
+        let mut tls = Tls::new(BLUETOOTH, Some(parts[1].into())).unwrap();
+        tls.ble = Some(super::super::ble::tests::over_tcp(parts[0]).await);
+        let mut client = HardwareServiceClient::with_interceptor(
+            tls.grpc(super::super::HW_PORT, "hardware node"),
+            Token::new(parts[2]).unwrap(),
+        );
+        // the three telemetry streams of the app
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let mut stream = client
+                .subscribe_attitude(AttitudeSubscribeRequest {})
+                .await
+                .unwrap()
+                .into_inner();
+            readers.push(tokio::spawn(async move {
+                let (start, mut count, mut oldest) = (Instant::now(), 0, 0.0f64);
+                while start.elapsed() < Duration::from_secs(10) {
+                    let message = stream.message().await.unwrap().unwrap();
+                    let stamp = message.header.unwrap().stamp.unwrap();
+                    let sent = stamp.seconds as f64 + f64::from(stamp.nanos) * 1e-9;
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                    oldest = oldest.max(now.as_secs_f64() - sent);
+                    count += 1;
+                }
+                (count, oldest)
+            }));
+        }
+        for reader in readers {
+            let (count, oldest) = reader.await.unwrap();
+            println!("{} Hz, oldest {oldest:.2} s", count / 10);
+            assert!(count > 100 && oldest < 1.5, "{count} messages, oldest {oldest} s");
+        }
+        assert!(tls.probe(super::super::HW_PORT).await);
+        assert!(!tls.probe(super::super::RW_PORT).await);
     }
 
     #[test]
