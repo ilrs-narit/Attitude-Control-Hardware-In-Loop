@@ -17,6 +17,10 @@ IPAddressDeny=any
 IPAddressAllow=localhost
 # "+": as root. A soft block (airplane mode) survives a reboot
 ExecStartPre=-+/usr/sbin/rfkill unblock bluetooth
+# 15 ms between two radio exchanges, the shortest every system takes (units of
+# 1.25 ms; the kernel asks for 30 to 50 ms otherwise), and a lost link after 3 s
+# (units of 10 ms). Before a device connects, "-": only slower without it
+ExecStartPre=-+/bin/sh -c 'for d in /sys/kernel/debug/bluetooth/hci*; do echo 12 > $$d/conn_min_interval; echo 12 > $$d/conn_max_interval; echo 300 > $$d/supervision_timeout; done'
 ExecStart=/home/lunarteam/HardwareInLoop/HIL_venv/bin/python -u -m hil_interface.nodes.bluetooth
 KillSignal=SIGINT
 TimeoutStopSec=5

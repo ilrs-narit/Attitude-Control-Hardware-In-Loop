@@ -49,6 +49,52 @@ class TokenAuth(grpc.ServerInterceptor):
         return self._deny
 
 
+def thin(messages, period):
+    """At most one message per period, always the newest. A change of state is
+    not held back, and the last message (why a goal stopped) always comes.
+
+    Args:
+        messages (generator): of one server stream, still runs at its own rate
+        period (float): s
+    """
+    held = None
+    state = None
+    due = 0.0
+    try:
+        for message in messages:
+            now = time.monotonic()
+            new_state = getattr(message, "state", None)
+            if now < due and new_state == state:
+                held = message
+                continue
+            held, state, due = None, new_state, now + period
+            yield message
+        if held is not None:
+            yield held
+    finally:
+        messages.close()
+
+
+class SlowLink(grpc.ServerInterceptor):
+    """Thins the streams of an app that sends `hil-slow-link` with its call: it
+    is on Bluetooth, where the full 200 Hz telemetry would delay the status and
+    the keepalive pings"""
+
+    SUBSCRIBE_PERIOD = 0.5  # s
+    GOAL_PERIOD = 0.2  # s, the app calls a status stale after 0.5 s
+
+    def intercept_service(self, continuation, handler_call_details):
+        handler = continuation(handler_call_details)
+        if (not handler or not handler.unary_stream
+                or "hil-slow-link" not in dict(handler_call_details.invocation_metadata or ())):
+            return handler
+        method = handler_call_details.method.rsplit("/", 1)[-1]
+        period = self.SUBSCRIBE_PERIOD if method.startswith("Subscribe") else self.GOAL_PERIOD
+        return grpc.unary_stream_rpc_method_handler(
+            lambda request, context: thin(handler.unary_stream(request, context), period),
+            handler.request_deserializer, handler.response_serializer)
+
+
 def tls_files(directory):
     """(server credentials, token) from cert.pem, key.pem and token in
     directory (tools/tls_setup.sh makes them), None without the directory"""
@@ -94,7 +140,7 @@ def serve(add_servicer, port, workers=8, options=None):
     tls = tls_files(os.environ.get("HIL_TLS_DIR"))
     if tls:
         credentials, token = tls
-        secure = server([TokenAuth(token)])
+        secure = server([TokenAuth(token), SlowLink()])
         address = f"{os.environ.get('HIL_TLS_ADDRESS', '0.0.0.0')}:{port + TLS_PORT_OFFSET}"
         secure.add_secure_port(address, credentials)
         servers.append(secure)

@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from hil_interface.nodes import bluetooth
-from hil_interface.nodes.bluetooth import HEADER, WINDOW, Bridge, Kind
+from hil_interface.nodes.bluetooth import HEADER, MAX_WINDOW, MIN_WINDOW, Bridge, Kind
 
 FRAME_SIZE = 244
 
@@ -80,9 +80,9 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
     async def test_window_and_frame_size(self):
         await self.open()
         self.app.send(Kind.DATA, 1, b"big")
-        await until(lambda: len(self.app.data()) > WINDOW - FRAME_SIZE)
+        await until(lambda: len(self.app.data()) > MIN_WINDOW - FRAME_SIZE)
         await asyncio.sleep(0.05)
-        self.assertLessEqual(len(self.app.data()), WINDOW)
+        self.assertLessEqual(len(self.app.data()), MIN_WINDOW)
 
         def all_there():
             self.app.ack()
@@ -92,6 +92,32 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(max(map(len, self.app.frames)), FRAME_SIZE)
         self.assertEqual([f[2] for f in self.app.frames],
                          [n % 256 for n in range(len(self.app.frames))])
+
+    async def test_window_follows_the_speed(self):
+        self.app.hello()
+        session = self.bridge.session
+        now = session.acks[0][0]
+        with mock.patch.object(bluetooth.time, "monotonic", lambda: now):
+            for rate, window in ((3700, 1110), (100000, MAX_WINDOW), (500, MIN_WINDOW)):
+                for _ in range(30):
+                    now += 0.1
+                    session.ack(session.acked + rate // 10)
+                self.assertAlmostEqual(session.window, window, delta=window * 0.1)
+
+    async def test_status_goes_before_telemetry(self):
+        self.app.hello()
+        session = self.bridge.session
+        session.window = 0
+        tasks = [asyncio.create_task(session.send_data(stream, b"x", telemetry))
+                 for stream, telemetry in ((1, True), (1, True), (2, False), (2, False), (3, False))]
+        await asyncio.sleep(0)
+        tasks[2].cancel()  # its stream was closed
+        await asyncio.sleep(0)
+        self.assertEqual(self.app.data(), b"")
+        session.ack(0)
+        await asyncio.wait(tasks, timeout=1)
+        # telemetry is not starved: its turn comes after two status frames
+        self.assertEqual([f[4] for f in self.app.frames if f[3] == Kind.DATA], [2, 3, 1, 1])
 
     async def test_silent_app_loses_its_connections(self):
         await self.open()

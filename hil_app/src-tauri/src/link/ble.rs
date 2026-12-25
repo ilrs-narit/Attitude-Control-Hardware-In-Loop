@@ -19,7 +19,7 @@ use uuid::{uuid, Uuid};
 const SERVICE: Uuid = uuid!("6d1f0001-5e0b-4b0e-9d5c-4e4152495448");
 const RX: Uuid = uuid!("6d1f0002-5e0b-4b0e-9d5c-4e4152495448");
 const TX: Uuid = uuid!("6d1f0003-5e0b-4b0e-9d5c-4e4152495448");
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 const HELLO: u8 = 1;
 const WELCOME: u8 = 2;
@@ -31,8 +31,8 @@ const DATA: u8 = 7;
 const ACK: u8 = 8;
 
 const HEADER: usize = 5;
-/// the rig stops at 6144 bytes that are not acknowledged
-const ACK_BYTES: u32 = 1536;
+/// the rig stops at 1024 bytes that are not acknowledged on a slow link
+const ACK_BYTES: u32 = 512;
 /// the rig drops an app it did not hear for 3 s
 const HEARTBEAT: Duration = Duration::from_secs(1);
 const SCAN: Duration = Duration::from_secs(10);
@@ -292,18 +292,21 @@ async fn write_frames(
     write: mpsc::Sender<Vec<u8>>,
 ) {
     let mut seq = 1u8; // HELLO was 0
+    let mut ack_last = false; // then a waiting frame, a Stop, goes before the next ACK
     loop {
         let frame = tokio::select! {
             biased;
             () = shared.closed.notified() => break,
             // the heartbeat runs from the last frame of any kind
-            () = shared.ack.notified() => None,
+            () = shared.ack.notified(), if !ack_last => None,
             frame = queue.recv() => match frame {
                 Some(frame) => Some(frame),
                 None => break,
             },
+            () = shared.ack.notified() => None,
             () = tokio::time::sleep(HEARTBEAT) => None,
         };
+        ack_last = frame.is_none();
         let frame = frame.unwrap_or_else(|| {
             let received = shared.received.load(Ordering::SeqCst);
             shared.acked.store(received, Ordering::SeqCst);

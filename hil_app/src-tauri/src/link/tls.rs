@@ -34,7 +34,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const BLUETOOTH: &str = "bluetooth";
 /// Bytes of one gRPC stream on their way over Bluetooth. The default 64 KB
 /// take seconds there: old telemetry, and pings that come too late.
-const BLUETOOTH_WINDOW: u32 = 4096;
+const BLUETOOTH_WINDOW: u32 = 1024;
 
 /// SHA-256 of a certificate as `openssl x509 -fingerprint -sha256` prints it
 pub fn fingerprint(der: &[u8]) -> String {
@@ -97,15 +97,23 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-/// Adds the token to every call
+/// Adds the token to every call, and over Bluetooth asks the nodes for fewer
+/// messages (common.SlowLink)
 #[derive(Clone)]
-pub struct Token(MetadataValue<Ascii>);
+pub struct Token {
+    value: MetadataValue<Ascii>,
+    slow_link: bool,
+}
 
 impl Token {
-    pub fn new(token: &str) -> Result<Token, String> {
+    /// `host` as in Tls::new
+    pub fn new(token: &str, host: &str) -> Result<Token, String> {
         format!("Bearer {}", token.trim())
             .parse()
-            .map(Token)
+            .map(|value| Token {
+                value,
+                slow_link: host == BLUETOOTH,
+            })
             .map_err(|_| "the token has characters a gRPC header cannot carry".into())
     }
 }
@@ -117,7 +125,12 @@ impl Interceptor for Token {
     ) -> Result<tonic::Request<()>, tonic::Status> {
         request
             .metadata_mut()
-            .insert("authorization", self.0.clone());
+            .insert("authorization", self.value.clone());
+        if self.slow_link {
+            request
+                .metadata_mut()
+                .insert("hil-slow-link", MetadataValue::from_static("1"));
+        }
         Ok(request)
     }
 }
@@ -191,13 +204,19 @@ impl Tls {
             };
         }
         let port = port + TLS_PORT_OFFSET;
-        let tcp = tokio::time::timeout(OPEN_TIMEOUT, TcpStream::connect((self.host.as_str(), port)))
-            .await
-            .map_err(|_| other(format!("no answer from {}:{port}, is this device on the rig's WiFi?", self.host)))?
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::ConnectionRefused => off(port),
-                _ => other(format!("{}:{port}: {e}", self.host)),
-            })?;
+        let tcp =
+            tokio::time::timeout(OPEN_TIMEOUT, TcpStream::connect((self.host.as_str(), port)))
+                .await
+                .map_err(|_| {
+                    other(format!(
+                        "no answer from {}:{port}, is this device on the rig's WiFi?",
+                        self.host
+                    ))
+                })?
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::ConnectionRefused => off(port),
+                    _ => other(format!("{}:{port}: {e}", self.host)),
+                })?;
         let _ = tcp.set_nodelay(true);
         Ok(Box::new(tcp))
     }
@@ -352,58 +371,124 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Telemetry over a link as slow as Bluetooth stays fresh and connected.
+    /// The streams of a running goal over a link as slow as the Bluetooth of
+    /// the LattePanda: no node drops the app, and no status is stale.
     /// Needs `python tests/bluetooth_bridge.py` in interface_package, which
     /// prints the HIL_BRIDGE to set:
-    /// HIL_BRIDGE=... cargo test over_a_slow_link -- --ignored
+    /// HIL_BRIDGE=... cargo test over_a_slow_link -- --ignored --nocapture
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn over_a_slow_link() {
+        use crate::pb::amb::amb_control_service_client::AmbControlServiceClient;
+        use crate::pb::amb::AmbStatusRequest;
         use crate::pb::hardware::hardware_service_client::HardwareServiceClient;
-        use crate::pb::hardware::AttitudeSubscribeRequest;
+        use crate::pb::hardware::{
+            AttitudeSubscribeRequest, MassDistSubscribeRequest, RwTeleSubscribeRequest,
+        };
+        use crate::pb::rw::rw_control_service_client::RwControlServiceClient;
+        use crate::pb::rw::{RwGoal, RwStatusRequest, RwStopRequest};
         use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+        const RUN: Duration = Duration::from_secs(20);
+        const SETTLE: Duration = Duration::from_secs(4);
 
         let bridge = std::env::var("HIL_BRIDGE").unwrap();
         let parts: Vec<&str> = bridge.split(',').collect();
         let mut tls = Tls::new(BLUETOOTH, Some(parts[1].into())).unwrap();
         tls.ble = Some(super::super::ble::tests::over_tcp(parts[0]).await);
-        let mut client = HardwareServiceClient::with_interceptor(
+        let token = Token::new(parts[2], BLUETOOTH).unwrap();
+        let mut hw = HardwareServiceClient::with_interceptor(
             tls.grpc(super::super::HW_PORT, "hardware node"),
-            Token::new(parts[2]).unwrap(),
+            token.clone(),
         );
-        // the three telemetry streams of the app
-        let mut readers = Vec::new();
-        for _ in 0..3 {
-            let mut stream = client
-                .subscribe_attitude(AttitudeSubscribeRequest {})
-                .await
-                .unwrap()
-                .into_inner();
-            readers.push(tokio::spawn(async move {
-                let (start, mut count, mut oldest) = (Instant::now(), 0, 0.0f64);
-                while start.elapsed() < Duration::from_secs(10) {
-                    let message = stream.message().await.unwrap().unwrap();
-                    let stamp = message.header.unwrap().stamp.unwrap();
-                    let sent = stamp.seconds as f64 + f64::from(stamp.nanos) * 1e-9;
-                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                    oldest = oldest.max(now.as_secs_f64() - sent);
-                    count += 1;
+        let mut rw = RwControlServiceClient::with_interceptor(
+            tls.grpc(super::super::RW_PORT, "RW node"),
+            token.clone(),
+        );
+        let mut amb = AmbControlServiceClient::with_interceptor(
+            tls.grpc(super::super::AMB_PORT, "AMB node"),
+            token,
+        );
+
+        // (messages, oldest, longest gap) of a stream once it settled
+        macro_rules! read {
+            ($call:expr) => {{
+                let mut stream = $call.await.unwrap().into_inner();
+                tokio::spawn(async move {
+                    let start = Instant::now();
+                    let (mut count, mut oldest, mut gap) = (0, 0.0f64, 0.0f64);
+                    let mut last = start;
+                    while start.elapsed() < RUN {
+                        let message = stream.message().await?;
+                        let stamp = message.unwrap().header.unwrap().stamp.unwrap();
+                        let sent = stamp.seconds as f64 + f64::from(stamp.nanos) * 1e-9;
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                        if start.elapsed() > SETTLE {
+                            oldest = oldest.max(now.as_secs_f64() - sent);
+                            gap = gap.max(last.elapsed().as_secs_f64());
+                            count += 1;
+                        }
+                        last = Instant::now();
+                    }
+                    Ok::<_, tonic::Status>((count, oldest, gap))
+                })
+            }};
+        }
+        let readers = [
+            (
+                "attitude",
+                read!(hw.subscribe_attitude(AttitudeSubscribeRequest {})),
+            ),
+            (
+                "wheels",
+                read!(hw.subscribe_rw_tele(RwTeleSubscribeRequest {})),
+            ),
+            (
+                "masses",
+                read!(hw.subscribe_mass_dist(MassDistSubscribeRequest {})),
+            ),
+            ("RW status", read!(rw.subscribe_status(RwStatusRequest {}))),
+            ("RW goal", read!(rw.execute(RwGoal::default()))),
+            (
+                "AMB status",
+                read!(amb.subscribe_status(AmbStatusRequest {})),
+            ),
+        ];
+        tokio::time::sleep(SETTLE).await;
+        let mut slowest_stop = Duration::ZERO;
+        for _ in 0..10 {
+            let start = Instant::now();
+            let stopped = rw.stop(RwStopRequest {}).await;
+            println!(
+                "stop {:?} {:?}",
+                start.elapsed(),
+                stopped.err().map(|e| e.code())
+            );
+            slowest_stop = slowest_stop.max(start.elapsed());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let mut failed = slowest_stop > Duration::from_secs(1);
+        for (name, reader) in readers {
+            match reader.await.unwrap() {
+                Ok((count, oldest, gap)) => {
+                    let hz = f64::from(count) / (RUN - SETTLE).as_secs_f64();
+                    println!("{name}: {hz:.1} Hz, oldest {oldest:.2} s, longest gap {gap:.2} s");
+                    // 0.5 s without a status is stale in the page
+                    let limit = if name == "RW goal" { 0.5 } else { 1.0 };
+                    failed |= gap > limit || oldest > 0.5;
                 }
-                (count, oldest)
-            }));
+                Err(e) => {
+                    println!("{name}: dropped, {e}");
+                    failed = true;
+                }
+            }
         }
-        for reader in readers {
-            let (count, oldest) = reader.await.unwrap();
-            println!("{} Hz, oldest {oldest:.2} s", count / 10);
-            assert!(count > 100 && oldest < 1.5, "{count} messages, oldest {oldest} s");
-        }
-        assert!(tls.probe(super::super::HW_PORT).await);
-        assert!(!tls.probe(super::super::RW_PORT).await);
+        assert!(!failed);
     }
 
     #[test]
     fn token_header() {
-        assert!(Token::new(" 0123abcd \n").is_ok());
-        assert!(Token::new("bad\u{7}").is_err());
+        assert!(Token::new(" 0123abcd \n", "rig").is_ok());
+        assert!(Token::new("bad\u{7}", "rig").is_err());
     }
 }

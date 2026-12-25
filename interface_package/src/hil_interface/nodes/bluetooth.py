@@ -14,10 +14,12 @@ A frame, little endian (hil_app/src-tauri/src/link/ble.rs is the other end):
     u8  stream    chosen by the app, 0 without one
     ...           payload
 
-Bluetooth is slow, so the rig keeps at most WINDOW bytes on the way: older
-data waits in the nodes, whose streams then skip to the newest message, and
-the keepalive pings of the nodes are not stuck behind a long queue. The app
-sends an ACK at least every second; without a frame for SESSION_TIMEOUT every
+Bluetooth is slow (3.7 KB/s measured on the LattePanda), so the rig keeps only
+as many bytes on the way as the link carries in QUEUE_TIME: older data waits in
+the nodes, whose streams then skip to the newest message, and the keepalive
+pings of the nodes (1 s) are not stuck behind a long queue. The RW and AMB
+nodes (status, Stop) go before the telemetry of the hardware node. The app
+sends an ACK every 512 bytes and at least every second; without a frame for SESSION_TIMEOUT every
 connection is closed, which ends a running goal like a lost WiFi does.
 
     python -m hil_interface.nodes.bluetooth
@@ -27,6 +29,7 @@ import asyncio
 import socket
 import struct
 import time
+from collections import deque
 from enum import IntEnum
 
 from hil_interface.common import TLS_PORT_OFFSET
@@ -34,11 +37,15 @@ from hil_interface.common import TLS_PORT_OFFSET
 SERVICE = "6d1f0001-5e0b-4b0e-9d5c-4e4152495448"
 RX = "6d1f0002-5e0b-4b0e-9d5c-4e4152495448"  # app to rig
 TX = "6d1f0003-5e0b-4b0e-9d5c-4e4152495448"  # rig to app
-VERSION = 1
+VERSION = 2
 PORTS = tuple(port + TLS_PORT_OFFSET for port in (50051, 50052, 50053))  # hardware, RW, AMB
 
 HEADER = struct.Struct("<HBBB")
-WINDOW = 6144  # bytes sent and not acknowledged
+QUEUE_TIME = 0.3  # s, what may be on the way
+MIN_WINDOW = 1024  # bytes sent and not acknowledged, room for two frames
+MAX_WINDOW = 6144
+RATE_TIME = 1.0  # s, the link speed is measured over this
+STATUS_IN_A_ROW = 2  # status frames before a waiting telemetry frame
 SESSION_TIMEOUT = 3.0  # s
 CONNECT_TIMEOUT = 2.0  # s
 SOCKET_BUFFER = 4096
@@ -68,8 +75,10 @@ class Session:
         self.seq_out = 0
         self.sent = 0
         self.acked = 0
-        self.credit = asyncio.Event()
-        self.turn = asyncio.Lock()  # FIFO, the streams take turns
+        self.window = MIN_WINDOW
+        self.acks = deque([(self.heard, 0)])  # (time, bytes) of the last RATE_TIME
+        self.waiting = deque(), deque()  # status, telemetry: (stream, data, future)
+        self.in_a_row = 0
         self.writers = {}
         self.tasks = {}
 
@@ -78,16 +87,47 @@ class Session:
         self.notify(HEADER.pack(self.number, self.seq_out, kind, stream) + payload)
         self.seq_out = (self.seq_out + 1) % 256
 
-    async def send_data(self, stream, data):
-        """Sends data once the window has room"""
-        async with self.turn:
-            while (self.sent - self.acked) % 2**32 + len(data) > WINDOW:
-                self.credit.clear()
-                await self.credit.wait()
+    async def send_data(self, stream, data, telemetry):
+        """Sends data once it is its turn and the window has room"""
+        sent = asyncio.get_running_loop().create_future()
+        self.waiting[telemetry].append((stream, data, sent))
+        self._flush()
+        await sent
+
+    def _flush(self):
+        """Sends the waiting frames the window has room for, status first"""
+        while True:
+            for queue in self.waiting:
+                while queue and queue[0][2].done():  # its stream was closed
+                    queue.popleft()
+            status, telemetry = self.waiting
+            queue = status
+            if telemetry and (not status or self.in_a_row >= STATUS_IN_A_ROW):
+                queue = telemetry
+            if not queue:
+                return
+            stream, data, sent = queue[0]
+            if (self.sent - self.acked) % 2**32 + len(data) > self.window:
+                return
+            queue.popleft()
+            self.in_a_row = self.in_a_row + 1 if queue is status else 0
             self.sent = (self.sent + len(data)) % 2**32
             self.send(Kind.DATA, stream, data)
+            sent.set_result(None)
 
-    async def run_stream(self, stream, port):
+    def ack(self, acked):
+        """The app has the first `acked` bytes: fits the window to the speed"""
+        now = time.monotonic()
+        self.acked = acked
+        self.acks.append((now, acked))
+        while len(self.acks) > 2 and now - self.acks[1][0] > RATE_TIME:
+            self.acks.popleft()
+        start, first = self.acks[0]
+        rate = (acked - first) % 2**32 / max(now - start, 0.001)
+        self.window = int(min(max(rate * QUEUE_TIME, MIN_WINDOW), MAX_WINDOW))
+        self._flush()
+
+    async def run_stream(self, stream, port, telemetry):
         """One TCP connection, from OPEN until either end closes it"""
         writer = None
         try:
@@ -106,7 +146,7 @@ class Session:
             self.writers[stream] = writer
             self.send(Kind.OPENED, stream)
             while data := await reader.read(self.payload_size):
-                await self.send_data(stream, data)
+                await self.send_data(stream, data, telemetry)
         except OSError:
             pass  # refused, timed out or reset: the app gets the CLOSE
         finally:
@@ -182,13 +222,12 @@ class Bridge:
             if writer:
                 writer.write(payload)
         elif kind == Kind.ACK and len(payload) == 4:
-            session.acked = struct.unpack("<I", payload)[0]
-            session.credit.set()
+            session.ack(struct.unpack("<I", payload)[0])
         elif kind == Kind.OPEN and len(payload) == 1:
             session.close_stream(stream)
             if payload[0] < len(self.ports):
                 session.tasks[stream] = asyncio.create_task(
-                    session.run_stream(stream, self.ports[payload[0]]))
+                    session.run_stream(stream, self.ports[payload[0]], telemetry=payload[0] == 0))
             else:
                 session.send(Kind.CLOSE, stream)
         elif kind == Kind.CLOSE:
