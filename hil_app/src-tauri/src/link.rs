@@ -2,6 +2,7 @@
 //! link with its gRPC clients, and the goal streams the page follows (one
 //! per control node, RW and AMB can run together).
 
+pub mod ble;
 pub mod gate;
 mod tls;
 
@@ -203,7 +204,8 @@ pub enum ConnectResult {
 
 /// Connects to the rig at `host`. `token`: empty uses the saved one, a new
 /// one is saved once the rig took it. `trust`: the fingerprint the operator
-/// checked, pinned once the connect works.
+/// checked, pinned once the connect works. `host` is "bluetooth" for the rig
+/// in Bluetooth range.
 #[tauri::command]
 pub async fn connect(
     app: AppHandle,
@@ -223,8 +225,10 @@ pub async fn connect(
     let interceptor = Token::new(&token)?;
     // the lock is not held while connecting: a Stop meanwhile finds no link
     // and cancels the goal streams at once
-    if rig.link.lock().await.take().is_some() {
+    let old = rig.link.lock().await.take();
+    if let Some(old) = old {
         rig.cancel_goals();
+        old.tls.close();
     }
     let pin = tls::pin_of(&pins_file, host).or(trust.clone());
     let tls = Tls::new(host, pin)?;
@@ -234,10 +238,16 @@ pub async fn connect(
         Err(OpenError::NotPinned(seen))
             if tls::pin_of(&pins_file, host).is_none() && trust.is_none() =>
         {
+            tls.close();
             return Ok(ConnectResult::UnknownHost { fingerprint: seen })
         }
-        Err(OpenError::NotPinned(seen)) => return Err(tls::changed(&seen)),
-        Err(OpenError::Other(e)) => return Err(e),
+        Err(e) => {
+            tls.close();
+            return Err(match e {
+                OpenError::NotPinned(seen) => tls::changed(&seen),
+                OpenError::Other(text) => text,
+            });
+        }
     }
     let channel = |port, node| tls.grpc(port, node);
     let mut hw = HardwareServiceClient::with_interceptor(
@@ -248,6 +258,7 @@ pub async fn connect(
     // refused at once; a stream that sends nothing yet (no IMU data) took it
     let first = hw.subscribe_attitude(AttitudeSubscribeRequest {});
     if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(1), first).await {
+        tls.close();
         return Err(status_text(e));
     }
     if trust.is_some() {
@@ -273,7 +284,10 @@ pub async fn connect(
 pub async fn disconnect(rig: State<'_, Rig>) -> Result<(), String> {
     rig.cancel_goals();
     // dropping the clients closes their connections
-    rig.link.lock().await.take();
+    let link = rig.link.lock().await.take();
+    if let Some(link) = link {
+        link.tls.close();
+    }
     Ok(())
 }
 

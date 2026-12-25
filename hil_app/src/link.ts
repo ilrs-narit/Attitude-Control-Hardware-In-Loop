@@ -7,8 +7,10 @@ type ConnectResult = { kind: "connected" } | { kind: "unknown_host"; fingerprint
 type LinkState = { hardware: boolean; rw: boolean; amb: boolean };
 
 const POLL_MS = 2000;
+const BLUETOOTH = "bluetooth"; // link::tls::BLUETOOTH
 let connected = false;
 let label = "";
+let host = ""; // of the last connect, for the certificate prompt
 
 export const isConnected = () => connected;
 
@@ -23,12 +25,14 @@ function showNodes(state: LinkState) {
   }
 }
 
+const typedHost = () => $<HTMLInputElement>("host").value.trim();
+
 // trust: the fingerprint the operator compared, pinned by this connect
 async function connect(trust: string | null, onConnected: () => void) {
-  const host = $<HTMLInputElement>("host").value.trim();
   const token = $<HTMLInputElement>("token");
-  remember("host", host);
-  showLink(`connecting to ${host}…`, false);
+  const name = host === BLUETOOTH ? "Bluetooth" : host;
+  if (host !== BLUETOOTH) remember("host", host);
+  showLink(host === BLUETOOTH ? "looking for the rig over Bluetooth…" : `connecting to ${host}…`, false);
   say("");
   $("trust").hidden = true;
   try {
@@ -42,7 +46,7 @@ async function connect(trust: string | null, onConnected: () => void) {
     token.value = "";
     showTokenSaved(true);
     connected = true;
-    label = host;
+    label = name;
     showLink(label, true);
     say("");
     onConnected();
@@ -60,7 +64,7 @@ async function poll() {
       const state = await invoke<LinkState>("link_state");
       showNodes(state);
       const up = state.hardware || state.rw || state.amb;
-      if (connected) showLink(up ? label : "rig not answering (WiFi?)", up);
+      if (connected) showLink(up ? label : `rig not answering (${host === BLUETOOTH ? "in Bluetooth range?" : "WiFi?"})`, up);
     } catch {}
   }
   setTimeout(poll, POLL_MS);
@@ -97,12 +101,20 @@ export function setupLink(onConnected: () => void, onDisconnected: () => Promise
       changing = false;
     }
   }
-  $("connect").onclick = () => changeLink(() => connect(null, onConnected));
+  const connectTo = (to: string) => changeLink(() => {
+    host = to;
+    return connect(null, onConnected);
+  });
+  $("connect").onclick = () => connectTo(typedHost());
+  $("connect-bluetooth").onclick = () => connectTo(BLUETOOTH);
   $("trust-connect").onclick = () => changeLink(() => connect($("fingerprint").textContent, onConnected));
   $("forget").onclick = async () => {
-    const host = $<HTMLInputElement>("host").value.trim();
-    await invoke("forget_rig", { host }).catch((e) => say(String(e)));
-    say(`forgot the certificate of ${host}: the next connect asks again`);
+    try {
+      for (const host of [typedHost(), BLUETOOTH]) await invoke("forget_rig", { host });
+      say("forgot the rig's certificate: the next connect asks again");
+    } catch (e) {
+      say(String(e));
+    }
   };
   $("disconnect").onclick = () => changeLink();
   invoke<boolean>("has_token").then(showTokenSaved);

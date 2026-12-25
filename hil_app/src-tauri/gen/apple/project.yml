@@ -45,6 +45,7 @@ targets:
       path: hil_app_iOS/Info.plist
       properties:
         LSRequiresIPhoneOS: true
+        NSBluetoothAlwaysUsageDescription: Connects to the HIL rig without WiFi
         UILaunchStoryboardName: LaunchScreen
         UIRequiredDeviceCapabilities: [arm64, metal]
         UISupportedInterfaceOrientations:
@@ -77,6 +78,7 @@ targets:
     dependencies:
       - framework: libapp.a
         embed: false
+      - sdk: CoreBluetooth.framework
       - sdk: CoreGraphics.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework

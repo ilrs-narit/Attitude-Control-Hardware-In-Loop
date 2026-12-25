@@ -1,0 +1,86 @@
+name: Tool release (Windows MSI)
+# Tauri builds an MSI with WiX, which only runs on Windows.
+on:
+  push:
+    tags: ['v*']
+    branches: ['**']
+    # Not applied to tags: every v* tag builds.
+    paths: ['.github/workflows/tool-release.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  msi:
+    name: Build the MSI
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: hil_app
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: hil_app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      # build.rs compiles the node protos
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ github.token }}
+      - run: npm ci
+      # A tag sets the installer version (v0.3.0 gives 0.3.0). Other builds keep
+      # the one in tauri.conf.json. An MSI version must be plain numbers.
+      - name: Set the version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME is not vMAJOR.MINOR.PATCH"
+              exit 1
+            fi
+            printf '{"version":"%s"}\n' "$version" > release.conf.json
+          else
+            echo '{}' > release.conf.json
+          fi
+          cat release.conf.json
+      - name: Build
+        run: npm run tauri -- build --bundles msi --config release.conf.json -- --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hil-rig-windows-msi
+          path: hil_app/src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error
+
+  release:
+    name: Attach the MSI to a draft release
+    needs: msi
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hil-rig-windows-msi
+          path: msi
+      - name: Upload
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
+          gh release upload "$TAG" msi/*.msi --clobber

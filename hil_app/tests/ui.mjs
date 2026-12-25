@@ -74,7 +74,7 @@ try {
       invoke: async (command, args = {}) => {
         t.calls.push({command, args: JSON.parse(JSON.stringify(args))});
         if (command === 'has_token') return false;
-        if (command === 'connect') return {kind:'connected'};
+        if (command === 'connect') return t.unknownHost && !args.trust ? {kind:'unknown_host',fingerprint:'AA:BB'} : {kind:'connected'};
         if (command === 'disconnect') { t.rw.state='STOP'; t.rwGoal=null; t.emit(); return; }
         if (command === 'link_state') return {hardware:true,rw:true,amb:true};
         if (command.startsWith('watch_')) { t.channels[command] = args.onData; return new Promise(() => {}); }
@@ -707,6 +707,16 @@ try {
   await evaluate("delete __test.replayNow");
   await evaluate("delete __test.now");
   await click("nav-fly"); await pause();
+  // Bluetooth needs no address; the certificate prompt goes on with the same link
+  const savedHost = await evaluate("localStorage.getItem('host')"), connects = (await calls("connect")).length;
+  await evaluate("__test.unknownHost=true"); await click("connect-bluetooth"); await waitFor("!document.getElementById('trust').hidden");
+  await click("trust-connect"); await waitFor("document.getElementById('link-text').textContent === 'Bluetooth'");
+  assert.deepEqual((await calls("connect")).slice(connects).map(c => [c.args.host, c.args.trust]), [["bluetooth", null], ["bluetooth", "AA:BB"]]);
+  assert.equal(await evaluate("localStorage.getItem('host')"), savedHost, "Bluetooth must not replace the saved address");
+  await waitFor("document.getElementById('battery-voltage').textContent === '14.70 V'"); await pause();
+  await radio("rw-state", "STOP"); await pause(); await radio("rw-state", "HOVER");
+  await waitFor("document.getElementById('rw-confirmation').textContent.includes('confirmed: HOVER')");
+  await click("rw-stop"); await pause();
   if (process.env.HIL_UI_SCREENSHOT) {
     const {data} = await call("Page.captureScreenshot", {format:"png"});
     await writeFile(process.env.HIL_UI_SCREENSHOT, Buffer.from(data,"base64"));

@@ -3,6 +3,7 @@
 //!
 //! - `link`: connect / disconnect, the shared `Rig` state, goal streams
 //!   - `link::tls`: TLS to the nodes' token ports, the pinned rig certificate
+//!   - `link::ble`: the same connections over Bluetooth LE
 //!   - `link::gate`: thins the node streams out for the page
 //! - `nodes::hardware`: the telemetry streams, the mass stop
 //! - `nodes::rw`: RW goals, Stop, gains, the Manual deadman
@@ -74,7 +75,11 @@ async fn stop_all(rig: State<'_, link::Rig>) -> Result<StopAll, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // brings the Kotlin side and the permissions of blec
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_blec::init());
+    builder
         .manage(link::Rig::default())
         .manage(record::Recorder::default())
         .invoke_handler(tauri::generate_handler![
@@ -114,8 +119,13 @@ pub fn run() {
             aocs::theos2_fetch_tle,
             stop_all
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                link::ble::disconnect_at_exit();
+            }
+        });
 }
 
 #[cfg(test)]

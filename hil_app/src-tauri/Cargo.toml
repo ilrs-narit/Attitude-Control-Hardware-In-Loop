@@ -16,7 +16,7 @@ tonic-prost-build = "0.14"
 [dependencies]
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["net", "sync", "time", "io-util"] }
+tokio = { version = "1", features = ["net", "rt", "sync", "time", "io-util"] }
 tonic = "0.14"
 tonic-prost = "0.14"
 prost = "0.14"
@@ -28,6 +28,12 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tower = "0.5"
 sgp4 = "2.4.0"
 webpki-roots = "1.0.12"
+# Bluetooth LE. The plugin adds the Android side of the same version
+blec = "0.20.0"
+uuid = { version = "1", features = ["macro-diagnostics"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-blec = "0.20.0"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "time"] }
