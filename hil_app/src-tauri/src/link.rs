@@ -222,7 +222,7 @@ pub async fn connect(
             .map_err(|_| "enter the rig's token (tools/tls_setup.sh on the rig prints it)")?,
         new => new.to_owned(),
     };
-    let interceptor = Token::new(&token)?;
+    let interceptor = Token::new(&token, host)?;
     // the lock is not held while connecting: a Stop meanwhile finds no link
     // and cancels the goal streams at once
     let old = rig.link.lock().await.take();

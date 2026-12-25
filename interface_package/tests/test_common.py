@@ -16,8 +16,9 @@ from unittest import mock
 
 import grpc
 
-from hil_interface.grpc_gen import hardware_pb2
-from hil_interface.common import TLS_PORT_OFFSET, Timer, Topic, euler_to_quaternion, serve
+from hil_interface.grpc_gen import hardware_pb2, rw_control_pb2
+from hil_interface.common import (TLS_PORT_OFFSET, SlowLink, Timer, Topic, euler_to_quaternion, serve,
+                                  thin)
 
 
 def make_msg(seq):
@@ -60,6 +61,47 @@ class TestTopic(unittest.TestCase):
         thread.join(1.0)
         self.assertEqual(result["msg"].header.seq, 1)
         self.assertLess(result["waited"], 0.5)  # woken by publish, not by the timeout
+
+
+class TestSlowLink(unittest.TestCase):
+    def messages(self, states, period=0.01):
+        try:
+            for n, state in enumerate(states):
+                time.sleep(period)
+                yield rw_control_pb2.RWStatus(state=state, goal=n)
+        finally:
+            self.closed = True
+
+    def test_thins_and_keeps_the_last_message(self):
+        got = [m.goal for m in thin(self.messages([1] * 30), 0.1)]
+        self.assertEqual((got[0], got[-1]), (0, 29))
+        self.assertLessEqual(len(got), 6)
+
+    def test_a_stop_is_not_held_back(self):
+        stream = thin(self.messages([1, 1, 1, 0, 0]), 60)
+        self.assertEqual([m.goal for m in stream], [0, 3, 4])
+
+    def test_closing_ends_the_stream_of_the_node(self):
+        stream = thin(self.messages([1] * 5), 0)
+        next(stream)
+        stream.close()
+        self.assertTrue(self.closed)
+
+    def test_only_streams_that_ask_for_it(self):
+        def handler(count=20):
+            return grpc.unary_stream_rpc_method_handler(lambda request, context: self.messages([1] * count))
+
+        def got(method, metadata):
+            details = mock.Mock(method=method, invocation_metadata=metadata)
+            with mock.patch.multiple(SlowLink, SUBSCRIBE_PERIOD=60, GOAL_PERIOD=0):
+                return len(list(SlowLink().intercept_service(lambda _: handler(), details).unary_stream(None, None)))
+        slow = (("hil-slow-link", "1"),)
+        self.assertEqual(got("/hil/SubscribeStatus", ()), 20)
+        self.assertEqual(got("/hil/SubscribeStatus", slow), 2)  # the first and the last
+        self.assertEqual(got("/hil/Execute", slow), 20)
+        unary = grpc.unary_unary_rpc_method_handler(lambda request, context: None)
+        details = mock.Mock(method="/hil/Stop", invocation_metadata=slow)
+        self.assertIs(SlowLink().intercept_service(lambda _: unary, details), unary)
 
 
 class TestTimer(unittest.TestCase):
