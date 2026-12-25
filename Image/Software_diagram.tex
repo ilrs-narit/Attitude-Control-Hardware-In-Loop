@@ -1,0 +1,95 @@
+% Software architecture of the README. Build Software_diagram.png in this folder:
+%   pdflatex Software_diagram.tex
+%   pdftocairo -png -r 200 -singlefile Software_diagram.pdf Software_diagram
+\documentclass[border=8pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,backgrounds,calc}
+
+\definecolor{rig}{HTML}{3B7D3B}
+\definecolor{panda}{HTML}{6B4C9A}
+\definecolor{rw}{HTML}{C98518}
+\definecolor{amb}{HTML}{23816F}
+\definecolor{app}{HTML}{2A63AD}
+\definecolor{ble}{HTML}{0E7C9B}
+\definecolor{ext}{HTML}{AB3347}
+
+\begin{document}
+\begin{tikzpicture}[
+  font=\normalsize,
+  box/.style={draw=#1, fill=#1!16, line width=1pt, rounded corners=3pt, align=center, inner sep=4pt},
+  group/.style={draw=#1, fill=#1!7, dashed, line width=.8pt, rounded corners=7pt},
+  title/.style={#1!85!black, font=\large\bfseries, anchor=north west},
+  stream/.style={draw=#1, -{Stealth[length=6pt]}, line width=.9pt},
+  both/.style={draw=#1, {Stealth[length=6pt]}-{Stealth[length=6pt]}, line width=.9pt},
+  lab/.style={text=#1, font=\small, align=center, inner sep=2.5pt},
+]
+% ---- groups
+\begin{scope}[on background layer]
+  \draw[group=rig]   (-.45,-.3) rectangle (3.65,8.1);
+  \draw[group=panda] (6.35,-2.1) rectangle (18.6,8.1);
+  \draw[group=app]   (22.4,-.3) rectangle (31.3,8.1);
+\end{scope}
+\node[title=rig]   at (-.25,7.95) {Rig hardware};
+\node[title=panda] at (6.55,7.95) {LattePanda};
+\node[title=app]   at (22.6,7.95) {HIL app};
+
+% ---- hardware
+\foreach \y/\n/\t in {6.45/vn/{VN-100 IMU\\attitude, rates}, 4.65/hwt/{HWT101 IMU\\yaw, yaw rate},
+                      2.85/mass/{4 mass servos\\mass positions}, 1.05/wheel/{4 reaction wheels\\VESC drivers}}
+  \node[box=rig, minimum width=3.3cm, minimum height=1.15cm] (\n) at (1.6,\y) {\t};
+
+% ---- nodes on the LattePanda
+\node[box=panda, minimum width=3.3cm, minimum height=7cm] (hw) at (8.5,3.75)
+  {\textbf{Hardware node}\\[6pt] reads sensors,\\drives actuators\\[4pt] 200\,Hz};
+\node[box=rw, minimum width=4.5cm, minimum height=2.7cm] (rwc) at (15.9,5.9)
+  {\textbf{RW control}\\attitude control, 50\,Hz\\[4pt] PD $\cdot$ LQR $\cdot$ MPC $\cdot$ exMPC\\SDRE $\cdot$ NMPC};
+\node[box=amb, minimum width=4.5cm, minimum height=2.7cm] (ambc) at (15.9,1.6)
+  {\textbf{AMB control}\\auto mass balancing\\[4pt] XY: MPC $\cdot$ LQI\\Z: batch LS\\RLS: inertia and CoM};
+\node[box=ble, minimum width=11.4cm, minimum height=1.15cm] (bt) at (12.45,-1.2)
+  {\textbf{Bluetooth node}\\relays the app's encrypted streams to the three nodes above};
+
+% ---- app
+\node[box=app, minimum width=3.5cm, minimum height=7cm] (core) at (24.5,3.75)
+  {\textbf{Tauri core}\\\textbf{(Rust)}\\[6pt] link to the rig\\[2pt] data recorder\\[2pt] THEOS-2 orbit};
+\node[box=app, fill=white, minimum width=3.1cm, minimum height=7cm] (ui) at (29.4,3.75)
+  {\textbf{Web UI}\\[6pt] goals, tuning\\[2pt] live plots\\[2pt] pass replay};
+\node[box=ext] (matlab) at (29.4,9.6) {MATLAB AOCS};
+\node[box=ext] (tle) at (25.3,9.6) {CelesTrak};
+
+% ---- hardware links
+\draw[stream=rig] (vn) -- node[lab=rig,above] {USB serial} (vn-|hw.west);
+\draw[stream=rig] (hwt) -- node[lab=rig,above] {RS485 bus} (hwt-|hw.west);
+\draw[both=rig] (mass) -- node[lab=rig,above] {RS485 bus} (mass-|hw.west);
+\draw[both=rig] (wheel) -- node[lab=rig,above] {USB $\times 4$} (wheel-|hw.west);
+
+% ---- between the nodes
+\draw[stream=rw] (hw.east|-0,6.45) -- node[lab=rw,above] {$q_c,\ \omega_c$\\wheel speeds} (rwc.west|-0,6.45);
+\draw[both=rw] (hw.east|-0,5.35) -- node[lab=rw,below] {torques $u_1,\dots,u_4$} (rwc.west|-0,5.35);
+\draw[stream=amb] (hw.east|-0,2.15) -- node[lab=amb,above] {$q_c,\ \omega_c$\\mass positions} (ambc.west|-0,2.15);
+\draw[both=amb] (hw.east|-0,1.05) -- node[lab=amb,below] {mass targets} (ambc.west|-0,1.05);
+
+% ---- app links
+\draw[both=app] (rwc.east|-0,6.2) -- node[lab=app,above] {goal $\rightleftarrows$ status}
+  node[lab=app,below] {Hover, MoveTo,\\Manual} (core.west|-0,6.2);
+\draw[both=app] (ambc.east|-0,1.9) -- node[lab=app,above] {goal $\rightleftarrows$ status}
+  node[lab=app,below] {Balance} (core.west|-0,1.9);
+\draw[stream=app] (hw.east|-0,3.95) -- node[lab=app,above,pos=.82] {live telemetry} (core.west|-0,3.95);
+\draw[both=app] (hw.east|-0,3.55) -- node[lab=app,below,pos=.82] {manual mass moves} (core.west|-0,3.55);
+\draw[both=app] (core) -- (ui);
+\draw[both=ble, dashed] (bt.east) -| node[lab=ble,above,pos=.24] {Bluetooth LE}
+  node[lab=ble,below,pos=.24] {telemetry 2\,Hz, goal status 5\,Hz} (core.south);
+\draw[stream=ext] (matlab) -- node[lab=ext,left,pos=.4] {attitude trajectory} (ui);
+\draw[stream=ext] (tle) -- node[lab=ext,left,pos=.4] {orbit (TLE)} (tle|-core.north);
+
+% ---- legend
+\begin{scope}[shift={(-.4,-2.9)}, every node/.style={anchor=west, font=\small}]
+  \draw[stream=black] (0,0) -- (.9,0);    \node at (1,0) {stream};
+  \draw[both=black] (3,0) -- (3.9,0);     \node at (4,0) {request and reply};
+  \draw[both=ble, dashed] (8,0) -- (8.9,0); \node at (9,0) {Bluetooth LE, instead of Wi-Fi};
+  \node[text=app] at (15.2,0) {app links: gRPC over TLS with a token, over Wi-Fi or Bluetooth LE};
+\end{scope}
+\end{tikzpicture}
+\end{document}

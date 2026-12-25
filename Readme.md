@@ -41,15 +41,20 @@ The platform floats on an air bearing. Four sliding masses balance it automatica
 
 ## Architecture
 
-Three nodes run on the rig computer and talk over gRPC. The control loops stay on that computer, and only the operator apps use the network.
+Three nodes run on the rig computer and talk over gRPC, and a fourth one relays the app over Bluetooth. The control loops stay on that computer, and only the operator apps connect from outside.
 
 <p align="center">
-  <img src="Image/Software_diagram.png" alt="Software diagram: the hardware node on the LattePanda reads the sensors and drives the actuators at 200 Hz, the RW control and AMB control nodes exchange states and commands with it, and the HIL app sends goals and receives status and live telemetry, with orbits from CelesTrak and attitude trajectories from MATLAB AOCS" width="100%">
+  <img src="Image/Software_diagram.png" alt="Software diagram: the hardware node on the LattePanda reads the sensors and drives the actuators at 200 Hz, the RW control and AMB control nodes exchange states and commands with it, and the HIL app sends goals and receives status and live telemetry over Wi-Fi or, through the Bluetooth node, over Bluetooth LE, with orbits from CelesTrak and attitude trajectories from MATLAB AOCS" width="100%">
 </p>
 
 The hardware node publishes attitude, mass positions and wheel telemetry at 200 Hz.
 The nodes listen on ports 50051 (hardware), 50052 (RW control) and 50053 (AMB control).
 The desktop window reaches them through an SSH tunnel. The app connects over TLS with a token, on the plain ports plus 10 (50061 to 50063).
+
+Without WiFi, the app reaches the same TLS ports over Bluetooth LE through the Bluetooth node, with the same token and no pairing.
+Bluetooth is much slower, so telemetry then comes at 2 Hz and goal status at 5 Hz: use WiFi to record data. Only one device can use Bluetooth at a time.
+
+The diagram is drawn in TikZ, its source is [`Image/Software_diagram.tex`](Image/Software_diagram.tex).
 
 ## Hardware
 
